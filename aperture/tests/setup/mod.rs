@@ -3,11 +3,11 @@
 
 use std::{sync::Arc, time::Duration};
 
-use chainlink::ProdChainlink;
+use chainsync::{ChainSync, ChainSyncConfig};
 use config::config::aperture::ApertureConfig;
-use engine::{Engine, testkit::TestEngine};
+use engine::testkit::TestEngine;
 use keeper::testkit::{V42_ID, load_v42_lamports, signed_view, store_v42};
-use magicblock_aperture::Aperture;
+use aperture::Aperture;
 use solana_account::{AccountBuilder, AccountMode, AccountSharedData};
 use solana_instruction::Instruction;
 use solana_program_pack::Pack;
@@ -51,8 +51,9 @@ pub(crate) struct RpcTestEnv {
     pub pubsub: PubsubClient,
 }
 
-fn chainlink(engine: &Engine) -> Arc<ProdChainlink> {
-    Arc::new(ProdChainlink::try_new(engine.clone(), None).expect("create chainlink"))
+fn chainsync(engine: &mut TestEngine) -> Arc<ChainSync> {
+    let handle = engine.clone();
+    ChainSync::new(handle, ChainSyncConfig::default(), engine.shutdown()).expect("create chainsync")
 }
 
 impl RpcTestEnv {
@@ -63,7 +64,7 @@ impl RpcTestEnv {
         Self::with_engine(TestEngine::new().await).await
     }
 
-    pub(crate) async fn with_engine(engine: TestEngine) -> Self {
+    pub(crate) async fn with_engine(mut engine: TestEngine) -> Self {
         let cancel = CancellationToken::new();
         let server = Aperture::bind(
             &ApertureConfig {
@@ -71,7 +72,7 @@ impl RpcTestEnv {
                 ..Default::default()
             },
             (*engine).clone(),
-            chainlink(&engine),
+            chainsync(&mut engine),
             Duration::from_millis(100),
             cancel.clone(),
         )
