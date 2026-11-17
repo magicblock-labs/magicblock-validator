@@ -2,7 +2,6 @@
 
 mod errors;
 mod leader;
-mod metrics;
 
 use std::{alloc::System, process::ExitCode};
 
