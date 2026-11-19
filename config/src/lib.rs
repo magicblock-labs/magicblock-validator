@@ -29,7 +29,7 @@ mod tests;
 pub mod types;
 
 use crate::{
-    config::{ChainLinkConfig, CommittorConfig, LedgerConfig, LoadableProgram},
+    config::{ChainLinkConfig, CommittorConfig, LoadableProgram},
     types::Remote,
 };
 
@@ -73,7 +73,6 @@ pub struct LeaderParams {
     /// Scheduled target programs that receive the legacy top-level Crank context.
     pub legacy_crank_programs: Vec<types::SerdePubkey>,
     pub commit: CommittorConfig,
-    pub ledger: LedgerConfig,
     pub chainlink: ChainLinkConfig,
     pub programs: Vec<LoadableProgram>,
 }
