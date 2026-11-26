@@ -1,13 +1,14 @@
-//! Process-wide ChainSync metrics with fixed outcome and transport labels.
+//! Process-wide ChainSync metrics with fixed labels.
 
-use std::sync::OnceLock;
+use std::{sync::OnceLock, time::Duration};
 
 use nucleus::metrics::{
-    IntCounterVec, IntGaugeVec, MetricOperation, MetricSpec, OperationCounters, OperationTimer,
-    counter_vec, gauge_value, gauge_vec, with_metrics,
+    Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, MetricOperation,
+    MetricSpec, OperationCounters, OperationTimer, counter_vec, gauge_value, gauge_vec,
+    histogram_vec, with_metrics,
 };
 
-use crate::http::Outcome;
+use crate::http::{BatchKind, Error as HttpError, Outcome};
 use crate::websocket::Error as WebSocketError;
 
 /// Shared collectors registered once for all ChainSync instances.
@@ -43,6 +44,17 @@ impl MetricOperation for Op {
     }
 }
 
+pub(crate) enum EnsureCaller {
+    Accounts,
+    Transaction,
+    Lifecycle,
+}
+
+impl EnsureCaller {
+    // Indexed by the caller discriminant.
+    const LABELS: [&str; 3] = ["accounts", "transaction", "lifecycle"];
+}
+
 /// Subscription source and transport-failure label shared by the workers.
 #[derive(Clone, Copy)]
 pub(crate) enum Transport {
@@ -63,6 +75,12 @@ impl Transport {
 struct Metrics {
     /// Elapsed microseconds grouped by operation.
     durations: OperationCounters,
+    /// End-to-end ensure duration, including missing-account selection.
+    ensure: HistogramVec,
+    /// The common zero-round success buckets, cached to avoid a label lookup per call.
+    ensure_local: [Histogram; EnsureCaller::LABELS.len()],
+    /// Requested entries per logical batch, not per provider attempt.
+    http_batch_size: HistogramVec,
     /// Active account subscriptions grouped by WebSocket-only, gRPC-only, or both transports.
     coverage: IntGaugeVec,
     /// Account subscriptions that lost their last active transport unexpectedly.
@@ -79,54 +97,78 @@ struct Metrics {
 
 /// Registers namespaced collectors once; subsequent calls reuse them.
 pub(crate) fn init() {
-    METRICS.get_or_init(|| Metrics {
-        durations: OperationCounters::new(spec(
-            "chainsync_duration_micros",
-            "ChainSync operation duration in microseconds",
-        )),
-        coverage: gauge_vec(
-            spec("chainsync_coverage", "Logical subscriptions by coverage"),
-            &["coverage"],
-        ),
-        coverage_losses: counter_vec(
-            spec(
-                "chainsync_coverage_losses",
-                "Unexpected final-source losses",
+    METRICS.get_or_init(|| {
+        let ensure = histogram_vec(
+            HistogramOpts::new(
+                "engine_chainsync_ensure_duration_seconds",
+                "Completed ensure duration in seconds, including missing-account selection",
+            )
+            .buckets(vec![
+                0.000_01, 0.000_05, 0.000_2, 0.001, 0.005, 0.025, 0.1, 0.5, 2.0, 10.0, 30.0,
+            ]),
+            &["caller", "rounds", "outcome"],
+        );
+        let ensure_local =
+            EnsureCaller::LABELS.map(|caller| ensure.with_label_values(&[caller, "0", "ok"]));
+        Metrics {
+            durations: OperationCounters::new(spec(
+                "chainsync_duration_micros",
+                "ChainSync operation duration in microseconds",
+            )),
+            ensure,
+            ensure_local,
+            http_batch_size: histogram_vec(
+                HistogramOpts::new(
+                    "engine_chainsync_http_batch_size",
+                    "Requested account entries per completed logical HTTP batch, excluding retries",
+                )
+                .buckets(vec![1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0]),
+                &["kind", "outcome"],
             ),
-            &["source"],
-        ),
-        activation_failures: counter_vec(
-            spec(
-                "chainsync_activation_failures",
-                "AML assessment errors, dependency depth exhaustion, and completed rescue attempts by outcome",
+            coverage: gauge_vec(
+                spec("chainsync_coverage", "Logical subscriptions by coverage"),
+                &["coverage"],
             ),
-            &["outcome"],
-        ),
-        http_attempts: counter_vec(
-            spec("chainsync_http_attempts", "HTTP attempt results"),
-            &["outcome"],
-        ),
-        transport_failures: counter_vec(
-            spec(
-                "chainsync_transport_failures",
-                "WS attempt and gRPC outer-session failures",
+            coverage_losses: counter_vec(
+                spec(
+                    "chainsync_coverage_losses",
+                    "Unexpected final-source losses",
+                ),
+                &["source"],
             ),
-            &["transport"],
-        ),
-        ws_subscription_rejections: counter_vec(
-            spec(
-                "chainsync_ws_subscription_rejections",
-                "WebSocket subscription admission rejections",
+            activation_failures: counter_vec(
+                spec(
+                    "chainsync_activation_failures",
+                    "AML assessment errors, dependency depth exhaustion, and completed rescue attempts by outcome",
+                ),
+                &["outcome"],
             ),
-            &["reason"],
-        ),
-        grpc_clock_slot: gauge_vec(
-            spec(
-                "chainsync_grpc_clock_slot",
-                "Last confirmed Clock slot received per configured gRPC stream",
+            http_attempts: counter_vec(
+                spec("chainsync_http_attempts", "HTTP attempt results"),
+                &["outcome"],
             ),
-            &["stream"],
-        ),
+            transport_failures: counter_vec(
+                spec(
+                    "chainsync_transport_failures",
+                    "WS attempt and gRPC outer-session failures",
+                ),
+                &["transport"],
+            ),
+            ws_subscription_rejections: counter_vec(
+                spec(
+                    "chainsync_ws_subscription_rejections",
+                    "WebSocket subscription admission rejections",
+                ),
+                &["reason"],
+            ),
+            grpc_clock_slot: gauge_vec(
+                spec(
+                    "chainsync_grpc_clock_slot",
+                    "Last confirmed Clock slot received per configured gRPC stream",
+                ),
+                &["stream"],
+            ),
+        }
     });
 }
 
@@ -137,6 +179,46 @@ fn spec(name: &'static str, help: &'static str) -> MetricSpec {
 /// Records elapsed microseconds on drop; a no-op before initialization.
 pub(crate) fn time(op: Op) -> OperationTimer<'static> {
     op.time(METRICS.get().map(|metrics| &metrics.durations))
+}
+
+/// Records one completed ensure. Zero rounds means no acquisition, not necessarily a cache hit.
+pub(crate) fn ensure(caller: EnsureCaller, rounds: usize, ok: bool, elapsed: Duration) {
+    with_metrics(&METRICS, |metrics| {
+        let caller = caller as usize;
+        if rounds == 0 && ok {
+            metrics.ensure_local[caller].observe(elapsed.as_secs_f64());
+            return;
+        }
+        let caller = EnsureCaller::LABELS[caller];
+        let rounds = match rounds {
+            0 => "0",
+            1 => "1",
+            2 => "2",
+            3 => "3",
+            _ => "4+",
+        };
+        let outcome = if ok { "ok" } else { "error" };
+        metrics
+            .ensure
+            .with_label_values(&[caller, rounds, outcome])
+            .observe(elapsed.as_secs_f64());
+    });
+}
+
+pub(crate) fn http_batch<T>(kind: BatchKind, size: usize, result: &Result<T, HttpError>) {
+    with_metrics(&METRICS, |metrics| {
+        let kind = match kind {
+            BatchKind::Primary => "primary",
+            BatchKind::AtaCompanion => "ata_companion",
+            BatchKind::Lifecycle => "lifecycle",
+        };
+        let outcome = match result {
+            Ok(_) => "ok",
+            Err(HttpError::Deadline { .. }) => "deadline",
+            Err(_) => "error",
+        };
+        metrics.http_batch_size.with_label_values(&[kind, outcome]).observe(size as f64);
+    });
 }
 
 /// Updates gauges when a subscription changes between `ws_only`, `grpc_only`, and `both`.
@@ -202,6 +284,6 @@ pub(crate) fn grpc_clock_slot(stream: usize, slot: u64) {
 /// Counts a completed HTTP attempt using the retry policy's error categories.
 pub(crate) fn http_attempt(outcome: Outcome) {
     with_metrics(&METRICS, |metrics| {
-        metrics.http_attempts.with_label_values(&[outcome.label()]).inc();
+        metrics.http_attempts.with_label_values(&[outcome.label()]).inc()
     });
 }
