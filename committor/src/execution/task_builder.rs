@@ -225,19 +225,18 @@ fn build_commit_tasks(
     base_accounts: &mut HashMap<Pubkey, Account>,
     delegation_info: &HashMap<Pubkey, DelegationInfo>,
 ) -> TaskBuilderResult<Vec<Task>> {
-    commit_type
-        .get_committed_accounts()
-        .iter()
-        .map(|account| {
-            let nonce = account.commit_id;
-            let base = base_accounts.remove(&account.pubkey);
-            let metadata = delegation_info_for_pubkey(account.pubkey, delegation_info)?;
-            let mut task =
-                create_commit_finalize_task(nonce, allow_undelegation, account.clone(), base);
-            task.version = metadata.version;
-            Ok(task.into())
-        })
-        .collect()
+    let mut tasks = Vec::new();
+    for account in commit_type.get_committed_accounts() {
+        let nonce = account.commit_id;
+        let base = base_accounts.remove(&account.pubkey);
+        let metadata = delegation_info_for_pubkey(account.pubkey, delegation_info)?;
+        let mut task =
+            create_commit_finalize_task(nonce, allow_undelegation, account.clone(), base);
+        task.version = metadata.version;
+        tasks.extend(task.preparation_tasks()?);
+        tasks.push(task.into());
+    }
+    Ok(tasks)
 }
 
 fn delegation_info_for_pubkey(
@@ -257,6 +256,8 @@ pub enum TaskBuilderError {
     FollowUpTasksBuildError(#[source] TaskInfoProviderError),
     #[error("Missing delegation metadata for {0}")]
     MissingDelegationInfo(Pubkey),
+    #[error("Failed to build DLP preparation task: {0}")]
+    InstructionEncoding(#[from] wheels::DataLayoutError),
 }
 
 impl TaskBuilderError {
@@ -264,7 +265,7 @@ impl TaskBuilderError {
         match self {
             Self::CommitTasksBuildError(err) => err.signature(),
             Self::FollowUpTasksBuildError(err) => err.signature(),
-            Self::MissingDelegationInfo(_) => None,
+            Self::MissingDelegationInfo(_) | Self::InstructionEncoding(_) => None,
         }
     }
 
@@ -274,6 +275,7 @@ impl TaskBuilderError {
                 err.is_transient()
             }
             Self::MissingDelegationInfo(_) => false,
+            Self::InstructionEncoding(_) => false,
         }
     }
 }
