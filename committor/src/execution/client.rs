@@ -141,6 +141,13 @@ impl IntentExecutionClient {
         Ok(())
     }
 
+    /// Queries the full transaction history for the given signatures.
+    /// Each entry is `None` if the signature was never included in a block.
+    /// A found status is not final until it reaches the client's
+    /// `commitment()`, since a merely-processed transaction can still be
+    /// dropped by a fork.
+    /// Use this for restart recovery where txs may be older than the RPC
+    /// node's recent signature cache.
     pub(in crate::execution) async fn get_signature_statuses_with_history(
         &self,
         signatures: &[Signature],
