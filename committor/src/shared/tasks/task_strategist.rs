@@ -1,6 +1,9 @@
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 
-use mbv_core::intent::BaseActionCallback;
+use mbv_core::intent::{
+    BaseActionCallback,
+    limits::{MAX_BASE_LAYER_TX_ACCOUNT_LOCKS, resolved_account_lock_count},
+};
 use solana_keypair::Keypair;
 use solana_message::CompileError;
 use solana_pubkey::Pubkey;
@@ -190,12 +193,12 @@ impl TaskStrategist {
         validator: &Pubkey,
         uniqueness_nonce: Option<u64>,
     ) -> TaskStrategistResult<TransactionStrategy> {
-        if TransactionUtils::tasks_compute_units(&tasks, uniqueness_nonce) > 1_400_000 {
-            return Err(TaskStrategistError::FailedToFit);
-        }
         let mut optimized_tasks = tasks.clone();
-        if Self::try_optimize_tx_size_if_needed(&mut optimized_tasks, uniqueness_nonce)?
-            <= MAX_TRANSACTION_V1_WIRE_SIZE
+        let optimized_tx_size =
+            Self::try_optimize_tx_size_if_needed(&mut optimized_tasks, uniqueness_nonce)?;
+        if optimized_tx_size <= MAX_TRANSACTION_V1_WIRE_SIZE
+            && Self::v1_account_lock_count(&optimized_tasks, validator, uniqueness_nonce)
+                <= MAX_BASE_LAYER_TX_ACCOUNT_LOCKS
         {
             return Ok(TransactionStrategy {
                 tasks: optimized_tasks,
@@ -223,9 +226,6 @@ impl TaskStrategist {
     /// Returns `true` if ALTs make tx fit, otherwise `false`
     /// TODO(edwin): optimize to use only necessary amount of pubkeys
     pub(crate) fn attempt_lookup_tables(tasks: &[Task], uniqueness_nonce: Option<u64>) -> bool {
-        if TransactionUtils::tasks_compute_units(tasks, uniqueness_nonce) > 1_400_000 {
-            return false;
-        }
         let placeholder = Keypair::new();
         let dummy_lookup_tables = TransactionUtils::dummy_lookup_table(
             &Self::collect_lookup_table_keys(&placeholder.pubkey(), tasks, uniqueness_nonce),
@@ -240,7 +240,10 @@ impl TaskStrategist {
             &dummy_lookup_tables,
             uniqueness_nonce,
         ) {
-            Ok(tx) => serialized_transaction_size(&tx) <= MAX_TRANSACTION_WIRE_SIZE,
+            Ok(tx) => {
+                resolved_account_lock_count(&tx.message) <= MAX_BASE_LAYER_TX_ACCOUNT_LOCKS
+                    && serialized_transaction_size(&tx) <= MAX_TRANSACTION_WIRE_SIZE
+            }
             // Transaction doesn't fit, see CompileError
             Err(_) => false,
         }
@@ -260,6 +263,24 @@ impl TaskStrategist {
         }
 
         TransactionUtils::unique_involved_pubkeys(tasks, authority, &service_instructions)
+    }
+
+    fn v1_account_lock_count(
+        tasks: &[Task],
+        authority: &Pubkey,
+        uniqueness_nonce: Option<u64>,
+    ) -> usize {
+        let mut instructions = TransactionUtils::tasks_instructions(authority, tasks);
+        if let Some(nonce) = uniqueness_nonce {
+            instructions.push(TransactionUtils::uniqueness_noop_instruction(nonce));
+        }
+
+        let mut keys = HashSet::from([*authority]);
+        for instruction in instructions {
+            keys.insert(instruction.program_id);
+            keys.extend(instruction.accounts.into_iter().map(|meta| meta.pubkey));
+        }
+        keys.len()
     }
 
     /// Optimizes tasks to fit the v1 wire limit.
@@ -495,6 +516,7 @@ mod tests {
             commit_delivery(&strategy.tasks[0]),
             CommitDelivery::DiffInArgs { .. }
         ));
+        assert_eq!(strategy.tasks[0].compute_units(), 120_000);
     }
 
     #[test]
@@ -529,6 +551,31 @@ mod tests {
             commit_delivery(&strategy.tasks[0]),
             CommitDelivery::DiffInBuffer { .. }
         ));
+        assert_eq!(strategy.tasks[0].compute_units(), 300_000);
+    }
+
+    #[test]
+    fn test_build_strategy_caps_over_budget_buffered_diff_limit() {
+        let validator = Pubkey::new_unique();
+
+        for count in [2, 5, 8] {
+            let tasks =
+                (0..count).map(|i| create_test_commit_task(i, 10_240, 5000).into()).collect();
+            let result = TaskStrategist::build_strategy(tasks, &validator, None);
+
+            let strategy = result.expect("Compute-unit limit should be capped at the runtime max");
+            assert_eq!(strategy.tasks.len(), count as usize);
+            assert_eq!(
+                TransactionUtils::tasks_compute_units(&strategy.tasks, None),
+                if count == 2 { 600_000 } else { TransactionUtils::MAX_COMPUTE_UNIT_LIMIT }
+            );
+            assert!(
+                strategy.tasks.iter().all(|task| matches!(
+                    commit_delivery(task),
+                    CommitDelivery::DiffInBuffer { .. }
+                ))
+            );
+        }
     }
 
     #[test]
@@ -558,9 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_strategy_with_lookup_tables_when_needed() {
-        // Eleven combined commits fit within the compute budget. Extra action
-        // accounts push their buffered form beyond V1's static-key limit.
+    fn test_build_strategy_rejects_combined_tasks_over_account_lock_limit() {
         const NUM_COMMITS: u64 = 11;
 
         let validator = Pubkey::new_unique();
@@ -584,16 +629,8 @@ mod tests {
             .collect();
         tasks.push(action.into());
 
-        let strategy = TaskStrategist::build_strategy(tasks, &validator, None)
-            .expect("Should build strategy with buffer optimization");
-
-        for optimized_task in &strategy.tasks[..NUM_COMMITS as usize] {
-            assert!(matches!(
-                commit_delivery(optimized_task),
-                CommitDelivery::StateInBuffer
-            ));
-        }
-        assert!(!strategy.lookup_tables_keys.is_empty());
+        let result = TaskStrategist::build_strategy(tasks, &validator, None);
+        assert!(matches!(result, Err(TaskStrategistError::FailedToFit)));
     }
 
     #[test]
@@ -628,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_strategy_tries_v0_alts_before_buffering_v1_key_overflow() {
+    fn test_build_strategy_rejects_v0_alts_over_account_lock_limit() {
         let validator = Pubkey::new_unique();
         let action: BaseActionTask = BaseActionTaskV1 {
             action: BaseAction {
@@ -649,11 +686,8 @@ mod tests {
         }
         .into();
 
-        let strategy = TaskStrategist::build_strategy(vec![action.into()], &validator, None)
-            .expect("should fall back to v0 + ALTs");
-
-        assert!(!strategy.lookup_tables_keys.is_empty());
-        assert!(matches!(strategy.tasks.as_slice(), [Task::BaseAction(_)]));
+        let result = TaskStrategist::build_strategy(vec![action.into()], &validator, None);
+        assert!(matches!(result, Err(TaskStrategistError::FailedToFit)));
     }
 
     #[test]
@@ -883,63 +917,56 @@ mod tests {
     #[tokio::test]
     async fn test_combined_commit_delivery_formats_without_follow_up() {
         for data_len in [40, 10_240] {
-            for use_alts in [false, true] {
-                let pubkey = Pubkey::new_unique();
-                let mut intent = create_test_intent_bundle(0, &[pubkey], &[]).inner;
-                intent.intent_bundle.commit.as_mut().unwrap().get_committed_accounts_mut()[0]
-                    .account
-                    .data = vec![1; data_len];
-                let BaseActionTask::V1(mut action) = create_test_base_action_task(0) else {
-                    panic!("expected v1 action");
-                };
-                if use_alts {
-                    action.action.account_metas_per_program = (0..65)
-                        .map(|_| ShortAccountMeta {
-                            pubkey: Pubkey::new_unique(),
-                            is_writable: false,
-                        })
-                        .collect();
-                }
-                intent.intent_bundle.standalone_actions.push(action.action);
-                let provider = Arc::new(MockInfoProvider {
-                    base_accounts: HashMap::from([(pubkey, None)]),
-                    ..Default::default()
-                });
-                let commits = TaskBuilder::commit_tasks(&provider, &intent).await.unwrap();
-                let follow_ups = TaskBuilder::follow_up_tasks(&provider, &intent).await.unwrap();
-                assert!(follow_ups.is_empty());
-                let plan =
-                    TaskStrategist::build_plan(commits, follow_ups, &Pubkey::new_unique(), Some(1))
-                        .unwrap();
-                assert!(plan.follow_up.is_none());
-                let strategy = plan.current;
-                assert_eq!(strategy.uses_alts(), use_alts);
-                let Task::CommitFinalize(task) = &strategy.tasks[1] else {
-                    panic!("format fallback must retain CommitFinalize");
-                };
-                assert_eq!(
-                    matches!(task.delivery, CommitDelivery::StateInBuffer),
-                    data_len > 4096
-                );
-            }
+            let pubkey = Pubkey::new_unique();
+            let mut intent = create_test_intent_bundle(0, &[pubkey], &[]).inner;
+            intent.intent_bundle.commit.as_mut().unwrap().get_committed_accounts_mut()[0]
+                .account
+                .data = vec![1; data_len];
+            let BaseActionTask::V1(action) = create_test_base_action_task(0) else {
+                panic!("expected v1 action");
+            };
+            intent.intent_bundle.standalone_actions.push(action.action);
+            let provider = Arc::new(MockInfoProvider {
+                base_accounts: HashMap::from([(pubkey, None)]),
+                ..Default::default()
+            });
+            let commits = TaskBuilder::commit_tasks(&provider, &intent).await.unwrap();
+            let follow_ups = TaskBuilder::follow_up_tasks(&provider, &intent).await.unwrap();
+            assert!(follow_ups.is_empty());
+            let plan =
+                TaskStrategist::build_plan(commits, follow_ups, &Pubkey::new_unique(), Some(1))
+                    .unwrap();
+            assert!(plan.follow_up.is_none());
+            let strategy = plan.current;
+            assert!(!strategy.uses_alts());
+            let Task::CommitFinalize(task) = &strategy.tasks[1] else {
+                panic!("format fallback must retain CommitFinalize");
+            };
+            assert_eq!(
+                matches!(task.delivery, CommitDelivery::StateInBuffer),
+                data_len > 4096
+            );
         }
     }
 
     #[tokio::test]
-    async fn test_build_split_plan_when_combined_compute_budget_exceeded() {
+    async fn test_build_plan_caps_combined_compute_budget() {
         let pubkeys: [Pubkey; 6] = std::array::from_fn(|_| Pubkey::new_unique());
         let intent = create_test_intent_bundle(0, &[], &pubkeys).inner;
         let info_provider = Arc::new(MockInfoProvider { ..Default::default() });
         let commit_tasks = TaskBuilder::commit_tasks(&info_provider, &intent).await.unwrap();
         let follow_up_tasks = TaskBuilder::follow_up_tasks(&info_provider, &intent).await.unwrap();
 
-        // Six commits and six undelegations need 1.44M CU together;
-        // each group fits separately with 720K CU.
+        // Six commits and six undelegations estimate to 1.44M CU together.
         let plan =
             TaskStrategist::build_plan(commit_tasks, follow_up_tasks, &Pubkey::new_unique(), None)
-                .expect("Both transactions fit separately");
+                .expect("The combined transaction should use the capped CU limit");
 
-        assert_eq!(plan.current.tasks.len(), 6);
-        assert_eq!(plan.follow_up.unwrap().tasks.len(), 6);
+        assert_eq!(plan.current.tasks.len(), 12);
+        assert!(plan.follow_up.is_none());
+        assert_eq!(
+            TransactionUtils::tasks_compute_units(&plan.current.tasks, None),
+            TransactionUtils::MAX_COMPUTE_UNIT_LIMIT
+        );
     }
 }

@@ -122,7 +122,7 @@ pub(crate) fn try_get_fee_vault<'a, 'ix_data>(
     fee_vault_idx: u16,
 ) -> Result<(Option<InstructionAccount<'a, 'ix_data>>, usize), InstructionError> {
     let payer_account = get_instruction_account_with_idx(transaction_context, payer_idx)?;
-    // Confined payers are Ephemeral in the engine's exclusive account modes.
+    // Confined payers use Magic mode in the engine's exclusive account modes.
     let payer_requires_fee_vault = payer_account.borrow()?.is(AccountMode::Delegated);
 
     let fee_vault = match get_instruction_pubkey_with_idx(transaction_context, fee_vault_idx) {
@@ -201,11 +201,18 @@ pub const INTENT_TOO_LARGE_ERR: u32 = 0xA000_0002;
 
 pub(crate) fn validate_intent_size(
     intent: &mbv_core::intent::MagicIntentBundle,
+    invoke_context: &InvokeContext<'_, '_>,
 ) -> Result<(), InstructionError> {
-    if mbv_core::intent::limits::is_intent_within_limits(intent, &authority()) {
-        Ok(())
-    } else {
-        Err(InstructionError::Custom(INTENT_TOO_LARGE_ERR))
+    match mbv_core::intent::limits::validate_intent_within_limits(intent, &authority()) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            ic_msg!(invoke_context, "ScheduleCommit ERR: {}", error);
+            Err(if error.is_fit_limit() {
+                InstructionError::Custom(INTENT_TOO_LARGE_ERR)
+            } else {
+                InstructionError::GenericError
+            })
+        }
     }
 }
 

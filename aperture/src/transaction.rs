@@ -89,8 +89,11 @@ pub(crate) fn processed_transaction(
     let sanitized = SanitizedTransaction::try_create(
         versioned,
         MessageHash::Compute,
-        None,
-        SimpleAddressLoader::Disabled,
+        // MBV does not produce consensus votes.
+        Some(false),
+        // Solana invokes the loader even for v0 messages without lookups.
+        // The sanitized Engine view rejects lookup tables at admission.
+        SimpleAddressLoader::Enabled(LoadedAddresses::default()),
         &Default::default(),
     )
     .map_err(|error| RpcError::internal(format!("invalid processed transaction: {error}")))?;
@@ -151,6 +154,7 @@ fn deserialize_transaction(
 }
 
 /// Group CPI instructions with the original top-level instruction index.
+/// Like Solana, omit top-level instructions that made no CPI.
 fn group_inner_instructions(
     groups: impl IntoIterator<Item = impl IntoIterator<Item = InnerInstruction>>,
 ) -> Vec<InnerInstructions> {
@@ -161,6 +165,7 @@ fn group_inner_instructions(
             index: u8::try_from(index).unwrap_or(u8::MAX),
             instructions: instructions.into_iter().collect(),
         })
+        .filter(|group| !group.instructions.is_empty())
         .collect()
 }
 

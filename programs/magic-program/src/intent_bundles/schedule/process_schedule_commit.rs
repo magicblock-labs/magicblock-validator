@@ -233,12 +233,7 @@ pub(crate) fn process_schedule_commit(
         MagicBaseIntent::CommitFinalize(CommitType::Standalone(committed_accounts))
     }
     .into();
-    validate_intent_size(&base_intent).inspect_err(|_| {
-        ic_msg!(
-            invoke_context,
-            "ScheduleCommit ERR: intent is too large to ever fit into transaction",
-        );
-    })?;
+    validate_intent_size(&base_intent, invoke_context)?;
 
     let scheduled_base_intent = ScheduledIntentBundle {
         intent_id,
@@ -251,10 +246,10 @@ pub(crate) fn process_schedule_commit(
     context.add_scheduled_action(scheduled_base_intent);
     context.write_to(context_acc.borrow_mut()?.data_as_mut_slice())?;
 
-    ic_msg!(invoke_context, "Scheduled commit with ID: {}", intent_id);
+    ic_msg!(invoke_context, "Scheduled intent id: {}", intent_id);
     ic_msg!(
         invoke_context,
-        "ScheduledCommitSent outbox: {}",
+        "Outbox for scheduled intent: {}",
         outbox_intent_pda(intent_id),
     );
 

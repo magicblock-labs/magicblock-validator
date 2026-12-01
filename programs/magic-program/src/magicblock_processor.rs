@@ -1,6 +1,9 @@
-use magic_program_api::instruction::{
-    CallbackInstruction, CrankInstruction, EphemeralSystemInstruction, MagicBlockInstruction,
-    OutboxIntentInstruction,
+use magic_program_api::{
+    MAGIC_ACCOUNT_PROGRAM_ID, OUTBOX_INTENT_PROGRAM_ID,
+    instruction::{
+        CallbackInstruction, CrankInstruction, MagicAccountInstruction, MagicBlockInstruction,
+        OutboxIntentInstruction,
+    },
 };
 use solana_instruction::error::InstructionError;
 use solana_log_collector::ic_msg;
@@ -8,11 +11,11 @@ use solana_program_runtime::{declare_process_instruction, invoke_context::Invoke
 use wincode::{SchemaRead, config::DefaultConfig};
 
 use crate::{
-    ephemeral_accounts::{
-        process_close_ephemeral_account, process_close_magic_ata, process_create_ephemeral_account,
-        process_create_magic_ata, process_resize_ephemeral_account,
-    },
     errors::MagicBlockProgramError,
+    magic_accounts::{
+        process_close_magic_account, process_close_magic_ata, process_create_magic_account,
+        process_create_magic_ata, process_resize_magic_account,
+    },
     outbox_intent::{
         process_close_outbox_intent::process_close_outbox_intent,
         process_create_outbox_intent::process_create_outbox_intent,
@@ -89,21 +92,24 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         ScheduledCommitSent(_) => {
             ic_msg!(
                 invoke_context,
-                "MagicBlockInstruction ERR: deprecated, moved into the outbox intent program"
+                "Deprecated MagicBlockInstruction::ScheduledCommitSent; migrate to OutboxIntentInstruction::ScheduledCommitSent via program {}",
+                OUTBOX_INTENT_PROGRAM_ID
             );
             Err(InstructionError::InvalidInstructionData)
         }
         SetIntentExecutionStage { .. } => {
             ic_msg!(
                 invoke_context,
-                "MagicBlockInstruction ERR: deprecated, moved into the outbox intent program"
+                "Deprecated MagicBlockInstruction::SetIntentExecutionStage; migrate to OutboxIntentInstruction::SetIntentExecutionStage via program {}",
+                OUTBOX_INTENT_PROGRAM_ID
             );
             Err(InstructionError::InvalidInstructionData)
         }
         CloseOutboxIntent(_) => {
             ic_msg!(
                 invoke_context,
-                "MagicBlockInstruction ERR: deprecated, moved into the outbox intent program"
+                "Deprecated MagicBlockInstruction::CloseOutboxIntent; migrate to OutboxIntentInstruction::CloseOutboxIntent via program {}",
+                OUTBOX_INTENT_PROGRAM_ID
             );
             Err(InstructionError::InvalidInstructionData)
         }
@@ -117,14 +123,29 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         CancelTask { task_id } => process_cancel_task(signers, invoke_context, task_id),
         DisableExecutableCheck => Ok(()),
         EnableExecutableCheck => Ok(()),
-        CreateEphemeralAccount { data_len } => {
-            process_create_ephemeral_account(invoke_context, transaction_context, data_len)
+        CreateMagicAccount { data_len } => {
+            ic_msg!(
+                invoke_context,
+                "Deprecated MagicBlockInstruction::CreateMagicAccount; migrate to MagicAccountInstruction::CreateMagicAccount via program {}",
+                MAGIC_ACCOUNT_PROGRAM_ID
+            );
+            process_create_magic_account(invoke_context, transaction_context, data_len)
         }
-        ResizeEphemeralAccount { new_data_len } => {
-            process_resize_ephemeral_account(invoke_context, transaction_context, new_data_len)
+        ResizeMagicAccount { new_data_len } => {
+            ic_msg!(
+                invoke_context,
+                "Deprecated MagicBlockInstruction::ResizeMagicAccount; migrate to MagicAccountInstruction::ResizeMagicAccount via program {}",
+                MAGIC_ACCOUNT_PROGRAM_ID
+            );
+            process_resize_magic_account(invoke_context, transaction_context, new_data_len)
         }
-        CloseEphemeralAccount => {
-            process_close_ephemeral_account(invoke_context, transaction_context)
+        CloseMagicAccount => {
+            ic_msg!(
+                invoke_context,
+                "Deprecated MagicBlockInstruction::CloseMagicAccount; migrate to MagicAccountInstruction::CloseMagicAccount via program {}",
+                MAGIC_ACCOUNT_PROGRAM_ID
+            );
+            process_close_magic_account(invoke_context, transaction_context)
         }
         AddActionCallback(args) => process_add_action_callback(signers, invoke_context, args),
         EvictAccount { .. } => composition_removed(invoke_context, "EvictAccount"),
@@ -175,21 +196,21 @@ declare_process_instruction!(CrankEntrypoint, DEFAULT_COMPUTE_UNITS, |invoke_con
 });
 
 declare_process_instruction!(
-    EphemeralSystemEntrypoint,
+    MagicAccountEntrypoint,
     DEFAULT_COMPUTE_UNITS,
     |invoke_context| {
-        let instruction: EphemeralSystemInstruction = deserialize_instruction(invoke_context)?;
+        let instruction: MagicAccountInstruction = deserialize_instruction(invoke_context)?;
         let transaction_context = &invoke_context.transaction_context;
 
         match instruction {
-            EphemeralSystemInstruction::CreateEphemeralAccount { data_len } => {
-                process_create_ephemeral_account(invoke_context, transaction_context, data_len)
+            MagicAccountInstruction::CreateMagicAccount { data_len } => {
+                process_create_magic_account(invoke_context, transaction_context, data_len)
             }
-            EphemeralSystemInstruction::ResizeEphemeralAccount { new_data_len } => {
-                process_resize_ephemeral_account(invoke_context, transaction_context, new_data_len)
+            MagicAccountInstruction::ResizeMagicAccount { new_data_len } => {
+                process_resize_magic_account(invoke_context, transaction_context, new_data_len)
             }
-            EphemeralSystemInstruction::CloseEphemeralAccount => {
-                process_close_ephemeral_account(invoke_context, transaction_context)
+            MagicAccountInstruction::CloseMagicAccount => {
+                process_close_magic_account(invoke_context, transaction_context)
             }
         }
     }
