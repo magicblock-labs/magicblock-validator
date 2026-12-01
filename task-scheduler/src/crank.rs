@@ -165,4 +165,48 @@ mod tests {
         // Different authority, same id -> different crank (per-authority namespace).
         assert_ne!(crank_pubkey(&a, 1), crank_pubkey(&b, 1));
     }
+
+    #[test]
+    fn test_create_reschedule_tx_size_matches_serialized_transaction() {
+        use magic_root_interface::MagicRootInstruction;
+        use solana_keypair::Keypair;
+        use solana_signer::Signer;
+        use solana_transaction::Transaction;
+
+        let sponsor = Keypair::new();
+        let authority = Pubkey::new_unique();
+        let crank = crank_pubkey(&authority, 42);
+        let inner = Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[1, 2, 3, 4],
+            (0..11).map(|_| AccountMeta::new(Pubkey::new_unique(), false)).collect(),
+        );
+        let wrapped =
+            execute_crank_instruction(crank, authority, 42, std::slice::from_ref(&inner)).unwrap();
+        let create_ix = build_create_ix(
+            &sponsor.pubkey(),
+            &authority,
+            42,
+            crank,
+            0,
+            1,
+            1,
+            std::slice::from_ref(&inner),
+        )
+        .unwrap();
+        let cancel_ix = ephemeral::cancel(sponsor.pubkey(), crank, sponsor.pubkey());
+        let nonce_ix = MagicRootInstruction::Nonce(7).compose(sponsor.pubkey()).unwrap();
+        let tx = Transaction::new_signed_with_payer(
+            &[cancel_ix, create_ix, nonce_ix],
+            Some(&sponsor.pubkey()),
+            &[&sponsor],
+            Default::default(),
+        );
+        let serialized_len = wincode::serialized_size(&tx).unwrap() as usize;
+        assert_eq!(
+            serialized_len,
+            program::crank::create_reschedule_tx_size(&wrapped)
+        );
+        assert!(serialized_len <= program::crank::MAX_LEGACY_TX_SIZE);
+    }
 }

@@ -348,18 +348,27 @@ mod engine_tests {
         account
     }
 
-    fn unsigned_sysvar_ix() -> Instruction {
+    fn unsigned_sysvar_ix() -> (Instruction, Vec<(Pubkey, AccountSharedData)>) {
+        let mut writable_accounts = Vec::new();
         let mut metas: Vec<AccountMeta> = (0..10)
             .map(|i| {
+                let key = Pubkey::new_unique();
                 if matches!(i, 0 | 1 | 3 | 4 | 5 | 6) {
-                    AccountMeta::new(Pubkey::new_unique(), false)
+                    writable_accounts.push((
+                        key,
+                        AccountSharedData::new(1_000_000, 0, &CHECK_SYSVAR_CRANK_ID),
+                    ));
+                    AccountMeta::new(key, false)
                 } else {
-                    AccountMeta::new_readonly(Pubkey::new_unique(), false)
+                    AccountMeta::new_readonly(key, false)
                 }
             })
             .collect();
         metas.push(AccountMeta::new_readonly(instructions_sysvar::ID, false));
-        Instruction::new_with_bytes(CHECK_SYSVAR_CRANK_ID, &[1, 2, 3, 4], metas)
+        (
+            Instruction::new_with_bytes(CHECK_SYSVAR_CRANK_ID, &[1, 2, 3, 4], metas),
+            writable_accounts,
+        )
     }
 
     fn trigger(crank: Pubkey, cranker: Pubkey, nonce: u8) -> Instruction {
@@ -441,7 +450,7 @@ mod engine_tests {
     async fn unsigned_sysvar_crank_program_check_succeeds() {
         let (payer, task_id, counter) = (Pubkey::new_unique(), 42i64, Pubkey::new_unique());
         let crank = crank_pubkey(&payer, task_id);
-        let sysvar_ix = unsigned_sysvar_ix();
+        let (sysvar_ix, mut seed_accounts) = unsigned_sysvar_ix();
         let wrapped = execute_crank_instruction(
             crank,
             payer,
@@ -459,7 +468,8 @@ mod engine_tests {
                 Some(&wrapped),
             );
             replayed = scheduled_ixs_from_crank(acct.data()).unwrap();
-            vec![(crank, acct)]
+            seed_accounts.push((crank, acct));
+            seed_accounts
         })
         .await;
         assert_eq!(replayed, vec![wrapped]);
@@ -706,15 +716,15 @@ mod engine_tests {
         let hydra_elf =
             std::fs::read(std::env::var("HYDRA_EPHEMERAL_SO").expect("HYDRA_EPHEMERAL_SO env var"))
                 .expect("read HYDRA_EPHEMERAL_SO");
+        let (sysvar_ix, mut seed_accounts) = unsigned_sysvar_ix();
         let (counter_a, counter_b) = (Pubkey::new_unique(), Pubkey::new_unique());
         let mut engine = start_engine(counter_a, Some(hydra_elf), |_| {
-            vec![
-                (
-                    MAGIC_ACCOUNT_VAULT_PUBKEY,
-                    AccountSharedData::new(1_000_000, 0, &system_program::ID),
-                ),
-                (counter_b, AccountSharedData::new(1_000_000, 8, &V42_ID)),
-            ]
+            seed_accounts.push((
+                MAGIC_ACCOUNT_VAULT_PUBKEY,
+                AccountSharedData::new(1_000_000, 0, &system_program::ID),
+            ));
+            seed_accounts.push((counter_b, AccountSharedData::new(1_000_000, 8, &V42_ID)));
+            seed_accounts
         })
         .await;
         let validator = engine.authority();
@@ -723,7 +733,7 @@ mod engine_tests {
         let runs = [
             (
                 1001i64,
-                vec![unsigned_sysvar_ix(), transfer(SOURCE, counter_a, 1)],
+                vec![sysvar_ix, transfer(SOURCE, counter_a, 1)],
                 counter_a,
             ),
             (

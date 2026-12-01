@@ -10,9 +10,9 @@
 use std::collections::HashMap;
 
 use hydra_api::{
-    consts::{MAX_ACCOUNTS, MAX_DATA_LEN, MAX_INSTRUCTIONS},
+    consts::{MAX_ACCOUNTS, MAX_DATA_LEN, MAX_INSTRUCTIONS, SERIALIZED_META_SIZE},
     ephemeral,
-    instruction::ephemeral as ephemeral_ix,
+    instruction::{CREATE_FIXED_PREFIX_LEN, CREATE_IX_HEADER_LEN, ephemeral as ephemeral_ix},
 };
 use magic_program_api::{
     CRANK_PROGRAM_ID,
@@ -25,6 +25,25 @@ use thiserror::Error;
 
 /// Ephemeral Hydra program ID (`eHyd5...`).
 pub const HYDRA_PROGRAM_ID: Pubkey = Pubkey::new_from_array(ephemeral::ID.to_bytes());
+
+/// Legacy Solana transaction wire-size limit (`PACKET_DATA_SIZE`).
+pub const MAX_LEGACY_TX_SIZE: usize = 1232;
+
+/// Fixed wire overhead of the worst-case `TaskSchedulerService` submission
+/// (`[cancel_ix, create_ix, nonce_ix]` with 1 signature, 6 static keys, and the
+/// Hydra `Create` fixed header + single-instruction header), excluding the
+/// variable `SERIALIZED_META_SIZE * accounts.len() + data.len()` payload.
+const RESCHEDULE_TX_FIXED_OVERHEAD: usize = 65 // 1 signature (compact-u16 + 64B)
+    + 3 // message header
+    + 1 + 6 * 32 // 6 static keys: sponsor, crank, vault, magic, hydra, magic_root
+    + 32 // recent blockhash
+    + 1 // 3 instructions
+    + 9 // cancel_ix (1 prog + 1 len + 5 accs + 1 len + 1 data)
+    + 8 // create_ix header (1 prog + 1 len + 4 accs + 2 compact-u16 data len)
+    + 16 // nonce_ix (1 prog + 1 len + 1 acc + 1 len + 12 wincode data)
+    + 1 // CREATE discriminator
+    + CREATE_FIXED_PREFIX_LEN
+    + CREATE_IX_HEADER_LEN;
 
 /// Errors produced when compiling a task into [`CrankInstruction::ExecuteCrank`].
 #[derive(Error, Debug)]
@@ -41,8 +60,19 @@ pub enum CrankBuildError {
     #[error("compiled ExecuteCrank data is {len} bytes, exceeding Hydra limit {max}")]
     DataTooLarge { len: usize, max: usize },
 
+    #[error("wrapped Hydra create/reschedule transaction is {len} bytes, exceeding limit {max}")]
+    TransactionTooLarge { len: usize, max: usize },
+
     #[error("failed to serialize ExecuteCrank instruction: {0}")]
     Serialization(#[from] wincode::WriteError),
+}
+
+/// Exact wire size in bytes of the worst-case `[cancel, create, nonce]`
+/// legacy transaction that `TaskSchedulerService` submits for `wrapped`.
+pub fn create_reschedule_tx_size(wrapped: &Instruction) -> usize {
+    RESCHEDULE_TX_FIXED_OVERHEAD
+        + SERIALIZED_META_SIZE * wrapped.accounts.len()
+        + wrapped.data.len()
 }
 
 /// Hydra cranks use a 32-byte seed where Magic Program tasks use an `i64` ID.
@@ -75,8 +105,10 @@ pub fn crank_pubkey(authority: &Pubkey, task_id: i64) -> Pubkey {
 /// - Every outer account has `is_signer = false` so unmodified `hydra-ephemeral`
 ///   accepts it at `Create` and replays it verbatim at `Trigger`.
 /// - Inner instructions reference outer accounts by `u8` index to avoid
-///   duplicating 32-byte pubkeys in instruction data and stay well within
-///   Hydra's `MAX_DATA_LEN` and Solana's legacy transaction MTU.
+///   duplicating 32-byte pubkeys in instruction data.
+/// - Enforces both Hydra's template bounds (`MAX_INSTRUCTIONS`, `MAX_ACCOUNTS`,
+///   `MAX_DATA_LEN`) and that the resulting worst-case `[cancel, create, nonce]`
+///   legacy transaction fits within [`MAX_LEGACY_TX_SIZE`] (1,232 bytes).
 pub fn execute_crank_instruction(
     crank: Pubkey,
     authority: Pubkey,
@@ -166,11 +198,20 @@ pub fn execute_crank_instruction(
         });
     }
 
-    Ok(Instruction {
+    let wrapped = Instruction {
         program_id: CRANK_PROGRAM_ID,
         accounts,
         data,
-    })
+    };
+    let tx_len = create_reschedule_tx_size(&wrapped);
+    if tx_len > MAX_LEGACY_TX_SIZE {
+        return Err(CrankBuildError::TransactionTooLarge {
+            len: tx_len,
+            max: MAX_LEGACY_TX_SIZE,
+        });
+    }
+
+    Ok(wrapped)
 }
 
 #[cfg(test)]
@@ -305,6 +346,20 @@ mod tests {
         assert!(matches!(
             execute_crank_instruction(crank, authority, 1, &[too_many_accounts]),
             Err(CrankBuildError::TooManyAccounts { .. })
+        ));
+
+        // Fits Hydra's per-instruction limits (`MAX_ACCOUNTS`, `MAX_DATA_LEN`)
+        // but exceeds the 1,232-byte legacy create/reschedule transaction limit.
+        let exceeds_tx_mtu = Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[],
+            (0..25)
+                .map(|_| AccountMeta::new_readonly(Pubkey::new_unique(), false))
+                .collect(),
+        );
+        assert!(matches!(
+            execute_crank_instruction(crank, authority, 1, &[exceeds_tx_mtu]),
+            Err(CrankBuildError::TransactionTooLarge { .. })
         ));
     }
 
