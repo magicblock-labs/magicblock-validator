@@ -123,7 +123,11 @@ mod tests {
             )
         };
         let cu_at = |ix: &Instruction| {
-            &ix.data[1 + CREATE_FIXED_PREFIX_LEN - 4..1 + CREATE_FIXED_PREFIX_LEN]
+            u32::from_le_bytes(
+                ix.data[1 + CREATE_FIXED_PREFIX_LEN - 4..1 + CREATE_FIXED_PREFIX_LEN]
+                    .try_into()
+                    .unwrap(),
+            )
         };
 
         let raw = build_create_ix(
@@ -139,7 +143,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prog_at(&raw), inner_prog);
-        assert_eq!(cu_at(&raw), &0u32.to_le_bytes());
+        assert_eq!(cu_at(&raw), 0);
 
         let wrapped =
             execute_crank_instruction(crank, authority, 42, std::slice::from_ref(&inner)).unwrap();
@@ -156,7 +160,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prog_at(&create), CRANK_PROGRAM_ID);
-        assert_eq!(cu_at(&create), &LEGACY_CRANK_CU_LIMIT.to_le_bytes());
+        assert_eq!(cu_at(&create), LEGACY_CRANK_CU_LIMIT);
 
         let tx = Transaction::new_signed_with_payer(
             &[
