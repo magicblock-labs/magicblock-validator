@@ -26,8 +26,13 @@ pub const HYDRA_PROGRAM_ID: Pubkey = Pubkey::new_from_array(ephemeral::ID.to_byt
 /// Legacy Solana transaction wire-size limit (`PACKET_DATA_SIZE`).
 pub const MAX_LEGACY_TX_SIZE: usize = 1232;
 
-/// Domain prefix separating wrapped legacy crank seeds from raw Hydra crank seeds.
-const LEGACY_CRANK_SEED_PREFIX: &[u8] = b"legacy-crank-v1";
+/// Immutable `Crank.cu_limit` tag set on wrapped legacy cranks (matching
+/// Solana's default 200k/ix budget for `[Trigger, ExecuteCrank]`).
+///
+/// Pre-deploy and non-legacy cranks created by `TaskSchedulerService` always
+/// have `cu_limit == 0`, so requiring this exact tag in `ExecuteCrank` blocks
+/// pre-deploy planted cranks without changing the public `crank_pubkey` PDA.
+pub const LEGACY_CRANK_CU_LIMIT: u32 = 400_000;
 
 /// Fixed wire overhead of the worst-case `[cancel, create, nonce]` legacy
 /// transaction submitted by `TaskSchedulerService`, excluding the variable
@@ -74,30 +79,14 @@ pub fn create_reschedule_tx_size(wrapped: &Instruction) -> usize {
         + wrapped.data.len()
 }
 
-/// Raw Hydra crank seed for `(authority, task_id)`: `sha256(authority || task_id)`.
+/// Hydra crank seed for `(authority, task_id)`: `sha256(authority || task_id)`.
 pub fn task_crank_seed(authority: &Pubkey, task_id: i64) -> [u8; 32] {
     solana_sha256_hasher::hashv(&[authority.as_ref(), &task_id.to_le_bytes()]).to_bytes()
 }
 
-/// Domain-separated Hydra crank seed for wrapped legacy cranks:
-/// `sha256(b"legacy-crank-v1" || authority || task_id)`.
-pub fn legacy_crank_seed(authority: &Pubkey, task_id: i64) -> [u8; 32] {
-    solana_sha256_hasher::hashv(&[
-        LEGACY_CRANK_SEED_PREFIX,
-        authority.as_ref(),
-        &task_id.to_le_bytes(),
-    ])
-    .to_bytes()
-}
-
-/// Derives the deterministic raw Hydra crank PDA for `(authority, task_id)`.
+/// Derives the deterministic ephemeral Hydra crank PDA for `(authority, task_id)`.
 pub fn crank_pubkey(authority: &Pubkey, task_id: i64) -> Pubkey {
     ephemeral_ix::find_crank_pda(&task_crank_seed(authority, task_id)).0
-}
-
-/// Derives the deterministic wrapped legacy crank PDA for `(authority, task_id)`.
-pub fn legacy_crank_pubkey(authority: &Pubkey, task_id: i64) -> Pubkey {
-    ephemeral_ix::find_crank_pda(&legacy_crank_seed(authority, task_id)).0
 }
 
 /// Compiles `instructions` into a single [`CrankInstruction::ExecuteCrank`]
@@ -218,7 +207,7 @@ mod tests {
     #[test]
     fn template_deduplicates_accounts_and_merges_writability() {
         let authority = Pubkey::new_unique();
-        let crank = legacy_crank_pubkey(&authority, 7);
+        let crank = crank_pubkey(&authority, 7);
         let shared = Pubkey::new_unique();
         let program = Pubkey::new_unique();
         let instructions = vec![
@@ -257,7 +246,7 @@ mod tests {
     #[test]
     fn rejects_empty_and_oversized_tasks() {
         let authority = Pubkey::new_unique();
-        let crank = legacy_crank_pubkey(&authority, 1);
+        let crank = crank_pubkey(&authority, 1);
         assert!(matches!(
             execute_crank_instruction(crank, authority, 1, &[]),
             Err(CrankBuildError::EmptyInstructions)
@@ -305,12 +294,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_seed_is_domain_separated_from_raw_seed() {
+    fn task_crank_seed_is_namespaced_by_authority_and_id() {
         let a = Pubkey::new_unique();
         let b = Pubkey::new_unique();
-        assert_ne!(legacy_crank_seed(&a, 1), task_crank_seed(&a, 1));
-        assert_ne!(legacy_crank_pubkey(&a, 1), crank_pubkey(&a, 1));
-        assert_ne!(legacy_crank_seed(&a, 1), legacy_crank_seed(&a, 2));
-        assert_ne!(legacy_crank_seed(&a, 1), legacy_crank_seed(&b, 1));
+        assert_eq!(task_crank_seed(&a, 1), task_crank_seed(&a, 1));
+        assert_ne!(task_crank_seed(&a, 1), task_crank_seed(&a, 2));
+        assert_ne!(task_crank_seed(&a, 1), task_crank_seed(&b, 1));
     }
 }

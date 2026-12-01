@@ -18,11 +18,12 @@ crash.
 
 **Deprecated.** New programs should create Hydra cranks directly and verify them
 with `require_hydra_crank`. As a temporary backward-compatibility shim (remove
-once callers migrate), self-scheduled `ScheduleTask` CPIs targeting the calling
-program are wrapped in `CrankInstruction::ExecuteCrank` under a
-domain-separated crank seed (`sha256(b"legacy-crank-v1" || authority || task_id)`)
-so unmodified `hydra-ephemeral` replays them through `CRANK_PROGRAM_ID`. Direct
-client and cross-program tasks remain on plain Hydra replay.
+once callers migrate), newly scheduled self-scheduled `ScheduleTask` CPIs
+targeting the calling program are wrapped in `CrankInstruction::ExecuteCrank`
+(tagged with `LEGACY_CRANK_CU_LIMIT`) so unmodified `hydra-ephemeral` replays
+them through `CRANK_PROGRAM_ID`. Direct client and cross-program tasks remain on
+plain Hydra replay, and existing raw Hydra cranks retain their stored
+instructions until rescheduled.
 
 ## Configuration
 

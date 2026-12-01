@@ -1,29 +1,23 @@
 use std::time::Duration as StdDuration;
 
 use hydra_api::instruction::{CreateArgs, SchedMeta, ScheduledIx, ephemeral};
-use program::crank::{execute_crank_instruction, legacy_crank_seed, task_crank_seed};
+use program::crank::{LEGACY_CRANK_CU_LIMIT, execute_crank_instruction, task_crank_seed};
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 
 use crate::errors::TaskSchedulerResult;
 
-/// Derives the deterministic raw Hydra crank account address for a task.
+/// Derives the deterministic Hydra crank account address for a task.
 pub fn crank_pubkey(authority: &Pubkey, task_id: i64) -> Pubkey {
     program::crank::crank_pubkey(authority, task_id)
-}
-
-/// Derives the deterministic domain-separated Hydra crank address for a
-/// self-scheduled legacy `ScheduleTask` CPI.
-pub fn legacy_crank_pubkey(authority: &Pubkey, task_id: i64) -> Pubkey {
-    program::crank::legacy_crank_pubkey(authority, task_id)
 }
 
 /// Builds the Hydra `Create` instruction for a scheduled task.
 ///
 /// **Backward-compatibility shim (temporary):** when `legacy` is true, wraps
 /// `instructions` in [`program::instruction::CrankInstruction::ExecuteCrank`]
-/// under [`legacy_crank_seed`]; otherwise keeps plain Hydra replay under
-/// [`task_crank_seed`]. Remove the `legacy` branch once callers migrate.
+/// and tags `cu_limit` with [`LEGACY_CRANK_CU_LIMIT`]; otherwise keeps plain
+/// Hydra replay (`cu_limit = 0`). Remove the `legacy` branch once callers migrate.
 #[allow(clippy::too_many_arguments)]
 pub fn build_create_ix(
     sponsor: &Pubkey,
@@ -36,11 +30,12 @@ pub fn build_create_ix(
     instructions: &[Instruction],
     legacy: bool,
 ) -> TaskSchedulerResult<Instruction> {
-    let (seed, ixs) = if legacy {
+    let seed = task_crank_seed(authority, task_id);
+    let (ixs, cu_limit) = if legacy {
         let wrapped = execute_crank_instruction(crank, *authority, task_id, instructions)?;
-        (legacy_crank_seed(authority, task_id), vec![wrapped])
+        (vec![wrapped], LEGACY_CRANK_CU_LIMIT)
     } else {
-        (task_crank_seed(authority, task_id), instructions.to_vec())
+        (instructions.to_vec(), 0)
     };
 
     let metas: Vec<Vec<SchedMeta>> = ixs
@@ -75,7 +70,7 @@ pub fn build_create_ix(
             interval_slots,
             remaining: iterations,
             priority_tip: 0,
-            cu_limit: 0,
+            cu_limit,
             scheduled: &scheduled,
         },
     ))
@@ -144,7 +139,7 @@ mod tests {
             &sponsor,
             &authority,
             1,
-            legacy_crank_pubkey(&authority, 1),
+            crank_pubkey(&authority, 1),
             0,
             1,
             1,
@@ -153,13 +148,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(first_scheduled_program(&legacy), CRANK_PROGRAM_ID);
+        assert_eq!(
+            &legacy.data[1 + CREATE_FIXED_PREFIX_LEN - 4..1 + CREATE_FIXED_PREFIX_LEN],
+            &LEGACY_CRANK_CU_LIMIT.to_le_bytes()
+        );
+        assert_eq!(
+            &raw.data[1 + CREATE_FIXED_PREFIX_LEN - 4..1 + CREATE_FIXED_PREFIX_LEN],
+            &0u32.to_le_bytes()
+        );
     }
 
     #[test]
     fn test_create_reschedule_tx_size_matches_serialized_transaction() {
         let sponsor = Keypair::new();
         let authority = Pubkey::new_unique();
-        let crank = legacy_crank_pubkey(&authority, 42);
+        let crank = crank_pubkey(&authority, 42);
         let inner = Instruction::new_with_bytes(
             Pubkey::new_unique(),
             &[1, 2, 3, 4],
@@ -210,6 +213,5 @@ mod tests {
         assert_eq!(crank_pubkey(&a, 1), crank_pubkey(&a, 1));
         assert_ne!(crank_pubkey(&a, 1), crank_pubkey(&a, 2));
         assert_ne!(crank_pubkey(&a, 1), crank_pubkey(&b, 1));
-        assert_ne!(crank_pubkey(&a, 1), legacy_crank_pubkey(&a, 1));
     }
 }

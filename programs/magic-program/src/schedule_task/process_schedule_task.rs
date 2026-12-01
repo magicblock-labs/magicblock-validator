@@ -8,7 +8,7 @@ use solana_program_runtime::invoke_context::InvokeContext;
 use solana_pubkey::Pubkey;
 
 use crate::{
-    crank::{execute_crank_instruction, legacy_crank_pubkey},
+    crank::{crank_pubkey, execute_crank_instruction},
     schedule_task::validate_cranks_instructions,
     utils::accounts::get_instruction_pubkey_with_idx,
 };
@@ -98,7 +98,7 @@ pub(crate) fn process_schedule_task(
         .is_some_and(|caller| args.instructions.iter().all(|ix| ix.program_id == caller));
 
     if legacy {
-        let crank = legacy_crank_pubkey(&payer_pubkey, args.task_id);
+        let crank = crank_pubkey(&payer_pubkey, args.task_id);
         if let Err(err) =
             execute_crank_instruction(crank, payer_pubkey, args.task_id, &args.instructions)
         {

@@ -14,7 +14,7 @@ use solana_program_runtime::invoke_context::InvokeContext;
 use solana_pubkey::Pubkey;
 
 use crate::{
-    crank::{HYDRA_PROGRAM_ID, legacy_crank_seed},
+    crank::{HYDRA_PROGRAM_ID, LEGACY_CRANK_CU_LIMIT, task_crank_seed},
     schedule_task::validate_cranks_instructions,
     utils::accounts::get_instruction_pubkey_with_idx,
     validator::authority as validator_authority,
@@ -22,6 +22,7 @@ use crate::{
 
 const CRANK_AUTHORITY: usize = offset_of!(Crank, authority);
 const CRANK_SEED: usize = offset_of!(Crank, seed);
+const CRANK_CU_LIMIT: usize = offset_of!(Crank, cu_limit);
 const CRANK_AUTHORITY_SIGNER: usize = offset_of!(Crank, authority_signer);
 
 /// Executes the unsigned compiled instructions of a self-scheduled legacy
@@ -106,7 +107,10 @@ fn validate_and_decode(
         {
             return Err(InstructionError::IncorrectAuthority);
         }
-        if data[CRANK_SEED..CRANK_SEED + 32] != legacy_crank_seed(authority, task_id) {
+        if data[CRANK_CU_LIMIT..CRANK_CU_LIMIT + 4] != LEGACY_CRANK_CU_LIMIT.to_le_bytes() {
+            return Err(InstructionError::InvalidAccountData);
+        }
+        if data[CRANK_SEED..CRANK_SEED + 32] != task_crank_seed(authority, task_id) {
             return Err(InstructionError::InvalidSeeds);
         }
     }
@@ -169,7 +173,7 @@ mod engine_tests {
 
     use super::*;
     use crate::{
-        crank::{execute_crank_instruction, legacy_crank_pubkey, task_crank_seed},
+        crank::{crank_pubkey, execute_crank_instruction},
         magicblock_processor::{CrankEntrypoint, Entrypoint},
         utils::{accounts::get_instruction_account_with_idx, instruction_utils::InstructionUtils},
     };
@@ -261,11 +265,13 @@ mod engine_tests {
         authority: Pubkey,
         seed: [u8; 32],
         authority_signer: u8,
+        cu_limit: u32,
         template: Option<&Instruction>,
     ) -> AccountSharedData {
         let mut data = vec![0u8; CRANK_HEADER_SIZE];
         data[CRANK_AUTHORITY..CRANK_AUTHORITY + 32].copy_from_slice(authority.as_ref());
         data[CRANK_SEED..CRANK_SEED + 32].copy_from_slice(&seed);
+        data[CRANK_CU_LIMIT..CRANK_CU_LIMIT + 4].copy_from_slice(&cu_limit.to_le_bytes());
         data[CRANK_AUTHORITY_SIGNER] = authority_signer;
         if let Some(ix) = template {
             let start = data.len();
@@ -358,7 +364,7 @@ mod engine_tests {
             Pubkey::new_unique(),
             Pubkey::new_unique(),
         );
-        let crank = legacy_crank_pubkey(&payer, task_id);
+        let crank = crank_pubkey(&payer, task_id);
         let sysvar_ix = Instruction::new_with_bytes(
             CHECK_SYSVAR_ID,
             &[1, 2, 3, 4],
@@ -379,8 +385,9 @@ mod engine_tests {
         let engine = start_engine(counter, |validator| {
             let acct = crank_account(
                 validator,
-                legacy_crank_seed(&payer, task_id),
+                task_crank_seed(&payer, task_id),
                 1,
+                LEGACY_CRANK_CU_LIMIT,
                 Some(&wrapped),
             );
             replayed = scheduled_ixs_from_crank(acct.data()).unwrap();
@@ -412,51 +419,50 @@ mod engine_tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn security_gates_and_predeploy_seed_isolation() {
+    async fn security_gates_and_predeploy_crank_isolation() {
         use InstructionError::*;
         let (user, task_id, counter) = (Pubkey::new_unique(), 7i64, Pubkey::new_unique());
-        let crank_good = legacy_crank_pubkey(&user, task_id);
-        let [c_any, c_unsig, c_foreign, c_owner, c_raw, c_other] =
+        let crank_good = crank_pubkey(&user, task_id);
+        let [c_any, c_unsig, c_foreign, c_owner, c_predeploy, c_other] =
             std::array::from_fn(|_| Pubkey::new_unique());
         let exec =
             execute_crank_instruction(crank_good, user, task_id, &[transfer(SOURCE, counter, 1)])
                 .unwrap();
 
         let engine = start_engine(counter, |v| {
+            let seed = task_crank_seed(&user, task_id);
             vec![
                 (
                     crank_good,
-                    crank_account(v, legacy_crank_seed(&user, task_id), 1, Some(&exec)),
+                    crank_account(v, seed, 1, LEGACY_CRANK_CU_LIMIT, Some(&exec)),
                 ),
                 (
                     c_any,
-                    crank_account(v, legacy_crank_seed(&user, task_id), 1, None),
+                    crank_account(v, seed, 1, LEGACY_CRANK_CU_LIMIT, None),
                 ),
                 (
                     c_unsig,
-                    crank_account(v, legacy_crank_seed(&user, task_id), 0, None),
+                    crank_account(v, seed, 0, LEGACY_CRANK_CU_LIMIT, None),
                 ),
                 (
                     c_foreign,
-                    crank_account(
-                        Pubkey::new_unique(),
-                        legacy_crank_seed(&user, task_id),
-                        1,
-                        None,
-                    ),
+                    crank_account(Pubkey::new_unique(), seed, 1, LEGACY_CRANK_CU_LIMIT, None),
                 ),
                 (
                     c_owner,
                     AccountSharedData::new(1_000_000, CRANK_HEADER_SIZE, &NOOP_ID),
                 ),
-                // Pre-deploy crank planted under the raw unprefixed seed.
-                (
-                    c_raw,
-                    crank_account(v, task_crank_seed(&user, task_id), 1, None),
-                ),
+                // Pre-deploy / non-legacy crank created with `cu_limit == 0`.
+                (c_predeploy, crank_account(v, seed, 1, 0, None)),
                 (
                     c_other,
-                    crank_account(v, legacy_crank_seed(&user, task_id + 1), 1, None),
+                    crank_account(
+                        v,
+                        task_crank_seed(&user, task_id + 1),
+                        1,
+                        LEGACY_CRANK_CU_LIMIT,
+                        None,
+                    ),
                 ),
             ]
         })
@@ -505,7 +511,7 @@ mod engine_tests {
             (vec![trig(c_owner, 0), exec.clone()], InvalidAccountOwner),
             (vec![trig(c_unsig, 0), exec.clone()], IncorrectAuthority),
             (vec![trig(c_foreign, 0), exec.clone()], IncorrectAuthority),
-            (vec![trig(c_raw, 0), exec.clone()], InvalidSeeds),
+            (vec![trig(c_predeploy, 0), exec.clone()], InvalidAccountData),
             (vec![trig(c_other, 0), exec.clone()], InvalidSeeds),
             (vec![trig(c_unsig, 0), with_signer], PrivilegeEscalation),
             (vec![trig(c_unsig, 0), cpi_ix], IncorrectProgramId),
