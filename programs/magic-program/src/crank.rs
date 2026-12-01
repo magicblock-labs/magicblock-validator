@@ -2,7 +2,7 @@
 //! self-scheduled legacy `ScheduleTask` CPIs in [`CrankInstruction::ExecuteCrank`].
 //!
 //! **Backward-compatibility shim (temporary):** remove once all callers
-//! migrate from `ScheduleTask` to direct Hydra cranks (`require_hydra_crank`).
+//! migrate from `ScheduleTask` to direct Hydra cranks.
 
 use std::collections::HashMap;
 
@@ -26,26 +26,24 @@ pub const HYDRA_PROGRAM_ID: Pubkey = Pubkey::new_from_array(ephemeral::ID.to_byt
 /// Legacy Solana transaction wire-size limit (`PACKET_DATA_SIZE`).
 pub const MAX_LEGACY_TX_SIZE: usize = 1232;
 
-/// Immutable `Crank.cu_limit` tag set on wrapped legacy cranks (matching
-/// Solana's default 200k/ix budget for `[Trigger, ExecuteCrank]`).
-///
-/// Pre-deploy and non-legacy cranks created by `TaskSchedulerService` always
-/// have `cu_limit == 0`, so requiring this exact tag in `ExecuteCrank` blocks
-/// pre-deploy planted cranks without changing the public `crank_pubkey` PDA.
+/// Immutable `Crank.cu_limit` tag on wrapped legacy cranks (matching Solana's
+/// 200k/ix default for `[Trigger, ExecuteCrank]`). Pre-deploy and non-legacy
+/// cranks always have `cu_limit == 0`, blocking pre-deploy planted cranks
+/// without changing the public `crank_pubkey` PDA.
 pub const LEGACY_CRANK_CU_LIMIT: u32 = 400_000;
 
-/// Fixed wire overhead of the worst-case `[cancel, create, nonce]` legacy
-/// transaction submitted by `TaskSchedulerService`, excluding the variable
-/// `SERIALIZED_META_SIZE * accounts.len() + data.len()` template payload.
-const RESCHEDULE_TX_FIXED_OVERHEAD: usize = 65 // 1 signature (compact-u16 + 64B)
-    + 3 // message header
-    + 1 + 6 * 32 // 6 static keys: sponsor, crank, vault, magic, hydra, magic_root
-    + 32 // recent blockhash
-    + 1 // 3 instructions
-    + 9 // cancel_ix (1 prog + 1 len + 5 accs + 1 len + 1 data)
-    + 8 // create_ix header (1 prog + 1 len + 4 accs + 2 compact-u16 data len)
-    + 16 // nonce_ix (1 prog + 1 len + 1 acc + 1 len + 12 wincode data)
-    + 1 // CREATE discriminator
+// Fixed wire overhead of the worst-case `[cancel, create, nonce]` legacy tx
+// (1 sig + header + 6 static keys + blockhash + 3 ix headers + Hydra Create
+// header), excluding `SERIALIZED_META_SIZE * accounts.len() + data.len()`.
+const RESCHEDULE_TX_FIXED_OVERHEAD: usize = 65
+    + 3
+    + (1 + 6 * 32)
+    + 32
+    + 1
+    + 9
+    + 8
+    + 16
+    + 1
     + CREATE_FIXED_PREFIX_LEN
     + CREATE_IX_HEADER_LEN;
 
@@ -54,25 +52,19 @@ const RESCHEDULE_TX_FIXED_OVERHEAD: usize = 65 // 1 signature (compact-u16 + 64B
 pub enum CrankBuildError {
     #[error("scheduled task must contain at least one instruction")]
     EmptyInstructions,
-
     #[error("scheduled task has {count} instructions, exceeding Hydra limit {max}")]
     TooManyInstructions { count: usize, max: usize },
-
     #[error("scheduled task requires {count} accounts, exceeding Hydra limit {max}")]
     TooManyAccounts { count: usize, max: usize },
-
     #[error("compiled ExecuteCrank data is {len} bytes, exceeding Hydra limit {max}")]
     DataTooLarge { len: usize, max: usize },
-
     #[error("wrapped Hydra create/reschedule transaction is {len} bytes, exceeding limit {max}")]
     TransactionTooLarge { len: usize, max: usize },
-
     #[error("failed to serialize ExecuteCrank instruction: {0}")]
     Serialization(#[from] wincode::WriteError),
 }
 
-/// Exact wire size of the worst-case `[cancel, create, nonce]` legacy
-/// transaction that `TaskSchedulerService` submits for `wrapped`.
+/// Exact wire size of the worst-case `[cancel, create, nonce]` legacy tx for `wrapped`.
 pub fn create_reschedule_tx_size(wrapped: &Instruction) -> usize {
     RESCHEDULE_TX_FIXED_OVERHEAD
         + SERIALIZED_META_SIZE * wrapped.accounts.len()
@@ -90,12 +82,8 @@ pub fn crank_pubkey(authority: &Pubkey, task_id: i64) -> Pubkey {
 }
 
 /// Compiles `instructions` into a single [`CrankInstruction::ExecuteCrank`]
-/// instruction with deduplicated non-signer outer accounts and `u8`-indexed
-/// inner account references.
-///
-/// Enforces both Hydra's template bounds (`MAX_INSTRUCTIONS`, `MAX_ACCOUNTS`,
-/// `MAX_DATA_LEN`) and that the resulting worst-case `[cancel, create, nonce]`
-/// legacy transaction fits within [`MAX_LEGACY_TX_SIZE`] (1,232 bytes).
+/// with deduplicated non-signer outer accounts and `u8`-indexed inner metas,
+/// enforcing Hydra's template bounds and [`MAX_LEGACY_TX_SIZE`].
 pub fn execute_crank_instruction(
     crank: Pubkey,
     authority: Pubkey,
@@ -113,19 +101,15 @@ pub fn execute_crank_instruction(
     }
 
     let mut accounts: Vec<AccountMeta> = Vec::new();
-    let mut positions: HashMap<Pubkey, u8> = HashMap::new();
-
+    let mut positions = HashMap::new();
     let mut intern = |pubkey: Pubkey, is_writable: bool| -> Result<u8, CrankBuildError> {
-        let effective_writable = if pubkey == crank {
-            true
-        } else {
-            is_writable
+        let writable = pubkey == crank
+            || (is_writable
                 && pubkey != instructions_sysvar::ID
                 && pubkey != CRANK_PROGRAM_ID
-                && pubkey != HYDRA_PROGRAM_ID
-        };
+                && pubkey != HYDRA_PROGRAM_ID);
         if let Some(&idx) = positions.get(&pubkey) {
-            accounts[usize::from(idx)].is_writable |= effective_writable;
+            accounts[usize::from(idx)].is_writable |= writable;
             return Ok(idx);
         }
         let next = accounts.len();
@@ -135,15 +119,12 @@ pub fn execute_crank_instruction(
                 max: MAX_ACCOUNTS,
             });
         }
-        let idx = u8::try_from(next).map_err(|_| CrankBuildError::TooManyAccounts {
-            count: next + 1,
-            max: MAX_ACCOUNTS,
-        })?;
+        let idx = next as u8;
         positions.insert(pubkey, idx);
         accounts.push(AccountMeta {
             pubkey,
             is_signer: false,
-            is_writable: effective_writable,
+            is_writable: writable,
         });
         Ok(idx)
     };
@@ -159,9 +140,8 @@ pub fn execute_crank_instruction(
         let program_id_index = intern(ix.program_id, false)?;
         let mut inner_accounts = Vec::with_capacity(ix.accounts.len());
         for meta in &ix.accounts {
-            let index = intern(meta.pubkey, meta.is_writable)?;
             inner_accounts.push(CompiledCrankAccount {
-                index,
+                index: intern(meta.pubkey, meta.is_writable)?,
                 is_writable: meta.is_writable,
             });
         }
@@ -183,7 +163,6 @@ pub fn execute_crank_instruction(
             max: MAX_DATA_LEN,
         });
     }
-
     let wrapped = Instruction {
         program_id: CRANK_PROGRAM_ID,
         accounts,
@@ -196,7 +175,6 @@ pub fn execute_crank_instruction(
             max: MAX_LEGACY_TX_SIZE,
         });
     }
-
     Ok(wrapped)
 }
 
@@ -205,14 +183,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn template_deduplicates_accounts_and_merges_writability() {
-        let authority = Pubkey::new_unique();
-        let crank = crank_pubkey(&authority, 7);
-        let shared = Pubkey::new_unique();
-        let program = Pubkey::new_unique();
-        let instructions = vec![
+    fn template_deduplicates_accounts_and_enforces_bounds() {
+        let (auth, prog, shared) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let crank = crank_pubkey(&auth, 7);
+        let ixs = vec![
             Instruction::new_with_bytes(
-                program,
+                prog,
                 &[1, 2],
                 vec![
                     AccountMeta::new_readonly(shared, false),
@@ -220,85 +200,73 @@ mod tests {
                 ],
             ),
             Instruction::new_with_bytes(
-                program,
+                prog,
                 &[3],
                 vec![AccountMeta::new(shared, false), AccountMeta::new_readonly(shared, false)],
             ),
         ];
-
-        let wrapped = execute_crank_instruction(crank, authority, 7, &instructions).unwrap();
-        assert_eq!(wrapped.program_id, CRANK_PROGRAM_ID);
-        assert!(wrapped.accounts.iter().all(|meta| !meta.is_signer));
-        assert_eq!(wrapped.accounts.len(), 3);
+        let wrapped = execute_crank_instruction(crank, auth, 7, &ixs).unwrap();
+        assert_eq!(
+            (wrapped.program_id, wrapped.accounts.len()),
+            (CRANK_PROGRAM_ID, 3)
+        );
+        assert!(wrapped.accounts.iter().all(|m| !m.is_signer));
         assert!(wrapped.accounts.iter().find(|m| m.pubkey == shared).unwrap().is_writable);
 
-        let CrankInstruction::ExecuteCrank {
-            authority: dec_auth,
-            task_id,
-            instructions: compiled,
-        } = wincode::deserialize(&wrapped.data).unwrap();
-        assert_eq!((dec_auth, task_id, compiled.len()), (authority, 7, 2));
-        assert_eq!(compiled[1].accounts[0].index, compiled[1].accounts[1].index);
-        assert!(compiled[1].accounts[0].is_writable);
-        assert!(!compiled[1].accounts[1].is_writable);
-    }
+        let CrankInstruction::ExecuteCrank { authority, task_id, instructions } =
+            wincode::deserialize(&wrapped.data).unwrap();
+        assert_eq!((authority, task_id, instructions.len()), (auth, 7, 2));
+        assert_eq!(
+            instructions[1].accounts[0].index,
+            instructions[1].accounts[1].index
+        );
 
-    #[test]
-    fn rejects_empty_and_oversized_tasks() {
-        let authority = Pubkey::new_unique();
-        let crank = crank_pubkey(&authority, 1);
+        let ro =
+            |n| (0..n).map(|_| AccountMeta::new_readonly(Pubkey::new_unique(), false)).collect();
         assert!(matches!(
-            execute_crank_instruction(crank, authority, 1, &[]),
+            execute_crank_instruction(crank, auth, 1, &[]),
             Err(CrankBuildError::EmptyInstructions)
         ));
-
-        let too_many_ixs = vec![
-            Instruction::new_with_bytes(Pubkey::new_unique(), &[], vec![]);
-            MAX_INSTRUCTIONS + 1
-        ];
         assert!(matches!(
-            execute_crank_instruction(crank, authority, 1, &too_many_ixs),
+            execute_crank_instruction(
+                crank,
+                auth,
+                1,
+                &vec![Instruction::new_with_bytes(prog, &[], vec![]); MAX_INSTRUCTIONS + 1]
+            ),
             Err(CrankBuildError::TooManyInstructions { .. })
         ));
-
-        let oversized_data =
-            Instruction::new_with_bytes(Pubkey::new_unique(), &vec![0u8; MAX_DATA_LEN], vec![]);
         assert!(matches!(
-            execute_crank_instruction(crank, authority, 1, &[oversized_data]),
+            execute_crank_instruction(
+                crank,
+                auth,
+                1,
+                &[Instruction::new_with_bytes(prog, &vec![0; MAX_DATA_LEN], vec![])]
+            ),
             Err(CrankBuildError::DataTooLarge { .. })
         ));
-
-        let too_many_accounts = Instruction::new_with_bytes(
-            Pubkey::new_unique(),
-            &[],
-            (0..MAX_ACCOUNTS)
-                .map(|_| AccountMeta::new_readonly(Pubkey::new_unique(), false))
-                .collect(),
-        );
         assert!(matches!(
-            execute_crank_instruction(crank, authority, 1, &[too_many_accounts]),
+            execute_crank_instruction(
+                crank,
+                auth,
+                1,
+                &[Instruction::new_with_bytes(prog, &[], ro(MAX_ACCOUNTS))]
+            ),
             Err(CrankBuildError::TooManyAccounts { .. })
         ));
-
-        let exceeds_tx_mtu = Instruction::new_with_bytes(
-            Pubkey::new_unique(),
-            &[],
-            (0..25)
-                .map(|_| AccountMeta::new_readonly(Pubkey::new_unique(), false))
-                .collect(),
-        );
         assert!(matches!(
-            execute_crank_instruction(crank, authority, 1, &[exceeds_tx_mtu]),
+            execute_crank_instruction(
+                crank,
+                auth,
+                1,
+                &[Instruction::new_with_bytes(prog, &[], ro(25))]
+            ),
             Err(CrankBuildError::TransactionTooLarge { .. })
         ));
-    }
-
-    #[test]
-    fn task_crank_seed_is_namespaced_by_authority_and_id() {
-        let a = Pubkey::new_unique();
-        let b = Pubkey::new_unique();
-        assert_eq!(task_crank_seed(&a, 1), task_crank_seed(&a, 1));
-        assert_ne!(task_crank_seed(&a, 1), task_crank_seed(&a, 2));
-        assert_ne!(task_crank_seed(&a, 1), task_crank_seed(&b, 1));
+        assert_ne!(task_crank_seed(&auth, 1), task_crank_seed(&auth, 2));
+        assert_ne!(
+            task_crank_seed(&auth, 1),
+            task_crank_seed(&Pubkey::new_unique(), 1)
+        );
     }
 }

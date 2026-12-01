@@ -12,6 +12,7 @@ use solana_instruction::{
 use solana_log_collector::ic_msg;
 use solana_program_runtime::invoke_context::InvokeContext;
 use solana_pubkey::Pubkey;
+use solana_sdk_ids::{compute_budget, sysvar::instructions as instructions_sysvar};
 
 use crate::{
     crank::{HYDRA_PROGRAM_ID, LEGACY_CRANK_CU_LIMIT, task_crank_seed},
@@ -62,20 +63,17 @@ fn validate_and_decode(
         return Err(InstructionError::UnsupportedProgramId);
     }
     if current.get_stack_height() != TRANSACTION_LEVEL_STACK_HEIGHT {
-        ic_msg!(invoke_context, "ExecuteCrank ERR: must be top-level");
         return Err(InstructionError::IncorrectProgramId);
     }
-
     let num_accounts = current.get_number_of_instruction_accounts();
     for idx in 0..num_accounts {
         if current.is_instruction_account_signer(idx)? {
-            ic_msg!(invoke_context, "ExecuteCrank ERR: cannot carry tx signers");
             return Err(InstructionError::PrivilegeEscalation);
         }
     }
 
-    // Walk back to the preceding top-level instruction so CPIs inside Hydra
-    // `Trigger` do not break lookup.
+    // Walk back to the preceding top-level instruction so CPIs inside `Trigger`
+    // do not break lookup.
     let trigger = (0..current.get_index_in_trace())
         .rev()
         .find_map(|idx| {
@@ -86,11 +84,30 @@ fn validate_and_decode(
     if trigger.get_program_key()? != &HYDRA_PROGRAM_ID
         || trigger.get_instruction_data().first() != Some(&TRIGGER)
     {
-        ic_msg!(
-            invoke_context,
-            "ExecuteCrank ERR: must follow hydra Trigger"
-        );
         return Err(InstructionError::InvalidInstructionData);
+    }
+
+    // Only ComputeBudget may precede `Trigger`, and nothing may follow
+    // `ExecuteCrank`, matching `hydra-cranker`'s standalone tx layout.
+    for idx in 0..trigger.get_index_in_trace() {
+        let ix = tc.get_instruction_context_at_index_in_trace(idx)?;
+        if ix.get_stack_height() == TRANSACTION_LEVEL_STACK_HEIGHT
+            && ix.get_program_key()? != &compute_budget::ID
+        {
+            return Err(InstructionError::InvalidInstructionData);
+        }
+    }
+    {
+        let sysvar = trigger.try_borrow_instruction_account(2)?;
+        let sv = sysvar.get_data();
+        if sysvar.get_key() != &instructions_sysvar::ID || sv.len() < 4 {
+            return Err(InstructionError::InvalidAccountData);
+        }
+        let num_ix = u16::from_le_bytes([sv[0], sv[1]]) as usize;
+        let cur_ix = u16::from_le_bytes([sv[sv.len() - 2], sv[sv.len() - 1]]) as usize;
+        if cur_ix + 1 != num_ix {
+            return Err(InstructionError::InvalidInstructionData);
+        }
     }
 
     {
@@ -167,7 +184,6 @@ mod engine_tests {
     use solana_program_runtime::{
         declare_process_instruction, solana_sbpf::program::BuiltinFunctionDefinition,
     };
-    use solana_sdk_ids::sysvar::instructions as instructions_sysvar;
     use solana_transaction::TransactionError;
     use v42_calculator_interface::builder::transfer;
 
@@ -184,8 +200,7 @@ mod engine_tests {
     const NOOP_ID: Pubkey = Pubkey::new_from_array([74; 32]);
     const SOURCE: Pubkey = Pubkey::from_str_const("Source1111111111111111111111111111111111111");
 
-    // Mirrors `hydra-ephemeral` `Trigger`'s byte-for-byte `verify_followup`
-    // check, optionally making a CPI when `data[1] == 1`.
+    // Mirrors `hydra-ephemeral` `Trigger`'s `verify_followup`, optionally CPI'ing when `data[1] == 1`.
     declare_process_instruction!(TriggerStub, 1, |invoke_context| {
         let do_cpi = {
             let tc = &*invoke_context.transaction_context;
@@ -193,9 +208,6 @@ mod engine_tests {
             let sv_acc = get_instruction_account_with_idx(tc, 2)?;
             let (cr, sv) = (cr_acc.borrow()?, sv_acc.borrow()?);
             let (cr, sv) = (cr.data(), sv.data());
-            if cr.len() < CRANK_HEADER_SIZE || sv.len() < 4 {
-                return Err(InstructionError::InvalidAccountData);
-            }
             let len = u16::from_le_bytes([cr[CRANK_REGION_LEN], cr[CRANK_REGION_LEN + 1]]) as usize;
             if len > 0 {
                 let target = u16::from_le_bytes([sv[sv.len() - 2], sv[sv.len() - 1]]) as usize + 1;
@@ -204,7 +216,6 @@ mod engine_tests {
                 }
                 let start = u16::from_le_bytes([sv[2 + 2 * target], sv[3 + 2 * target]]) as usize;
                 if start + len > sv.len() - 2
-                    || CRANK_HEADER_SIZE + len > cr.len()
                     || sv[start..start + len] != cr[CRANK_HEADER_SIZE..CRANK_HEADER_SIZE + len]
                 {
                     return Err(InstructionError::InvalidInstructionData);
@@ -222,7 +233,6 @@ mod engine_tests {
         Ok(())
     });
 
-    // Unsigned callee verifying `current_ix.program_id == CRANK_PROGRAM_ID`.
     declare_process_instruction!(CheckSysvarCrank, 1, |invoke_context| {
         let tc = &*invoke_context.transaction_context;
         let ix = tc.get_current_instruction_context()?;
@@ -262,17 +272,17 @@ mod engine_tests {
     declare_process_instruction!(NoopProgram, 1, |_ctx| { Ok(()) });
 
     fn crank_account(
-        authority: Pubkey,
+        auth: Pubkey,
         seed: [u8; 32],
-        authority_signer: u8,
-        cu_limit: u32,
+        signer: u8,
+        cu: u32,
         template: Option<&Instruction>,
     ) -> AccountSharedData {
         let mut data = vec![0u8; CRANK_HEADER_SIZE];
-        data[CRANK_AUTHORITY..CRANK_AUTHORITY + 32].copy_from_slice(authority.as_ref());
+        data[CRANK_AUTHORITY..CRANK_AUTHORITY + 32].copy_from_slice(auth.as_ref());
         data[CRANK_SEED..CRANK_SEED + 32].copy_from_slice(&seed);
-        data[CRANK_CU_LIMIT..CRANK_CU_LIMIT + 4].copy_from_slice(&cu_limit.to_le_bytes());
-        data[CRANK_AUTHORITY_SIGNER] = authority_signer;
+        data[CRANK_CU_LIMIT..CRANK_CU_LIMIT + 4].copy_from_slice(&cu.to_le_bytes());
+        data[CRANK_AUTHORITY_SIGNER] = signer;
         if let Some(ix) = template {
             let start = data.len();
             data.extend_from_slice(&(ix.accounts.len() as u16).to_le_bytes());
@@ -307,19 +317,14 @@ mod engine_tests {
         )
     }
 
-    fn count(engine: &TestEngine, counter: Pubkey) -> u64 {
-        u64::from_le_bytes(engine.get_account(counter).unwrap().data()[..8].try_into().unwrap())
-    }
-
-    fn ix_err(result: Result<(), TransactionError>) -> InstructionError {
-        match result {
-            Err(TransactionError::InstructionError(_, err)) => err,
+    fn ix_err(r: Result<(), TransactionError>) -> InstructionError {
+        match r {
+            Err(TransactionError::InstructionError(_, e)) => e,
             other => panic!("expected InstructionError, got {other:?}"),
         }
     }
 
     async fn start_engine(
-        counter: Pubkey,
         build_accounts: impl FnOnce(Pubkey) -> Vec<(Pubkey, AccountSharedData)>,
     ) -> TestEngine {
         let dirs = Dirs::default();
@@ -341,12 +346,7 @@ mod engine_tests {
         );
         builder.builtins.insert(CPI_CALLER_ID, (CpiCaller::vm, CpiCaller::codegen));
         builder.builtins.insert(NOOP_ID, (NoopProgram::vm, NoopProgram::codegen));
-        let mut accounts = vec![
-            (counter, AccountSharedData::new(1_000_000, 8, &V42_ID)),
-            (SOURCE, AccountSharedData::new(1_000_000, 8, &V42_ID)),
-        ];
-        accounts.extend(build_accounts(validator));
-        for (key, account) in accounts {
+        for (key, account) in build_accounts(validator) {
             builder.possibly_missing_accounts.insert(
                 key,
                 AccountBuilder::from(account).mode(AccountMode::Delegated).build(),
@@ -357,85 +357,41 @@ mod engine_tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn unsigned_sysvar_crank_program_check_succeeds_even_after_trigger_cpi() {
-        let (payer, task_id, counter, state) = (
-            Pubkey::new_unique(),
-            42i64,
-            Pubkey::new_unique(),
-            Pubkey::new_unique(),
-        );
-        let crank = crank_pubkey(&payer, task_id);
+    async fn execute_crank_succeeds_and_enforces_security_gates() {
+        use InstructionError::*;
+        let [user, counter, state, c_any, c_unsig, c_foreign, c_owner, c_predeploy, c_other] =
+            std::array::from_fn(|_| Pubkey::new_unique());
+        let task_id = 42i64;
+        let crank_good = crank_pubkey(&user, task_id);
         let sysvar_ix = Instruction::new_with_bytes(
             CHECK_SYSVAR_ID,
-            &[1, 2, 3, 4],
+            &[1, 2],
             vec![
                 AccountMeta::new(state, false),
                 AccountMeta::new_readonly(instructions_sysvar::ID, false),
             ],
         );
-        let wrapped = execute_crank_instruction(
-            crank,
-            payer,
+        let exec = execute_crank_instruction(
+            crank_good,
+            user,
             task_id,
             &[sysvar_ix.clone(), transfer(SOURCE, counter, 1)],
         )
         .unwrap();
-
         let mut replayed = Vec::new();
-        let engine = start_engine(counter, |validator| {
-            let acct = crank_account(
-                validator,
-                task_crank_seed(&payer, task_id),
-                1,
-                LEGACY_CRANK_CU_LIMIT,
-                Some(&wrapped),
-            );
-            replayed = scheduled_ixs_from_crank(acct.data()).unwrap();
+
+        let engine = start_engine(|v| {
+            let seed = task_crank_seed(&user, task_id);
+            let good_acct = crank_account(v, seed, 1, LEGACY_CRANK_CU_LIMIT, Some(&exec));
+            replayed = scheduled_ixs_from_crank(good_acct.data()).unwrap();
             vec![
+                (counter, AccountSharedData::new(1_000_000, 8, &V42_ID)),
+                (SOURCE, AccountSharedData::new(1_000_000, 8, &V42_ID)),
                 (
                     state,
                     AccountSharedData::new(1_000_000, 0, &CHECK_SYSVAR_ID),
                 ),
-                (crank, acct),
-            ]
-        })
-        .await;
-        assert_eq!(replayed, vec![wrapped]);
-        let cranker = engine.authority();
-
-        assert_eq!(
-            ix_err(engine.execute(&[sysvar_ix]).await),
-            InstructionError::IncorrectAuthority
-        );
-        for (nonce, do_cpi) in [(0, false), (1, true)] {
-            engine
-                .execute(&[trigger(crank, cranker, do_cpi, nonce), replayed[0].clone()])
-                .await
-                .unwrap();
-        }
-        assert_eq!(count(&engine, counter), 2);
-        engine.close().await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn security_gates_and_predeploy_crank_isolation() {
-        use InstructionError::*;
-        let (user, task_id, counter) = (Pubkey::new_unique(), 7i64, Pubkey::new_unique());
-        let crank_good = crank_pubkey(&user, task_id);
-        let [c_any, c_unsig, c_foreign, c_owner, c_predeploy, c_other] =
-            std::array::from_fn(|_| Pubkey::new_unique());
-        let exec =
-            execute_crank_instruction(crank_good, user, task_id, &[transfer(SOURCE, counter, 1)])
-                .unwrap();
-
-        let engine = start_engine(counter, |v| {
-            let seed = task_crank_seed(&user, task_id);
-            vec![
-                (
-                    crank_good,
-                    crank_account(v, seed, 1, LEGACY_CRANK_CU_LIMIT, Some(&exec)),
-                ),
+                (crank_good, good_acct),
                 (
                     c_any,
                     crank_account(v, seed, 1, LEGACY_CRANK_CU_LIMIT, None),
@@ -452,7 +408,6 @@ mod engine_tests {
                     c_owner,
                     AccountSharedData::new(1_000_000, CRANK_HEADER_SIZE, &NOOP_ID),
                 ),
-                // Pre-deploy / non-legacy crank created with `cu_limit == 0`.
                 (c_predeploy, crank_account(v, seed, 1, 0, None)),
                 (
                     c_other,
@@ -467,8 +422,26 @@ mod engine_tests {
             ]
         })
         .await;
+        assert_eq!(replayed, vec![exec.clone()]);
         let cranker = engine.authority();
         let trig = |c, n| trigger(c, cranker, false, n);
+
+        // Direct replay fails; ComputeBudget prefix and Trigger-with-CPI succeed.
+        assert_eq!(
+            ix_err(engine.execute(&[sysvar_ix]).await),
+            IncorrectAuthority
+        );
+        let mut cu_data = [2u8; 5];
+        cu_data[1..5].copy_from_slice(&LEGACY_CRANK_CU_LIMIT.to_le_bytes());
+        let cu_limit = Instruction::new_with_bytes(compute_budget::ID, &cu_data, vec![]);
+        engine
+            .execute(&[cu_limit, trig(crank_good, 0), replayed[0].clone()])
+            .await
+            .unwrap();
+        engine
+            .execute(&[trigger(crank_good, cranker, true, 1), replayed[0].clone()])
+            .await
+            .unwrap();
 
         let mut with_signer = exec.clone();
         with_signer.accounts.push(AccountMeta::new(cranker, true));
@@ -497,9 +470,17 @@ mod engine_tests {
             vec![],
         );
 
-        let bad: Vec<(Vec<Instruction>, InstructionError)> = vec![
+        for (ixs, expected) in [
             (vec![exec.clone()], InvalidInstructionData),
             (vec![noop.clone(), exec.clone()], InvalidInstructionData),
+            (
+                vec![noop.clone(), trig(crank_good, 3), exec.clone()],
+                InvalidInstructionData,
+            ),
+            (
+                vec![trig(crank_good, 4), exec.clone(), noop.clone()],
+                InvalidInstructionData,
+            ),
             (
                 vec![trig(c_unsig, 0), noop, exec.clone()],
                 InvalidInstructionData,
@@ -517,18 +498,22 @@ mod engine_tests {
             (vec![trig(c_unsig, 0), cpi_ix], IncorrectProgramId),
             (vec![trig(c_any, 1), nested], IncorrectProgramId),
             (vec![trig(c_any, 2), empty], InvalidInstructionData),
-        ];
-        for (ixs, expected) in bad {
+        ] {
             assert_eq!(ix_err(engine.execute(ixs.as_slice()).await), expected);
         }
-        assert_eq!(count(&engine, counter), 0);
+        assert_eq!(
+            u64::from_le_bytes(
+                engine.get_account(counter).unwrap().data()[..8].try_into().unwrap()
+            ),
+            2
+        );
         engine.close().await;
     }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn schedule_task_sets_legacy_only_for_self_scheduled_cpi() {
-        let engine = start_engine(Pubkey::new_unique(), |_| vec![]).await;
+        let engine = start_engine(|_| vec![]).await;
         let payer = engine.authority();
         let mut rx = engine.transactions().subscribe_service_messages().unwrap();
 

@@ -7,17 +7,17 @@ use solana_pubkey::Pubkey;
 
 use crate::errors::TaskSchedulerResult;
 
-/// Derives the deterministic Hydra crank account address for a task.
+/// Derives the deterministic hydra crank account address for a task.
 pub fn crank_pubkey(authority: &Pubkey, task_id: i64) -> Pubkey {
     program::crank::crank_pubkey(authority, task_id)
 }
 
-/// Builds the Hydra `Create` instruction for a scheduled task.
+/// Builds the hydra `Create` instruction for a task.
 ///
 /// **Backward-compatibility shim (temporary):** when `legacy` is true, wraps
 /// `instructions` in [`program::instruction::CrankInstruction::ExecuteCrank`]
-/// and tags `cu_limit` with [`LEGACY_CRANK_CU_LIMIT`]; otherwise keeps plain
-/// Hydra replay (`cu_limit = 0`). Remove the `legacy` branch once callers migrate.
+/// with `cu_limit = LEGACY_CRANK_CU_LIMIT`; otherwise keeps plain Hydra replay
+/// (`cu_limit = 0`). Remove the `legacy` branch once callers migrate.
 #[allow(clippy::too_many_arguments)]
 pub fn build_create_ix(
     sponsor: &Pubkey,
@@ -32,13 +32,15 @@ pub fn build_create_ix(
 ) -> TaskSchedulerResult<Instruction> {
     let seed = task_crank_seed(authority, task_id);
     let (ixs, cu_limit) = if legacy {
-        let wrapped = execute_crank_instruction(crank, *authority, task_id, instructions)?;
-        (vec![wrapped], LEGACY_CRANK_CU_LIMIT)
+        (
+            vec![execute_crank_instruction(crank, *authority, task_id, instructions)?],
+            LEGACY_CRANK_CU_LIMIT,
+        )
     } else {
         (instructions.to_vec(), 0)
     };
 
-    let metas: Vec<Vec<SchedMeta>> = ixs
+    let metas_per_ix: Vec<Vec<SchedMeta>> = ixs
         .iter()
         .map(|ix| {
             ix.accounts
@@ -52,7 +54,7 @@ pub fn build_create_ix(
         .collect();
     let scheduled: Vec<ScheduledIx<'_>> = ixs
         .iter()
-        .zip(&metas)
+        .zip(metas_per_ix.iter())
         .map(|(ix, metas)| ScheduledIx {
             program_id: ix.program_id.to_bytes(),
             metas: metas.as_slice(),
@@ -71,7 +73,7 @@ pub fn build_create_ix(
             remaining: iterations,
             priority_tip: 0,
             cu_limit,
-            scheduled: &scheduled,
+            scheduled: scheduled.as_slice(),
         },
     ))
 }
@@ -102,30 +104,33 @@ mod tests {
 
     use super::*;
 
-    fn first_scheduled_program(create: &Instruction) -> Pubkey {
-        let start = 1 + CREATE_FIXED_PREFIX_LEN + 3;
-        Pubkey::new_from_array(
-            create.data[start..1 + CREATE_FIXED_PREFIX_LEN + CREATE_IX_HEADER_LEN]
-                .try_into()
-                .unwrap(),
-        )
-    }
-
     #[test]
-    fn test_build_create_ix_wraps_legacy_and_preserves_raw() {
-        let (sponsor, authority, inner_prog, target) = (
-            Pubkey::new_unique(),
-            Pubkey::new_unique(),
-            Pubkey::new_unique(),
-            Pubkey::new_unique(),
+    fn test_build_create_ix_wrapping_cu_limit_and_tx_size() {
+        let sponsor = Keypair::new();
+        let (authority, inner_prog) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let crank = crank_pubkey(&authority, 42);
+        let inner = Instruction::new_with_bytes(
+            inner_prog,
+            &[1, 2, 3, 4],
+            (0..11).map(|_| AccountMeta::new(Pubkey::new_unique(), false)).collect(),
         );
-        let inner =
-            Instruction::new_with_bytes(inner_prog, &[1, 2], vec![AccountMeta::new(target, false)]);
+        let prog_at = |ix: &Instruction| {
+            Pubkey::new_from_array(
+                ix.data[1 + CREATE_FIXED_PREFIX_LEN + 3
+                    ..1 + CREATE_FIXED_PREFIX_LEN + CREATE_IX_HEADER_LEN]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let cu_at = |ix: &Instruction| {
+            &ix.data[1 + CREATE_FIXED_PREFIX_LEN - 4..1 + CREATE_FIXED_PREFIX_LEN]
+        };
+
         let raw = build_create_ix(
-            &sponsor,
+            &sponsor.pubkey(),
             &authority,
-            1,
-            crank_pubkey(&authority, 1),
+            42,
+            crank,
             0,
             1,
             1,
@@ -133,44 +138,12 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(first_scheduled_program(&raw), inner_prog);
+        assert_eq!(prog_at(&raw), inner_prog);
+        assert_eq!(cu_at(&raw), &0u32.to_le_bytes());
 
-        let legacy = build_create_ix(
-            &sponsor,
-            &authority,
-            1,
-            crank_pubkey(&authority, 1),
-            0,
-            1,
-            1,
-            std::slice::from_ref(&inner),
-            true,
-        )
-        .unwrap();
-        assert_eq!(first_scheduled_program(&legacy), CRANK_PROGRAM_ID);
-        assert_eq!(
-            &legacy.data[1 + CREATE_FIXED_PREFIX_LEN - 4..1 + CREATE_FIXED_PREFIX_LEN],
-            &LEGACY_CRANK_CU_LIMIT.to_le_bytes()
-        );
-        assert_eq!(
-            &raw.data[1 + CREATE_FIXED_PREFIX_LEN - 4..1 + CREATE_FIXED_PREFIX_LEN],
-            &0u32.to_le_bytes()
-        );
-    }
-
-    #[test]
-    fn test_create_reschedule_tx_size_matches_serialized_transaction() {
-        let sponsor = Keypair::new();
-        let authority = Pubkey::new_unique();
-        let crank = crank_pubkey(&authority, 42);
-        let inner = Instruction::new_with_bytes(
-            Pubkey::new_unique(),
-            &[1, 2, 3, 4],
-            (0..11).map(|_| AccountMeta::new(Pubkey::new_unique(), false)).collect(),
-        );
         let wrapped =
             execute_crank_instruction(crank, authority, 42, std::slice::from_ref(&inner)).unwrap();
-        let create_ix = build_create_ix(
+        let create = build_create_ix(
             &sponsor.pubkey(),
             &authority,
             42,
@@ -182,10 +155,15 @@ mod tests {
             true,
         )
         .unwrap();
-        let cancel_ix = ephemeral::cancel(sponsor.pubkey(), crank, sponsor.pubkey());
-        let nonce_ix = MagicRootInstruction::Nonce(7).compose(sponsor.pubkey()).unwrap();
+        assert_eq!(prog_at(&create), CRANK_PROGRAM_ID);
+        assert_eq!(cu_at(&create), &LEGACY_CRANK_CU_LIMIT.to_le_bytes());
+
         let tx = Transaction::new_signed_with_payer(
-            &[cancel_ix, create_ix, nonce_ix],
+            &[
+                ephemeral::cancel(sponsor.pubkey(), crank, sponsor.pubkey()),
+                create,
+                MagicRootInstruction::Nonce(7).compose(sponsor.pubkey()).unwrap(),
+            ],
             Some(&sponsor.pubkey()),
             &[&sponsor],
             Default::default(),
@@ -209,9 +187,13 @@ mod tests {
 
     #[test]
     fn test_crank_pubkey_namespaced_by_authority_and_id() {
-        let (a, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        // Deterministic.
         assert_eq!(crank_pubkey(&a, 1), crank_pubkey(&a, 1));
+        // Different task id -> different crank.
         assert_ne!(crank_pubkey(&a, 1), crank_pubkey(&a, 2));
+        // Different authority, same id -> different crank (per-authority namespace).
         assert_ne!(crank_pubkey(&a, 1), crank_pubkey(&b, 1));
     }
 }

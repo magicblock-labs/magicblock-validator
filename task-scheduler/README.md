@@ -16,8 +16,9 @@ crash.
 
 ## Crank execution
 
-**Deprecated.** New programs should create Hydra cranks directly and verify them
-with `require_hydra_crank`. As a temporary backward-compatibility shim (remove
+**Deprecated.** New programs should create Hydra cranks directly and
+authenticate execution by checking the preceding Hydra `Trigger` instruction via
+the instructions sysvar. As a temporary backward-compatibility shim (remove
 once callers migrate), newly scheduled self-scheduled `ScheduleTask` CPIs
 targeting the calling program are wrapped in `CrankInstruction::ExecuteCrank`
 (tagged with `LEGACY_CRANK_CU_LIMIT`) so unmodified `hydra-ephemeral` replays
