@@ -113,7 +113,7 @@ impl AccountEncoder {
         }
 
         enum PendingRow {
-            Encoded(RpcResult<UiAccount>),
+            Encoded(UiAccount),
             NeedsMint { account: AccountSharedData, mint: TokenMint },
         }
 
@@ -126,7 +126,7 @@ impl AccountEncoder {
                 }
                 Some(match self.token_mint(account) {
                     Some(mint) => PendingRow::NeedsMint { account: account.clone(), mint },
-                    None => PendingRow::Encoded(self.encode_checked(pubkey, account, None)),
+                    None => PendingRow::Encoded(self.encode_ui(pubkey, account, None)),
                 })
             })
             .map_err(RpcError::internal)?
@@ -136,7 +136,8 @@ impl AccountEncoder {
         let loader = accounts.loader();
         let unix_timestamp = engine.blocks().latest().time;
         let mut mint_cache = HashMap::new();
-        rows.into_iter()
+        Ok(rows
+            .into_iter()
             .filter_map(|(pubkey, row)| {
                 let account = match row {
                     PendingRow::Encoded(account) => account,
@@ -146,12 +147,12 @@ impl AccountEncoder {
                                 .entry(mint)
                                 .or_insert_with(|| mint.read(&loader, unix_timestamp))
                         });
-                        self.encode_checked(&pubkey, &account, metadata)
+                        self.encode_ui(&pubkey, &account, metadata)
                     }
                 };
-                account.map(|account| self.program_row(program, pubkey, account)).transpose()
+                self.program_row(program, pubkey, account)
             })
-            .collect()
+            .collect())
     }
 
     /// Unlike direct reads, parsed token program results omit rows that fall back to binary.
