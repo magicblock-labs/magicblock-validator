@@ -45,9 +45,9 @@ impl ExecutionContext {
                 transaction: TransactionProgress::Submitted(pending.transaction.signature),
             };
             // Resolve the old transaction before building replacement work: it may still land.
-            let succeeded =
-                resolve_pending_signature(&self.intent_client, &pending.transaction).await?;
-            if succeeded {
+            if let Some(Ok(())) =
+                resolve_pending_signature(&self.intent_client, &pending.transaction).await?
+            {
                 report.progress.transaction =
                     TransactionProgress::Confirmed(pending.transaction.signature);
                 if !pending.has_follow_up {
