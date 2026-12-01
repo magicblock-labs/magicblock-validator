@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod errors;
+pub mod legacy_crank;
 mod magic_accounts;
 mod magic_context;
 mod schedule_task;

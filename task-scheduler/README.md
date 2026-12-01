@@ -24,4 +24,16 @@ restarts.
 See [scheduled tasks](https://github.com/magicblock-labs/knowledge-base/blob/main/projects/magicblock-validator/scheduled-tasks.md)
 for detailed authority and recovery constraints.
 
+## Crank execution context
+
+For both client and CPI scheduling requests, the scheduler stores each target
+instruction inside a validator-signed Crank wrapper. Hydra verifies the batch
+in order. Each target sees Crank as the top-level program in the instructions
+sysvar. Each wrapper adds one account meta and 64 signature bytes.
+
+Hydra verifies the instructions stored at creation. During an upgrade, pause
+the external cranker and reschedule active unwrapped tasks before restarting
+it. Rescheduling resets the cadence and iteration count to the supplied
+schedule. For finite tasks, use the remaining count.
+
 [Back to workspace](../README.md)

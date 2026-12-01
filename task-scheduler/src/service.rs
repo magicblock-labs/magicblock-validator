@@ -133,7 +133,7 @@ impl Processor {
     }
 
     /// Creates and funds a crank, atomically replacing it on reschedule.
-    async fn schedule(&self, task: ScheduleTaskRequest) -> TaskSchedulerResult<()> {
+    async fn schedule(&self, mut task: ScheduleTaskRequest) -> TaskSchedulerResult<()> {
         if !is_valid_task_interval(task.execution_interval_millis) || task.iterations <= 0 {
             return Ok(());
         }
@@ -150,6 +150,9 @@ impl Processor {
         let iterations = if task.iterations == i64::MAX { 0 } else { task.iterations as u64 };
 
         let sponsor = self.engine.signer().pubkey();
+        for instruction in &mut task.instructions {
+            program::legacy_crank::wrap_instruction(instruction, &crank, self.engine.signer())?;
+        }
         let create_ix = build_create_ix(
             &sponsor,
             &task.authority,
