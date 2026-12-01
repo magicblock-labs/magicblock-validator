@@ -16,20 +16,13 @@ crash.
 
 ## Crank execution
 
-**Deprecated.** New programs should create Hydra cranks directly and verify
-Hydra crank execution from the instructions sysvar with
-`ephemeral_rollups_sdk::crank::hydra::require_hydra_crank` (or the Pinocchio
-equivalent).
-
-To keep legacy `ScheduleTask` programs working on unmodified `hydra-ephemeral`
-and `hydra-cranker`, every task scheduled via `MagicBlockInstruction::ScheduleTask`
-is wrapped into a single compact `CrankInstruction::ExecuteCrank` instruction
-with zero outer signer metas. On each trigger, `hydra-ephemeral` byte-verifies
-`ExecuteCrank` verbatim, and the Crank program verifies the preceding `Trigger`
-and validator-created crank `(authority, task_id)` seed before invoking the
-task's instructions via CPI from `Crank11111111111111111111111111111111111111`.
-This preserves both instructions-sysvar `CRANK_PROGRAM_ID` checks and read-only
-`crank_signer_pda` (`["crank-executor", authority]`) signatures.
+**Deprecated.** New programs should create Hydra cranks directly and verify them
+with `require_hydra_crank`. As a temporary backward-compatibility shim (remove
+once callers migrate), self-scheduled `ScheduleTask` CPIs targeting the calling
+program are wrapped in `CrankInstruction::ExecuteCrank` under a
+domain-separated crank seed (`sha256(b"legacy-crank-v1" || authority || task_id)`)
+so unmodified `hydra-ephemeral` replays them through `CRANK_PROGRAM_ID`. Direct
+client and cross-program tasks remain on plain Hydra replay.
 
 ## Configuration
 

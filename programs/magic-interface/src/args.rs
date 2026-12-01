@@ -188,6 +188,9 @@ pub struct ScheduleTaskRequest {
     pub execution_interval_millis: i64,
     /// Number of times this task will be executed
     pub iterations: i64,
+    /// Whether this task was self-scheduled via CPI and should execute via the
+    /// Crank program compatibility shim.
+    pub legacy: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, SchemaRead, SchemaWrite)]

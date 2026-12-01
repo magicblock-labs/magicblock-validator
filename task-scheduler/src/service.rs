@@ -19,7 +19,9 @@ use tokio::{
 use tracing::*;
 
 use crate::{
-    crank::{build_create_ix, crank_pubkey, interval_slots, is_valid_task_interval},
+    crank::{
+        build_create_ix, crank_pubkey, interval_slots, is_valid_task_interval, legacy_crank_pubkey,
+    },
     errors::{TaskSchedulerError, TaskSchedulerResult},
 };
 
@@ -137,7 +139,23 @@ impl Processor {
         if !is_valid_task_interval(task.execution_interval_millis) || task.iterations <= 0 {
             return Ok(());
         }
-        let crank = crank_pubkey(&task.authority, task.id);
+        let (crank, other_crank) = if task.legacy {
+            (
+                legacy_crank_pubkey(&task.authority, task.id),
+                crank_pubkey(&task.authority, task.id),
+            )
+        } else {
+            (
+                crank_pubkey(&task.authority, task.id),
+                legacy_crank_pubkey(&task.authority, task.id),
+            )
+        };
+        let sponsor = self.engine.signer().pubkey();
+        // Cancel any crank left at the alternate seed (raw vs legacy) first so
+        // it stops firing without adding another key/ix to the Create tx.
+        if self.crank_exists(&other_crank) {
+            self.submit(vec![ephemeral::cancel(sponsor, other_crank, sponsor)]).await?;
+        }
         let crank_exists = self.crank_exists(&crank);
 
         let start_slot = self.engine.blocks().current_slot();
@@ -149,7 +167,6 @@ impl Processor {
         // *finite* crank of ~9.2e18 executions.
         let iterations = if task.iterations == i64::MAX { 0 } else { task.iterations as u64 };
 
-        let sponsor = self.engine.signer().pubkey();
         let create_ix = build_create_ix(
             &sponsor,
             &task.authority,
@@ -159,6 +176,7 @@ impl Processor {
             interval_slots,
             iterations,
             &task.instructions,
+            task.legacy,
         )?;
 
         let ixs = if crank_exists {
@@ -179,14 +197,21 @@ impl Processor {
     /// repeated `CancelTask` must not submit a hydra transaction that is bound
     /// to fail its owner check.
     async fn cancel(&self, request: CancelTaskRequest) -> TaskSchedulerResult<()> {
-        let crank = crank_pubkey(&request.authority, request.task_id);
-        if self.crank_is_gone(&crank)? {
+        let sponsor = self.engine.signer().pubkey();
+        let mut cancel_ixs = Vec::new();
+        for crank in [
+            crank_pubkey(&request.authority, request.task_id),
+            legacy_crank_pubkey(&request.authority, request.task_id),
+        ] {
+            if !self.crank_is_gone(&crank)? {
+                cancel_ixs.push(ephemeral::cancel(sponsor, crank, sponsor));
+            }
+        }
+        if cancel_ixs.is_empty() {
             debug!("Hydra crank for task {} is already closed", request.task_id);
             return Ok(());
         }
-        let sponsor = self.engine.signer().pubkey();
-        let cancel_ix = ephemeral::cancel(sponsor, crank, sponsor);
-        self.submit(vec![cancel_ix]).await?;
+        self.submit(cancel_ixs).await?;
         debug!("Cancelled hydra crank for task {}", request.task_id);
         Ok(())
     }
@@ -296,7 +321,7 @@ mod tests {
         engine.close().await;
     }
 
-    /// A live hydra crank is still cancelled through a submitted transaction.
+    /// A live hydra crank (raw or legacy) is still cancelled through a submitted transaction.
     #[tokio::test]
     async fn cancel_of_live_crank_submits() {
         let engine = TestEngine::new().await;
@@ -305,6 +330,15 @@ mod tests {
         create_account(&engine, crank_pubkey(&authority, 3), EPHEMERAL_PROGRAM_ID).await;
 
         let error = processor.cancel(cancel_request(authority, 3)).await.unwrap_err();
+        assert!(matches!(error, TaskSchedulerError::RpcClient(_)), "{error}");
+
+        create_account(
+            &engine,
+            legacy_crank_pubkey(&authority, 4),
+            EPHEMERAL_PROGRAM_ID,
+        )
+        .await;
+        let error = processor.cancel(cancel_request(authority, 4)).await.unwrap_err();
         assert!(matches!(error, TaskSchedulerError::RpcClient(_)), "{error}");
 
         engine.close().await;

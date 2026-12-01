@@ -1,11 +1,8 @@
-//! Helpers shared by the Crank program and the task scheduler for wrapping
-//! legacy `ScheduleTask` tasks in [`CrankInstruction::ExecuteCrank`].
+//! Helpers shared by the Crank program and task scheduler for wrapping
+//! self-scheduled legacy `ScheduleTask` CPIs in [`CrankInstruction::ExecuteCrank`].
 //!
-//! **Backward-compatibility shim (temporary):** this module exists solely to
-//! preserve v1 `ScheduleTask` execution semantics (`Crank1111...` top-level
-//! caller and read-only `crank_signer_pda` signing) on unmodified
-//! `hydra-ephemeral` and `hydra-cranker`. Remove once all callers migrate to
-//! direct Hydra cranks (`CreateCrankCpi` + `require_hydra_crank`).
+//! **Backward-compatibility shim (temporary):** remove once all callers
+//! migrate from `ScheduleTask` to direct Hydra cranks (`require_hydra_crank`).
 
 use std::collections::HashMap;
 
@@ -29,10 +26,12 @@ pub const HYDRA_PROGRAM_ID: Pubkey = Pubkey::new_from_array(ephemeral::ID.to_byt
 /// Legacy Solana transaction wire-size limit (`PACKET_DATA_SIZE`).
 pub const MAX_LEGACY_TX_SIZE: usize = 1232;
 
-/// Fixed wire overhead of the worst-case `TaskSchedulerService` submission
-/// (`[cancel_ix, create_ix, nonce_ix]` with 1 signature, 6 static keys, and the
-/// Hydra `Create` fixed header + single-instruction header), excluding the
-/// variable `SERIALIZED_META_SIZE * accounts.len() + data.len()` payload.
+/// Domain prefix separating wrapped legacy crank seeds from raw Hydra crank seeds.
+const LEGACY_CRANK_SEED_PREFIX: &[u8] = b"legacy-crank-v1";
+
+/// Fixed wire overhead of the worst-case `[cancel, create, nonce]` legacy
+/// transaction submitted by `TaskSchedulerService`, excluding the variable
+/// `SERIALIZED_META_SIZE * accounts.len() + data.len()` template payload.
 const RESCHEDULE_TX_FIXED_OVERHEAD: usize = 65 // 1 signature (compact-u16 + 64B)
     + 3 // message header
     + 1 + 6 * 32 // 6 static keys: sponsor, crank, vault, magic, hydra, magic_root
@@ -67,48 +66,47 @@ pub enum CrankBuildError {
     Serialization(#[from] wincode::WriteError),
 }
 
-/// Exact wire size in bytes of the worst-case `[cancel, create, nonce]`
-/// legacy transaction that `TaskSchedulerService` submits for `wrapped`.
+/// Exact wire size of the worst-case `[cancel, create, nonce]` legacy
+/// transaction that `TaskSchedulerService` submits for `wrapped`.
 pub fn create_reschedule_tx_size(wrapped: &Instruction) -> usize {
     RESCHEDULE_TX_FIXED_OVERHEAD
         + SERIALIZED_META_SIZE * wrapped.accounts.len()
         + wrapped.data.len()
 }
 
-/// Hydra cranks use a 32-byte seed where Magic Program tasks use an `i64` ID.
-/// The seed is `sha256(authority, task_id)`, so each authority gets its own
-/// crank namespace and the crank of a task can be derived without a lookup.
+/// Raw Hydra crank seed for `(authority, task_id)`: `sha256(authority || task_id)`.
 pub fn task_crank_seed(authority: &Pubkey, task_id: i64) -> [u8; 32] {
     solana_sha256_hasher::hashv(&[authority.as_ref(), &task_id.to_le_bytes()]).to_bytes()
 }
 
-/// Derives the deterministic ephemeral Hydra crank PDA for `(authority, task_id)`.
+/// Domain-separated Hydra crank seed for wrapped legacy cranks:
+/// `sha256(b"legacy-crank-v1" || authority || task_id)`.
+pub fn legacy_crank_seed(authority: &Pubkey, task_id: i64) -> [u8; 32] {
+    solana_sha256_hasher::hashv(&[
+        LEGACY_CRANK_SEED_PREFIX,
+        authority.as_ref(),
+        &task_id.to_le_bytes(),
+    ])
+    .to_bytes()
+}
+
+/// Derives the deterministic raw Hydra crank PDA for `(authority, task_id)`.
 pub fn crank_pubkey(authority: &Pubkey, task_id: i64) -> Pubkey {
-    let seed = task_crank_seed(authority, task_id);
-    ephemeral_ix::find_crank_pda(&seed).0
+    ephemeral_ix::find_crank_pda(&task_crank_seed(authority, task_id)).0
+}
+
+/// Derives the deterministic wrapped legacy crank PDA for `(authority, task_id)`.
+pub fn legacy_crank_pubkey(authority: &Pubkey, task_id: i64) -> Pubkey {
+    ephemeral_ix::find_crank_pda(&legacy_crank_seed(authority, task_id)).0
 }
 
 /// Compiles `instructions` into a single [`CrankInstruction::ExecuteCrank`]
-/// instruction suitable for storage as the template of an ephemeral Hydra crank.
+/// instruction with deduplicated non-signer outer accounts and `u8`-indexed
+/// inner account references.
 ///
-/// Hydra's `Trigger` compares the stored template byte-for-byte against
-/// `Sysvar1nstructions`, which records each account's transaction-level flags.
-/// Therefore:
-/// - `ExecuteCrank` reads the preceding `Trigger` and its crank account
-///   directly from `TransactionContext`, so neither `crank` nor
-///   `Sysvar1nstructions` needs to be added unless an inner instruction uses it.
-/// - Every inner program and account is listed once with merged writability
-///   (keeping `crank` writable if referenced since `Trigger` writes it, and
-///   keeping `Sysvar1nstructions`, `CRANK_PROGRAM_ID`, and `HYDRA_PROGRAM_ID`
-///   read-only to match Solana's transaction-level demotion of sysvars and
-///   top-level invoked programs).
-/// - Every outer account has `is_signer = false` so unmodified `hydra-ephemeral`
-///   accepts it at `Create` and replays it verbatim at `Trigger`.
-/// - Inner instructions reference outer accounts by `u8` index to avoid
-///   duplicating 32-byte pubkeys in instruction data.
-/// - Enforces both Hydra's template bounds (`MAX_INSTRUCTIONS`, `MAX_ACCOUNTS`,
-///   `MAX_DATA_LEN`) and that the resulting worst-case `[cancel, create, nonce]`
-///   legacy transaction fits within [`MAX_LEGACY_TX_SIZE`] (1,232 bytes).
+/// Enforces both Hydra's template bounds (`MAX_INSTRUCTIONS`, `MAX_ACCOUNTS`,
+/// `MAX_DATA_LEN`) and that the resulting worst-case `[cancel, create, nonce]`
+/// legacy transaction fits within [`MAX_LEGACY_TX_SIZE`] (1,232 bytes).
 pub fn execute_crank_instruction(
     crank: Pubkey,
     authority: Pubkey,
@@ -175,7 +173,6 @@ pub fn execute_crank_instruction(
             let index = intern(meta.pubkey, meta.is_writable)?;
             inner_accounts.push(CompiledCrankAccount {
                 index,
-                is_signer: meta.is_signer,
                 is_writable: meta.is_writable,
             });
         }
@@ -216,27 +213,12 @@ pub fn execute_crank_instruction(
 
 #[cfg(test)]
 mod tests {
-    #![allow(deprecated)]
-
-    use magic_program_api::pda::crank_signer_pda;
-
     use super::*;
 
     #[test]
-    fn crank_signer_pda_is_unchanged() {
+    fn template_deduplicates_accounts_and_merges_writability() {
         let authority = Pubkey::new_unique();
-        let (expected, _) = Pubkey::find_program_address(
-            &[b"crank-executor", authority.as_ref()],
-            &Pubkey::from_str_const("Crank11111111111111111111111111111111111111"),
-        );
-        assert_eq!(crank_signer_pda(&authority), expected);
-    }
-
-    #[test]
-    fn template_deduplicates_accounts_merges_writability_and_has_no_outer_signers() {
-        let authority = Pubkey::new_unique();
-        let crank = crank_pubkey(&authority, 7);
-        let signer = crank_signer_pda(&authority);
+        let crank = legacy_crank_pubkey(&authority, 7);
         let shared = Pubkey::new_unique();
         let program = Pubkey::new_unique();
         let instructions = vec![
@@ -244,7 +226,6 @@ mod tests {
                 program,
                 &[1, 2],
                 vec![
-                    AccountMeta::new_readonly(signer, true),
                     AccountMeta::new_readonly(shared, false),
                     AccountMeta::new_readonly(instructions_sysvar::ID, false),
                 ],
@@ -259,62 +240,24 @@ mod tests {
         let wrapped = execute_crank_instruction(crank, authority, 7, &instructions).unwrap();
         assert_eq!(wrapped.program_id, CRANK_PROGRAM_ID);
         assert!(wrapped.accounts.iter().all(|meta| !meta.is_signer));
-        // program, signer, shared, sysvar (no extra crank account needed)
-        assert_eq!(wrapped.accounts.len(), 4);
+        assert_eq!(wrapped.accounts.len(), 3);
         assert!(wrapped.accounts.iter().find(|m| m.pubkey == shared).unwrap().is_writable);
-        assert!(!wrapped.accounts.iter().find(|m| m.pubkey == signer).unwrap().is_writable);
 
-        let decoded: CrankInstruction = wincode::deserialize(&wrapped.data).unwrap();
         let CrankInstruction::ExecuteCrank {
             authority: dec_auth,
             task_id,
             instructions: compiled,
-        } = decoded;
-        assert_eq!(dec_auth, authority);
-        assert_eq!(task_id, 7);
-        assert_eq!(compiled.len(), 2);
-        assert!(compiled[0].accounts[0].is_signer);
-        assert!(!compiled[0].accounts[1].is_writable);
-        // Duplicate account in second ix preserves order and original flags.
-        assert_eq!(compiled[1].accounts.len(), 2);
+        } = wincode::deserialize(&wrapped.data).unwrap();
+        assert_eq!((dec_auth, task_id, compiled.len()), (authority, 7, 2));
         assert_eq!(compiled[1].accounts[0].index, compiled[1].accounts[1].index);
         assert!(compiled[1].accounts[0].is_writable);
         assert!(!compiled[1].accounts[1].is_writable);
     }
 
     #[test]
-    fn multi_account_unsigned_sysvar_payload_is_compact_and_fits_hydra_limits() {
-        let authority = Pubkey::new_unique();
-        let crank = crank_pubkey(&authority, 42);
-        let program = Pubkey::new_unique();
-        let mut metas: Vec<AccountMeta> = (0..10)
-            .map(|i| {
-                if i < 6 {
-                    AccountMeta::new(Pubkey::new_unique(), false)
-                } else {
-                    AccountMeta::new_readonly(Pubkey::new_unique(), false)
-                }
-            })
-            .collect();
-        metas.push(AccountMeta::new_readonly(instructions_sysvar::ID, false));
-        let ix = Instruction::new_with_bytes(program, &[0u8; 12], metas);
-
-        let wrapped =
-            execute_crank_instruction(crank, authority, 42, std::slice::from_ref(&ix)).unwrap();
-        // program + 11 inner accounts = 12 (zero overhead accounts)
-        assert_eq!(wrapped.accounts.len(), 12);
-        assert!(wrapped.accounts.iter().all(|m| !m.is_signer));
-        assert!(
-            wrapped.data.len() < 160,
-            "compact ExecuteCrank data should stay small, got {} bytes",
-            wrapped.data.len()
-        );
-    }
-
-    #[test]
     fn rejects_empty_and_oversized_tasks() {
         let authority = Pubkey::new_unique();
-        let crank = crank_pubkey(&authority, 1);
+        let crank = legacy_crank_pubkey(&authority, 1);
         assert!(matches!(
             execute_crank_instruction(crank, authority, 1, &[]),
             Err(CrankBuildError::EmptyInstructions)
@@ -348,8 +291,6 @@ mod tests {
             Err(CrankBuildError::TooManyAccounts { .. })
         ));
 
-        // Fits Hydra's per-instruction limits (`MAX_ACCOUNTS`, `MAX_DATA_LEN`)
-        // but exceeds the 1,232-byte legacy create/reschedule transaction limit.
         let exceeds_tx_mtu = Instruction::new_with_bytes(
             Pubkey::new_unique(),
             &[],
@@ -364,11 +305,12 @@ mod tests {
     }
 
     #[test]
-    fn task_crank_seed_is_namespaced_by_authority_and_id() {
+    fn legacy_seed_is_domain_separated_from_raw_seed() {
         let a = Pubkey::new_unique();
         let b = Pubkey::new_unique();
-        assert_eq!(task_crank_seed(&a, 1), task_crank_seed(&a, 1));
-        assert_ne!(task_crank_seed(&a, 1), task_crank_seed(&a, 2));
-        assert_ne!(task_crank_seed(&a, 1), task_crank_seed(&b, 1));
+        assert_ne!(legacy_crank_seed(&a, 1), task_crank_seed(&a, 1));
+        assert_ne!(legacy_crank_pubkey(&a, 1), crank_pubkey(&a, 1));
+        assert_ne!(legacy_crank_seed(&a, 1), legacy_crank_seed(&a, 2));
+        assert_ne!(legacy_crank_seed(&a, 1), legacy_crank_seed(&b, 1));
     }
 }

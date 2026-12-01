@@ -448,9 +448,6 @@ pub enum CallbackInstruction {
 pub struct CompiledCrankAccount {
     /// Index into the outer `ExecuteCrank` instruction's accounts.
     pub index: u8,
-    /// Whether the inner instruction requires this account as a signer
-    /// (only valid for the task authority's read-only crank signer PDA).
-    pub is_signer: bool,
     /// Whether the inner instruction requires this account to be writable.
     pub is_writable: bool,
 }
@@ -469,14 +466,13 @@ pub struct CompiledCrankInstruction {
 
 /// Instruction(s) for the Crank Executor builtin-program.
 ///
-/// **Backward-compatibility shim (temporary):** kept only so legacy
-/// `MagicBlockInstruction::ScheduleTask` clients continue working after the
-/// Hydra migration; remove once all callers migrate to direct Hydra cranks.
+/// **Backward-compatibility shim (temporary):** kept only so self-scheduled
+/// legacy `MagicBlockInstruction::ScheduleTask` CPIs continue working after
+/// the Hydra migration; remove once all callers migrate to direct Hydra cranks.
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
 pub enum CrankInstruction {
-    /// Executes the compiled instructions of a legacy `ScheduleTask` task via
-    /// CPI from the Crank program, signing for the authority's crank signer PDA
-    /// (see [`crate::pda::crank_signer_pda`]) when requested by an inner meta.
+    /// Executes the unsigned compiled instructions of a self-scheduled legacy
+    /// `ScheduleTask` task via CPI from `CRANK_PROGRAM_ID`.
     ///
     /// Stored verbatim as the single scheduled instruction of a validator-created
     /// ephemeral Hydra crank (with zero outer signer metas), so unmodified
