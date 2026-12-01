@@ -224,8 +224,8 @@ mod engine_tests {
     const NOOP_ID: Pubkey = Pubkey::new_from_array([74; 32]);
     const SOURCE: Pubkey = Pubkey::from_str_const("Source1111111111111111111111111111111111111");
 
-    /// Mirrors unmodified `hydra-ephemeral` `Trigger`'s byte-for-byte
-    /// `verify_followup` check against `Sysvar1nstructions`.
+    // Mirrors unmodified `hydra-ephemeral` `Trigger`'s byte-for-byte
+    // `verify_followup` check against `Sysvar1nstructions`.
     declare_process_instruction!(TriggerStub, 1, |invoke_context| {
         let tc = &*invoke_context.transaction_context;
         let crank_acc = get_instruction_account_with_idx(tc, 0)?;
@@ -270,8 +270,8 @@ mod engine_tests {
         Ok(())
     });
 
-    /// Unsigned 11-account handler verifying `current_ix.program_id == CRANK_PROGRAM_ID`
-    /// via `Sysvar1nstructions` at index 10.
+    // Unsigned 11-account handler verifying `current_ix.program_id == CRANK_PROGRAM_ID`
+    // via `Sysvar1nstructions` at index 10.
     declare_process_instruction!(CheckSysvarCrank, 1, |invoke_context| {
         let tc = &*invoke_context.transaction_context;
         let ix = tc.get_current_instruction_context()?;
@@ -604,7 +604,10 @@ mod engine_tests {
             ),
         ];
         for (ixs, expected) in bad_cases {
-            assert_eq!(instruction_error(engine.execute(&ixs).await), expected);
+            assert_eq!(
+                instruction_error(engine.execute(ixs.as_slice()).await),
+                expected
+            );
         }
         assert_eq!(count(&engine, counter), 2);
         engine.close().await;
