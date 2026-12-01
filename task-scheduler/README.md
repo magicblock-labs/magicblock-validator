@@ -24,4 +24,17 @@ restarts.
 See [scheduled tasks](https://github.com/magicblock-labs/knowledge-base/blob/main/projects/magicblock-validator/scheduled-tasks.md)
 for detailed authority and recovery constraints.
 
+## Crank execution context
+
+The leader TOML setting `legacy-crank-programs` is a list of target program
+addresses. It defaults to `[]`. For both client and CPI scheduling requests, the
+scheduler wraps each instruction whose target is listed. Unlisted targets use
+direct Hydra replay, including in mixed batches. Hydra verifies the batch
+in order. Each wrapped target sees Crank as the top-level program in the instructions
+sysvar. Each wrapper adds one account meta and 64 signature bytes.
+
+Hydra verifies the instructions stored at creation. List changes apply on creation or rescheduling. Reschedule an active task
+to apply the new selection. Rescheduling resets the cadence and iteration count to the supplied
+schedule. For finite tasks, use the remaining count.
+
 [Back to workspace](../README.md)
