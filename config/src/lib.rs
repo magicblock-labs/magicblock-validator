@@ -70,6 +70,8 @@ pub struct LeaderParams {
     pub aperture: ApertureConfig,
 
     // --- File-Only Configuration ---
+    /// Programs opting into the legacy top-level Crank context for self-scheduled instructions.
+    pub legacy_crank_programs: Vec<types::SerdePubkey>,
     pub commit: CommittorConfig,
     pub ledger: LedgerConfig,
     pub chainlink: ChainLinkConfig,

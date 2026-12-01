@@ -25,3 +25,18 @@ See [scheduled tasks](https://github.com/magicblock-labs/knowledge-base/blob/mai
 for detailed authority and recovery constraints.
 
 [Back to workspace](../README.md)
+
+### Legacy crank execution context
+
+The optional leader TOML setting `legacy-crank-programs` is a list of program
+addresses. It defaults to an empty list. When a listed program calls
+`ScheduleTask` via CPI, the validator wraps each scheduled call targeting that
+same program. Other instructions in the batch keep their original ordering
+and execution context. Direct client scheduling uses ordinary Hydra replay.
+
+The stored wrapper runs at transaction level under `Crank11111111111111111111111111111111111111`.
+Its CPI forwards the original data and account privileges with no PDA signer.
+Programs reading the current instruction from the instructions sysvar therefore
+see the legacy Crank program ID. The wrapper adds one program account meta and
+64 bytes of authentication data per wrapped instruction. Hydra and transaction
+size limits still apply. Configuration changes apply when tasks are scheduled.

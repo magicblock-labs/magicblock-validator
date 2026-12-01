@@ -18,6 +18,9 @@ pub(crate) fn validate_cranks_instructions(
     instructions: &[Instruction],
 ) -> Result<(), InstructionError> {
     for instruction in instructions {
+        if instruction.program_id == magic_program_api::CRANK_PROGRAM_ID {
+            return Err(InstructionError::IncorrectProgramId);
+        }
         for account in &instruction.accounts {
             if account.is_signer {
                 ic_msg!(

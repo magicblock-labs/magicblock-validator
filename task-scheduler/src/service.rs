@@ -37,6 +37,7 @@ pub struct TaskSchedulerService {
 
 /// Schedule/cancel worker, shared with the active request.
 struct Processor {
+    legacy_crank_programs: Vec<Pubkey>,
     /// Reads account state and the latest blockhash/slot, and provides the
     /// validator identity that sponsors and signs crank transactions.
     engine: Engine,
@@ -54,6 +55,7 @@ impl TaskSchedulerService {
         engine: Engine,
         self_rpc_url: String,
         slot_interval: tokio::time::Duration,
+        legacy_crank_programs: Vec<Pubkey>,
     ) -> TaskSchedulerResult<Self> {
         Ok(Self {
             service_messages: engine.transactions().subscribe_service_messages()?,
@@ -61,6 +63,7 @@ impl TaskSchedulerService {
                 engine,
                 rpc_client: RpcClient::new(self_rpc_url),
                 slot_interval,
+                legacy_crank_programs,
             }),
         })
     }
@@ -124,7 +127,10 @@ impl Processor {
     async fn process(&self, request: TaskRequest) {
         let task_id = request.id();
         let result = match request {
-            TaskRequest::Schedule(task) => self.schedule(task).await,
+            TaskRequest::Schedule(task) => self.schedule(task, None).await,
+            TaskRequest::ScheduleFromProgram(caller, task) => {
+                self.schedule(task, Some(caller)).await
+            }
             TaskRequest::Cancel(task) => self.cancel(task).await,
         };
         if let Err(e) = result {
@@ -133,7 +139,11 @@ impl Processor {
     }
 
     /// Creates and funds a crank, atomically replacing it on reschedule.
-    async fn schedule(&self, task: ScheduleTaskRequest) -> TaskSchedulerResult<()> {
+    async fn schedule(
+        &self,
+        mut task: ScheduleTaskRequest,
+        caller: Option<Pubkey>,
+    ) -> TaskSchedulerResult<()> {
         if !is_valid_task_interval(task.execution_interval_millis) || task.iterations <= 0 {
             return Ok(());
         }
@@ -150,6 +160,7 @@ impl Processor {
         let iterations = if task.iterations == i64::MAX { 0 } else { task.iterations as u64 };
 
         let sponsor = self.engine.signer().pubkey();
+        self.wrap_legacy_instructions(caller, &crank, &mut task.instructions)?;
         let create_ix = build_create_ix(
             &sponsor,
             &task.authority,
@@ -170,6 +181,20 @@ impl Processor {
 
         self.submit(ixs).await?;
         debug!("Created hydra crank for task {}", task.id);
+        Ok(())
+    }
+
+    fn wrap_legacy_instructions(
+        &self,
+        caller: Option<Pubkey>,
+        crank: &Pubkey,
+        instructions: &mut [Instruction],
+    ) -> TaskSchedulerResult<()> {
+        if let Some(program_id) = caller.filter(|id| self.legacy_crank_programs.contains(id)) {
+            for ix in instructions.iter_mut().filter(|ix| ix.program_id == program_id) {
+                program::legacy_crank::wrap_instruction(ix, crank, self.engine.signer())?;
+            }
+        }
         Ok(())
     }
 
@@ -250,10 +275,44 @@ mod tests {
     /// attempted submission fails and is observable as an error.
     fn unreachable_processor(engine: &TestEngine) -> Processor {
         Processor {
+            legacy_crank_programs: Vec::new(),
             engine: (*engine).clone(),
             rpc_client: RpcClient::new("http://127.0.0.1:1".into()),
             slot_interval: tokio::time::Duration::from_millis(50),
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_context_requires_an_enabled_self_scheduling_program() {
+        let engine = TestEngine::new().await;
+        let mut processor = unreachable_processor(&engine);
+        let crank = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let batch = [
+            Instruction::new_with_bytes(program, &[42], vec![]),
+            Instruction::new_with_bytes(other, &[17], vec![]),
+        ];
+        let mut instructions = batch.clone();
+        processor
+            .wrap_legacy_instructions(Some(program), &crank, &mut instructions)
+            .unwrap();
+        assert_eq!(instructions, batch);
+        processor.legacy_crank_programs.push(program);
+        for caller in [None, Some(other)] {
+            processor.wrap_legacy_instructions(caller, &crank, &mut instructions).unwrap();
+            assert_eq!(instructions, batch);
+        }
+        processor
+            .wrap_legacy_instructions(Some(program), &crank, &mut instructions)
+            .unwrap();
+        assert_eq!(instructions[0].program_id, program::CRANK_PROGRAM_ID);
+        assert_eq!(
+            instructions[0].accounts,
+            [solana_instruction::AccountMeta::new_readonly(program, false)]
+        );
+        assert_eq!(instructions[1], batch[1]);
+        engine.close().await;
     }
 
     /// Writes an account with `owner` at `pubkey` through MagicRoot.
@@ -341,6 +400,7 @@ mod tests {
             engine.clone(),
             "http://localhost:8899".into(),
             tokio::time::Duration::from_secs(1),
+            Vec::new(),
         )
         .unwrap();
         (engine, service)

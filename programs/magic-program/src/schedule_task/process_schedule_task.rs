@@ -99,7 +99,15 @@ pub(crate) fn process_schedule_task(
 
     // Hand the request to the engine, which publishes queued service
     // messages once the transaction commits successfully.
-    TlsManager::enqueue(&TaskRequest::Schedule(schedule_request))?;
+    let request = if invoke_context.get_stack_height() > 1 {
+        let parent = invoke_context
+            .transaction_context
+            .get_instruction_context_at_nesting_level(invoke_context.get_stack_height() - 2)?;
+        TaskRequest::ScheduleFromProgram(*parent.get_program_key()?, schedule_request)
+    } else {
+        TaskRequest::Schedule(schedule_request)
+    };
+    TlsManager::enqueue(&request)?;
 
     ic_msg!(
         invoke_context,

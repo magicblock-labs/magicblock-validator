@@ -174,6 +174,8 @@ pub struct ScheduleTaskArgs {
 pub enum TaskRequest {
     Schedule(ScheduleTaskRequest),
     Cancel(CancelTaskRequest),
+    /// Program provenance captured by the validator for a CPI scheduling request.
+    ScheduleFromProgram(Pubkey, ScheduleTaskRequest),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, SchemaRead, SchemaWrite)]
@@ -201,7 +203,7 @@ pub struct CancelTaskRequest {
 impl TaskRequest {
     pub fn id(&self) -> i64 {
         match self {
-            Self::Schedule(request) => request.id,
+            Self::Schedule(request) | Self::ScheduleFromProgram(_, request) => request.id,
             Self::Cancel(request) => request.task_id,
         }
     }

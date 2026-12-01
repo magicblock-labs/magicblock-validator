@@ -4288,6 +4288,7 @@ name = "magicblock-program"
 version = "2.0.5"
 dependencies = [
  "assert_matches",
+ "hydra-api",
  "lazy_static",
  "magicblock-chainlink",
  "magicblock-core",
