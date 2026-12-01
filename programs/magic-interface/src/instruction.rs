@@ -351,7 +351,8 @@ pub enum MagicBlockInstruction {
     /// | `1` | Account. Account to evict. | WRITE |
     EvictAccount { pubkey: Pubkey },
 
-    /// Reserved: crank execution moved to hydra. The variant is kept so
+    /// Reserved: crank execution moved to the Crank program's
+    /// [`CrankInstruction::ExecuteCrank`]. The variant is kept so
     /// `CloseMagicAta` retains its wire discriminant for existing clients
     /// (MagicRoot / eSPL).
     _ExecuteCrank,
@@ -438,6 +439,59 @@ pub enum CallbackInstruction {
     /// | `1` | Callback signer PDA | - |
     /// | `2..n` | Accounts required by the embedded instructions | - |
     ExecuteCallback { instruction: Instruction },
+}
+
+/// Account reference inside a [`CompiledCrankInstruction`], indexing into the
+/// outer [`CrankInstruction::ExecuteCrank`] account list to avoid duplicating
+/// 32-byte pubkeys in the instruction data.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct CompiledCrankAccount {
+    /// Index into the outer `ExecuteCrank` instruction's accounts.
+    pub index: u8,
+    /// Whether the inner instruction requires this account as a signer
+    /// (only valid for the task authority's read-only crank signer PDA).
+    pub is_signer: bool,
+    /// Whether the inner instruction requires this account to be writable.
+    pub is_writable: bool,
+}
+
+/// Compact representation of a scheduled instruction executed by
+/// [`CrankInstruction::ExecuteCrank`].
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub struct CompiledCrankInstruction {
+    /// Index of the target program into the outer `ExecuteCrank` accounts.
+    pub program_id_index: u8,
+    /// Ordered account references for the inner instruction.
+    pub accounts: Vec<CompiledCrankAccount>,
+    /// Opaque instruction data forwarded to the target program.
+    pub data: Vec<u8>,
+}
+
+/// Instruction(s) for the Crank Executor builtin-program.
+///
+/// **Backward-compatibility shim (temporary):** kept only so legacy
+/// `MagicBlockInstruction::ScheduleTask` clients continue working after the
+/// Hydra migration; remove once all callers migrate to direct Hydra cranks.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, SchemaRead, SchemaWrite)]
+pub enum CrankInstruction {
+    /// Executes the compiled instructions of a legacy `ScheduleTask` task via
+    /// CPI from the Crank program, signing for the authority's crank signer PDA
+    /// (see [`crate::pda::crank_signer_pda`]) when requested by an inner meta.
+    ///
+    /// Stored verbatim as the single scheduled instruction of a validator-created
+    /// ephemeral Hydra crank (with zero outer signer metas), so unmodified
+    /// `hydra-ephemeral` `Trigger` verifies it byte-for-byte before this
+    /// instruction runs.
+    ///
+    /// # Account references
+    /// | Index | Account | Access |
+    /// | --- | --- | --- |
+    /// | `0..n` | Deduplicated programs and accounts of the inner instructions (all non-signer). | - |
+    ExecuteCrank {
+        authority: Pubkey,
+        task_id: i64,
+        instructions: Vec<CompiledCrankInstruction>,
+    },
 }
 
 /// Instructions for the Magic account builtin program: creates,

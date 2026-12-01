@@ -4288,6 +4288,7 @@ name = "magicblock-program"
 version = "2.0.5"
 dependencies = [
  "assert_matches",
+ "hydra-api",
  "lazy_static",
  "magicblock-chainlink",
  "magicblock-core",
@@ -4317,6 +4318,7 @@ dependencies = [
  "solana-pubkey 4.2.0",
  "solana-sdk-ids",
  "solana-seed-derivable",
+ "solana-sha256-hasher",
  "solana-signature",
  "solana-signer",
  "solana-svm-log-collector",
@@ -4327,6 +4329,7 @@ dependencies = [
  "spl-token-interface 2.0.0",
  "thiserror 2.0.20",
  "tokio",
+ "v42-calculator-interface",
  "wincode",
 ]
 
@@ -4469,7 +4472,6 @@ dependencies = [
  "solana-keypair",
  "solana-pubkey 4.2.0",
  "solana-rpc-client",
- "solana-sha256-hasher",
  "solana-signer",
  "solana-system-interface 3.2.0",
  "solana-transaction",

@@ -12,6 +12,11 @@ instruction builders, IDs, and response types. The
 leader services handle settlement and
 [scheduled tasks](../../task-scheduler/README.md).
 
+Legacy `ScheduleTask` tasks run through the Crank program's `ExecuteCrank`;
+see the [task scheduler](../../task-scheduler/README.md#crank-execution).
+New programs should schedule Hydra cranks directly and verify execution via
+the instructions sysvar (`require_hydra_crank`).
+
 Callbacks run separately from the base-chain actions they report. Magic account
 operations create, resize, and close local accounts. A sponsor pays rent, and
 signer and accounting checks are enforced during execution.

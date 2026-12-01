@@ -14,6 +14,23 @@ guarantees. Persisted tasks resume after restart. Execution and progress recordi
 are separate operations, so applications should tolerate re-execution after a
 crash.
 
+## Crank execution
+
+**Deprecated.** New programs should create Hydra cranks directly and verify
+Hydra crank execution from the instructions sysvar with
+`ephemeral_rollups_sdk::crank::hydra::require_hydra_crank` (or the Pinocchio
+equivalent).
+
+To keep legacy `ScheduleTask` programs working on unmodified `hydra-ephemeral`
+and `hydra-cranker`, every task scheduled via `MagicBlockInstruction::ScheduleTask`
+is wrapped into a single compact `CrankInstruction::ExecuteCrank` instruction
+with zero outer signer metas. On each trigger, `hydra-ephemeral` byte-verifies
+`ExecuteCrank` verbatim, and the Crank program verifies the preceding `Trigger`
+and validator-created crank `(authority, task_id)` seed before invoking the
+task's instructions via CPI from `Crank11111111111111111111111111111111111111`.
+This preserves both instructions-sysvar `CRANK_PROGRAM_ID` checks and read-only
+`crank_signer_pda` (`["crank-executor", authority]`) signatures.
+
 ## Configuration
 
 Use the `[task-scheduler]` section of the

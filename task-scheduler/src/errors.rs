@@ -17,4 +17,7 @@ pub enum TaskSchedulerError {
     /// A live account at the crank address is not owned by hydra.
     #[error("account {crank} at crank address is owned by {owner}, not hydra")]
     UnexpectedCrankOwner { crank: Pubkey, owner: Pubkey },
+
+    #[error(transparent)]
+    CrankBuild(#[from] program::crank::CrankBuildError),
 }

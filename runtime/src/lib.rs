@@ -7,7 +7,7 @@ use std::{collections::HashMap, fs, io, path::PathBuf};
 use config::config::{EngineConfig, LoadableProgram};
 use keeper::builder::KeeperBuilder;
 use program::magicblock_processor::{
-    CallbackEntrypoint, Entrypoint, MagicAccountEntrypoint, OutboxIntentEntrypoint,
+    CallbackEntrypoint, CrankEntrypoint, Entrypoint, MagicAccountEntrypoint, OutboxIntentEntrypoint,
 };
 use solana_program_runtime::{
     invoke_context::BuiltinFunctionWithContext, solana_sbpf::program::BuiltinFunctionDefinition,
@@ -54,6 +54,12 @@ fn builtins() -> HashMap<Pubkey, BuiltinFunctionWithContext> {
     builtins.insert(
         program::CALLBACK_PROGRAM_ID,
         (CallbackEntrypoint::vm, CallbackEntrypoint::codegen),
+    );
+    // Backward-compatibility shim for legacy `ScheduleTask` cranks; remove once
+    // all callers migrate to direct Hydra cranks.
+    builtins.insert(
+        program::CRANK_PROGRAM_ID,
+        (CrankEntrypoint::vm, CrankEntrypoint::codegen),
     );
     builtins.insert(
         program::MAGIC_ACCOUNT_PROGRAM_ID,

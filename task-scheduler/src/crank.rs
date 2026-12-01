@@ -1,26 +1,25 @@
 use std::time::Duration as StdDuration;
 
 use hydra_api::instruction::{CreateArgs, SchedMeta, ScheduledIx, ephemeral};
+use program::crank::{execute_crank_instruction, task_crank_seed};
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 
-/// Magic Program cranks used a u64 ID, Hydra cranks use a 32-byte seed.
-/// The seed is `hash(authority, task_id)`, so each authority gets its own crank
-/// namespace: a different authority scheduling the same `task_id` gets an
-/// independent crank, and cancel/reschedule need no database lookup.
-fn crank_seed(authority: &Pubkey, task_id: i64) -> [u8; 32] {
-    solana_sha256_hasher::hashv(&[authority.as_ref(), &task_id.to_le_bytes()]).to_bytes()
-}
+use crate::errors::TaskSchedulerResult;
 
 /// Derives the deterministic hydra crank account address for a task.
 pub fn crank_pubkey(authority: &Pubkey, task_id: i64) -> Pubkey {
-    let seed = crank_seed(authority, task_id);
-    ephemeral::find_crank_pda(&seed).0
+    program::crank::crank_pubkey(authority, task_id)
 }
 
-/// Builds the hydra `Create` instruction embedding the task's instructions as
-/// the scheduled crank payload. Account signer flags are intentionally dropped:
-/// hydra rejects scheduled instructions that declare signers.
+/// Builds the hydra `Create` instruction embedding the task's instructions
+/// wrapped in a single [`program::instruction::CrankInstruction::ExecuteCrank`]
+/// instruction.
+///
+/// **Backward-compatibility shim (temporary):** wrapping preserves legacy v1
+/// `ScheduleTask` semantics (`Crank1111...` top-level caller and
+/// `crank_signer_pda` signing) on unmodified `hydra-ephemeral` and
+/// `hydra-cranker`. Remove once all callers migrate to direct Hydra cranks.
 #[allow(clippy::too_many_arguments)]
 pub fn build_create_ix(
     sponsor: &Pubkey,
@@ -31,31 +30,24 @@ pub fn build_create_ix(
     interval_slots: u64,
     iterations: u64,
     instructions: &[Instruction],
-) -> Instruction {
-    let seed = crank_seed(authority, task_id);
+) -> TaskSchedulerResult<Instruction> {
+    let seed = task_crank_seed(authority, task_id);
+    let wrapped = execute_crank_instruction(crank, *authority, task_id, instructions)?;
 
-    let metas_per_ix: Vec<Vec<SchedMeta>> = instructions
+    let metas: Vec<SchedMeta> = wrapped
+        .accounts
         .iter()
-        .map(|ix| {
-            ix.accounts
-                .iter()
-                .map(|acc| SchedMeta {
-                    pubkey: acc.pubkey.to_bytes(),
-                    is_writable: acc.is_writable,
-                })
-                .collect()
+        .map(|acc| SchedMeta {
+            pubkey: acc.pubkey.to_bytes(),
+            is_writable: acc.is_writable,
         })
         .collect();
 
-    let scheduled: Vec<ScheduledIx<'_>> = instructions
-        .iter()
-        .zip(metas_per_ix.iter())
-        .map(|(ix, metas)| ScheduledIx {
-            program_id: ix.program_id.to_bytes(),
-            metas: metas.as_slice(),
-            data: ix.data.as_slice(),
-        })
-        .collect();
+    let scheduled = [ScheduledIx {
+        program_id: wrapped.program_id.to_bytes(),
+        metas: metas.as_slice(),
+        data: wrapped.data.as_slice(),
+    }];
 
     let args = CreateArgs {
         seed,
@@ -66,10 +58,10 @@ pub fn build_create_ix(
         remaining: iterations,
         priority_tip: 0,
         cu_limit: 0,
-        scheduled: scheduled.as_slice(),
+        scheduled: &scheduled,
     };
 
-    ephemeral::create(*sponsor, crank, &args)
+    Ok(ephemeral::create(*sponsor, crank, &args))
 }
 
 pub fn is_valid_task_interval(interval: i64) -> bool {
@@ -88,7 +80,70 @@ pub fn interval_slots(interval_millis: i64, slot_interval: StdDuration) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #![allow(deprecated)]
+
+    use hydra_api::{
+        consts::{META_FLAG_SIGNER, META_FLAG_WRITABLE},
+        instruction::{CREATE_FIXED_PREFIX_LEN, CREATE_IX_HEADER_LEN},
+    };
+    use program::{CRANK_PROGRAM_ID, pda::crank_signer_pda};
+    use solana_instruction::AccountMeta;
+
     use super::*;
+
+    /// Parses the single scheduled instruction embedded in a Hydra `Create`
+    /// instruction's data: `(program_id, Vec<(flag, pubkey)>, ix_data)`.
+    fn parse_single_scheduled_ix(create: &Instruction) -> (Pubkey, Vec<(u8, Pubkey)>, Vec<u8>) {
+        // `ephemeral::create` prepends the 1-byte `CREATE` discriminator before
+        // `CREATE_FIXED_PREFIX_LEN`.
+        let body = &create.data[1..];
+        let mut cursor = CREATE_FIXED_PREFIX_LEN;
+        let num_accounts = body[cursor] as usize;
+        let data_len = u16::from_le_bytes([body[cursor + 1], body[cursor + 2]]) as usize;
+        let program_id = Pubkey::new_from_array(
+            body[cursor + 3..cursor + CREATE_IX_HEADER_LEN].try_into().unwrap(),
+        );
+        cursor += CREATE_IX_HEADER_LEN;
+        let mut metas = Vec::with_capacity(num_accounts);
+        for _ in 0..num_accounts {
+            let flag = body[cursor];
+            let pk = Pubkey::new_from_array(body[cursor + 1..cursor + 33].try_into().unwrap());
+            metas.push((flag, pk));
+            cursor += 33;
+        }
+        let ix_data = body[cursor..cursor + data_len].to_vec();
+        assert_eq!(cursor + data_len, body.len());
+        (program_id, metas, ix_data)
+    }
+
+    #[test]
+    fn test_build_create_ix_wraps_unsigned_and_signed_tasks_without_outer_signers() {
+        let sponsor = Pubkey::new_unique();
+        let authority = Pubkey::new_unique();
+        let signer = crank_signer_pda(&authority);
+        let target = Pubkey::new_unique();
+
+        let inner_prog = Pubkey::new_unique();
+        for inner_ix in [
+            // Unsigned task (e.g. a callee checking `Sysvar1nstructions`).
+            Instruction::new_with_bytes(inner_prog, &[1, 2], vec![AccountMeta::new(target, false)]),
+            // Legacy crank-signer PDA task.
+            Instruction::new_with_bytes(
+                inner_prog,
+                &[3, 4],
+                vec![AccountMeta::new_readonly(signer, true), AccountMeta::new(target, false)],
+            ),
+        ] {
+            let crank = crank_pubkey(&authority, 1);
+            let create =
+                build_create_ix(&sponsor, &authority, 1, crank, 0, 1, 1, &[inner_ix]).unwrap();
+            let (program_id, metas, _) = parse_single_scheduled_ix(&create);
+            assert_eq!(program_id, CRANK_PROGRAM_ID);
+            assert!(metas.iter().all(|(flag, _)| flag & META_FLAG_SIGNER == 0));
+            assert_eq!(metas[0], (0, inner_prog));
+            assert!(metas.contains(&(META_FLAG_WRITABLE, target)));
+        }
+    }
 
     #[test]
     fn test_interval_millis_rounds_up_to_slots() {
