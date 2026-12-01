@@ -132,6 +132,7 @@ impl Leader {
             engine.clone(),
             config.aperture.listen.http(),
             config.engine.blockstore.blocktime,
+            config.legacy_crank_programs.iter().map(|key| key.0).collect(),
         )?;
         timer.record("Task scheduler initialized");
         drop(timer);

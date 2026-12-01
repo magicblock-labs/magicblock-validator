@@ -37,6 +37,7 @@ pub struct TaskSchedulerService {
 
 /// Schedule/cancel worker, shared with the active request.
 struct Processor {
+    legacy_crank_programs: Vec<Pubkey>,
     /// Reads account state and the latest blockhash/slot, and provides the
     /// validator identity that sponsors and signs crank transactions.
     engine: Engine,
@@ -54,6 +55,7 @@ impl TaskSchedulerService {
         engine: Engine,
         self_rpc_url: String,
         slot_interval: tokio::time::Duration,
+        legacy_crank_programs: Vec<Pubkey>,
     ) -> TaskSchedulerResult<Self> {
         Ok(Self {
             service_messages: engine.transactions().subscribe_service_messages()?,
@@ -61,6 +63,7 @@ impl TaskSchedulerService {
                 engine,
                 rpc_client: RpcClient::new(self_rpc_url),
                 slot_interval,
+                legacy_crank_programs,
             }),
         })
     }
@@ -150,9 +153,7 @@ impl Processor {
         let iterations = if task.iterations == i64::MAX { 0 } else { task.iterations as u64 };
 
         let sponsor = self.engine.signer().pubkey();
-        for instruction in &mut task.instructions {
-            program::legacy_crank::wrap_instruction(instruction, &crank, self.engine.signer())?;
-        }
+        self.wrap_legacy_instructions(&crank, &mut task.instructions)?;
         let create_ix = build_create_ix(
             &sponsor,
             &task.authority,
@@ -173,6 +174,19 @@ impl Processor {
 
         self.submit(ixs).await?;
         debug!("Created hydra crank for task {}", task.id);
+        Ok(())
+    }
+
+    fn wrap_legacy_instructions(
+        &self,
+        crank: &Pubkey,
+        instructions: &mut [Instruction],
+    ) -> TaskSchedulerResult<()> {
+        for ix in instructions {
+            if self.legacy_crank_programs.contains(&ix.program_id) {
+                program::legacy_crank::wrap_instruction(ix, crank, self.engine.signer())?;
+            }
+        }
         Ok(())
     }
 
@@ -256,7 +270,29 @@ mod tests {
             engine: (*engine).clone(),
             rpc_client: RpcClient::new("http://127.0.0.1:1".into()),
             slot_interval: tokio::time::Duration::from_millis(50),
+            legacy_crank_programs: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn wraps_only_allowlisted_targets() {
+        let engine = TestEngine::new().await;
+        let mut processor = unreachable_processor(&engine);
+        let crank = Pubkey::new_unique();
+        let listed = Instruction::new_with_bytes(Pubkey::new_unique(), &[1], vec![]);
+        let other = Instruction::new_with_bytes(Pubkey::new_unique(), &[2], vec![]);
+        let batch = [other.clone(), listed.clone(), other.clone()];
+        let mut scheduled = batch.clone();
+        processor.wrap_legacy_instructions(&crank, &mut scheduled).unwrap();
+        assert_eq!(scheduled, batch);
+
+        processor.legacy_crank_programs.push(listed.program_id);
+        processor.wrap_legacy_instructions(&crank, &mut scheduled).unwrap();
+        assert_eq!(scheduled[0], other);
+        assert_eq!(scheduled[1].program_id, program::CRANK_PROGRAM_ID);
+        assert_eq!(scheduled[1].accounts[0].pubkey, listed.program_id);
+        assert_eq!(scheduled[2], other);
+        engine.close().await;
     }
 
     /// Writes an account with `owner` at `pubkey` through MagicRoot.
@@ -344,6 +380,7 @@ mod tests {
             engine.clone(),
             "http://localhost:8899".into(),
             tokio::time::Duration::from_secs(1),
+            Vec::new(),
         )
         .unwrap();
         (engine, service)

@@ -1,4 +1,4 @@
-//! Legacy top-level instruction context for all calls created by the task scheduler.
+//! Legacy top-level instruction context for allowlisted scheduled targets.
 use hydra_api::instruction::ephemeral;
 use magic_program_api::CRANK_PROGRAM_ID;
 use solana_instruction::{
