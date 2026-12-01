@@ -5,11 +5,11 @@ use mbv_core::{
     traits::{ActionError, ActionResult, ActionsCallbackScheduler},
 };
 use program::outbox::PendingTransaction;
-use solana_commitment_config::CommitmentConfig;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction::versioned::VersionedTransaction;
+use solana_transaction_error::{TransactionError, TransactionResult};
 use tokio::time::sleep;
 use tracing::{error, info};
 
@@ -70,11 +70,8 @@ pub(crate) async fn prepare_transaction<T: TransactionPreparator + ?Sized>(
 pub(in crate::execution) enum PendingSignatureStatus {
     /// The transaction landed successfully.
     Succeeded,
-    /// Not found on-chain yet, but its blockhash is still within its valid
-    /// window - it may still land. Callers must not resend.
+    Failed(TransactionError),
     Pending,
-    /// The transaction landed and failed, or its blockhash has expired
-    /// without landing - guaranteed dead, safe to send a new transaction.
     Rejected,
     /// The RPC returned no entry at all for the single signature we asked
     /// about - a contract violation, not a normal "not found yet" response.
@@ -107,19 +104,21 @@ pub(in crate::execution) async fn check_pending_signature(
         .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
 
     let statuses = client
-        .get_signature_statuses_with_history_at_commitment(
-            std::slice::from_ref(&pending.signature),
-            CommitmentConfig::finalized(),
-        )
+        .get_signature_statuses_with_history(std::slice::from_ref(&pending.signature))
         .await
         .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
 
     match statuses.first() {
-        Some(Some(Ok(()))) => Ok(PendingSignatureStatus::Succeeded),
-        Some(Some(Err(err))) => {
-            info!(pending_signature = ?pending.signature, error = ?err, "Transaction corresponding to pending signature failed");
-            Ok(PendingSignatureStatus::Rejected)
+        Some(Some(status)) if status.satisfies_commitment(client.commitment()) => {
+            match &status.err {
+                None => Ok(PendingSignatureStatus::Succeeded),
+                Some(err) => {
+                    info!(pending_signature = ?pending.signature, error = ?err, "Transaction corresponding to pending signature failed");
+                    Ok(PendingSignatureStatus::Failed(err.clone()))
+                }
+            }
         }
+        Some(Some(_)) => Ok(PendingSignatureStatus::Pending),
         // Not found on-chain (but present in the response): could be
         // genuinely never sent, or simply not landed yet.
         Some(None) => {
@@ -144,8 +143,7 @@ pub(in crate::execution) async fn check_pending_signature(
 
 /// Waits until a pending signature resolves definitively, sleeping and
 /// re-checking while `Pending` (naturally bounded by the blockhash's own
-/// expiry window). Returns `true` if the transaction landed successfully,
-/// `false` if it's guaranteed dead (failed on-chain or blockhash expired).
+/// expiry window).
 /// Callers that don't already sit inside a retry loop (e.g. resuming after
 /// a restart) should use this instead of calling `check_pending_signature`
 /// directly, to avoid acting on a `Pending` result as if it were safe to
@@ -153,7 +151,7 @@ pub(in crate::execution) async fn check_pending_signature(
 pub(in crate::execution) async fn resolve_pending_signature(
     client: &IntentExecutionClient,
     pending: &PendingTransaction,
-) -> IntentExecutorResult<bool> {
+) -> IntentExecutorResult<Option<TransactionResult<()>>> {
     /// Consecutive `Anomalous` responses tolerated before giving up -
     /// genuine `Pending` is unbounded (it already ends once the blockhash
     /// expires), this only guards against a misbehaving RPC that never
@@ -163,8 +161,9 @@ pub(in crate::execution) async fn resolve_pending_signature(
     let mut consecutive_anomalies = 0u8;
     loop {
         match check_pending_signature(client, pending).await? {
-            PendingSignatureStatus::Succeeded => return Ok(true),
-            PendingSignatureStatus::Rejected => return Ok(false),
+            PendingSignatureStatus::Succeeded => return Ok(Some(Ok(()))),
+            PendingSignatureStatus::Failed(err) => return Ok(Some(Err(err))),
+            PendingSignatureStatus::Rejected => return Ok(None),
             PendingSignatureStatus::Pending => {
                 consecutive_anomalies = 0;
             }
