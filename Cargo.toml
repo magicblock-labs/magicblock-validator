@@ -81,14 +81,14 @@ services = { package = "magicblock-services", path = "services" }
 table-mania = { package = "magicblock-table-mania", path = "table-mania" }
 task-scheduler = { package = "magicblock-task-scheduler", path = "task-scheduler" }
 
-accountsdb = { package = "magicblock-accountsdb", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-engine = { package = "magicblock-engine", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-keeper = { package = "magicblock-keeper", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-magic-root-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-ledger = { package = "magicblock-ledger", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-nucleus = { package = "magicblock-engine-nucleus", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-replicator = { package = "magicblock-replicator", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-v42-calculator-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
+accountsdb = { package = "magicblock-accountsdb", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+engine = { package = "magicblock-engine", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+keeper = { package = "magicblock-keeper", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+magic-root-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+ledger = { package = "magicblock-ledger", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+nucleus = { package = "magicblock-engine-nucleus", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+replicator = { package = "magicblock-replicator", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+v42-calculator-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
 
 agave-geyser-plugin-interface = { version = "=4.2.2" }
 agave-precompiles = { version = "=4.2.2", features = ["agave-unstable-api"] }
@@ -249,8 +249,8 @@ spl-token-2022 = { package = "spl-token-2022-interface", version = "2.1" }
 hydra-api = { git = "https://github.com/magicblock-labs/hydra.git", rev = "13c7bfd570af8145d177c1d2e664fd7abe816a2b" }
 libsodium-rs = { git = "https://github.com/jedisct1/libsodium-rs.git", rev = "0397a6c5785233f9f2ac91f3eedc3cceb74e0060" }
 
-agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-solana-account = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-solana-program-runtime = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-solana-svm = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
-solana-transaction-context = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "c23cf16df5c9c32a27c5dcd3d87477e947e979e7" }
+agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+solana-account = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+solana-program-runtime = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+solana-svm = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }
+solana-transaction-context = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.23.1" }

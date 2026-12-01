@@ -42,7 +42,9 @@ const SERIALIZED_META_SIZE: usize = 33;
 ///    only stores tasks that `ScheduleTask` accepted. `ScheduleTask` allows a
 ///    single signer: the scheduling authority's own crank signer, read-only.
 /// 3. The instructions run are read from `C` itself, never from this
-///    instruction, and are checked again as `ScheduleTask` checked them.
+///    instruction. Their account privileges and program calls are checked again.
+///    `ScheduleTask` verified the signer identity before storing the task,
+///    so `ExecuteCrank` trusts the signer recorded in the validator-created crank.
 pub(crate) fn process_execute_crank(
     invoke_context: &mut InvokeContext<'_, '_>,
 ) -> Result<(), InstructionError> {
@@ -322,7 +324,7 @@ mod tests {
 
 /// Real Engine transactions: `ExecuteCrank` reads its preceding sibling from
 /// the instructions sysvar, which the single-instruction mock cannot model.
-/// The stored task is a v42 expression that fails unless the authority's
+/// The stored task calls a test builtin that fails unless the authority's
 /// crank signer actually signed, then a v42 transfer that counts executions.
 /// Hydra is not loadable here, so a stub builtin at hydra's program id stands
 /// in for `Trigger`; hydra's own check of the follow-up is covered in the
@@ -339,12 +341,25 @@ mod engine_tests {
         declare_process_instruction, solana_sbpf::program::BuiltinFunctionDefinition,
     };
     use solana_transaction::TransactionError;
-    use v42_calculator_interface::builder::{Expr as E, transfer};
+    use v42_calculator_interface::builder::transfer;
 
     use super::*;
     use crate::magicblock_processor::CrankEntrypoint;
 
     declare_process_instruction!(TriggerStub, 1, |_invoke_context| { Ok(()) });
+
+    const CHECK_SIGNER_ID: Pubkey = Pubkey::new_from_array([71; 32]);
+
+    declare_process_instruction!(CheckSigner, 1, |invoke_context| {
+        let ix = invoke_context.transaction_context.get_current_instruction_context()?;
+        if !ix.is_instruction_account_signer(0)? {
+            return Err(InstructionError::MissingRequiredSignature);
+        }
+        if ix.is_instruction_account_writable(0)? {
+            return Err(InstructionError::Immutable);
+        }
+        Ok(())
+    });
 
     /// A hydra crank holding `instructions` as hydra stores them.
     fn crank_account(
@@ -380,13 +395,14 @@ mod engine_tests {
     /// v42 account the counting transfers draw from.
     const SOURCE: Pubkey = Pubkey::from_str_const("Source1111111111111111111111111111111111111");
 
-    /// Task instructions: a v42 expression that fails unless the crank signer
-    /// of `authority` signed, then a v42 transfer that bumps `counter` by one.
-    /// Under CPI v42 returns its result instead of writing it, so the transfer
-    /// does the counting; it lands only if the check before it passed.
+    /// The transfer counts runs that pass the callee's signer check.
     fn task(authority: &Pubkey, counter: Pubkey) -> Vec<Instruction> {
         let signer = crank_signer_pda(authority);
-        let check = E::lit(1).require_signer(1).compose_signed(counter, &[signer], signer);
+        let check = Instruction::new_with_bytes(
+            CHECK_SIGNER_ID,
+            &[],
+            vec![AccountMeta::new_readonly(signer, true)],
+        );
         vec![check, transfer(SOURCE, counter, 1)]
     }
 
@@ -413,6 +429,9 @@ mod engine_tests {
         builder
             .builtins
             .insert(HYDRA_PROGRAM_ID, (TriggerStub::vm, TriggerStub::codegen));
+        builder
+            .builtins
+            .insert(CHECK_SIGNER_ID, (CheckSigner::vm, CheckSigner::codegen));
         // The validator authority is only known once the engine starts, so the
         // validator-created cranks are seeded with the builder's authority.
         let validator = builder.authority.pubkey();
@@ -496,7 +515,7 @@ mod engine_tests {
         let [good, unsigned, foreign] = &cranks[..] else { unreachable!() };
         let cranker = engine.authority();
 
-        // Hydra-triggered crank: the v42 check sees the crank signer as a
+        // Hydra-triggered crank: the callee sees the crank signer as a
         // signer, and the stored instructions run in order.
         for nonce in 0..2 {
             engine
@@ -538,7 +557,7 @@ mod engine_tests {
         let counter = Pubkey::new_unique();
         let signer = crank_signer_pda(&user);
         let mut writable_signer = task(&user, counter);
-        writable_signer[0].accounts[1].is_writable = true;
+        writable_signer[0].accounts[0].is_writable = true;
         let mut two_signers = task(&user, counter);
         two_signers[1].accounts.push(AccountMeta::new_readonly(
             crank_signer_pda(&Pubkey::new_unique()),
@@ -547,7 +566,7 @@ mod engine_tests {
         let mut nested = task(&user, counter);
         nested[1].program_id = CRANK_PROGRAM_ID;
         let no_signer = vec![transfer(SOURCE, counter, 1)];
-        assert_eq!(writable_signer[0].accounts[1].pubkey, signer);
+        assert_eq!(writable_signer[0].accounts[0].pubkey, signer);
         let Setup { engine, counter, cranks } = setup(
             counter,
             vec![
