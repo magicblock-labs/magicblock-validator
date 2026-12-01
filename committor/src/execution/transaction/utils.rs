@@ -70,8 +70,14 @@ pub(crate) async fn prepare_transaction<T: TransactionPreparator + ?Sized>(
 pub(in crate::execution) enum PendingSignatureStatus {
     /// The transaction landed successfully.
     Succeeded,
+    /// The transaction landed and failed with this error.
     Failed(TransactionError),
+    /// Not found on-chain yet while its blockhash is still within its valid
+    /// window, or found below the client's commitment - it may still land.
+    /// Callers must not resend.
     Pending,
+    /// Its blockhash has expired without the transaction landing -
+    /// guaranteed dead, safe to send a new transaction.
     Rejected,
     /// The RPC returned no entry at all for the single signature we asked
     /// about - a contract violation, not a normal "not found yet" response.
@@ -143,7 +149,9 @@ pub(in crate::execution) async fn check_pending_signature(
 
 /// Waits until a pending signature resolves definitively, sleeping and
 /// re-checking while `Pending` (naturally bounded by the blockhash's own
-/// expiry window).
+/// expiry window). Returns `Some(Ok(()))` if the transaction landed
+/// successfully, `Some(Err(_))` with its error if it landed and failed, and
+/// `None` if its blockhash expired without landing.
 /// Callers that don't already sit inside a retry loop (e.g. resuming after
 /// a restart) should use this instead of calling `check_pending_signature`
 /// directly, to avoid acting on a `Pending` result as if it were safe to
