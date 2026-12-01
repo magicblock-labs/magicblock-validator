@@ -281,7 +281,7 @@ mod tests {
             (TransactionProgress::Rejected(signature), None, true),
             (TransactionProgress::Submitted(signature), None, false),
             (TransactionProgress::Confirmed(signature), None, false),
-            (TransactionProgress::Preparing, Some(signature), false),
+            (TransactionProgress::Preparing, Some(signature), true),
         ] {
             let result = IntentExecutionResult {
                 inner: Err(super::IntentExecutorError::FailedExecution(transient_err())),
@@ -290,7 +290,7 @@ mod tests {
             };
             assert_eq!(result.is_retriable(true), retry);
             assert!(
-                !result.is_retriable(false),
+                !result.is_retriable(false) || confirmed_commit.is_some(),
                 "action-only execution failures must not get fresh retries"
             );
         }

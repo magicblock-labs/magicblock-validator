@@ -85,15 +85,20 @@ impl IntentExecutionResult {
     /// Whether a failed execution is safe to retry with a fresh attempt.
     ///
     /// Never retries once action callbacks have reported (a retry would
-    /// double-report the outcome), and only retries plausibly transient
-    /// errors. Commit tasks give on-chain dedup (commit nonce) to re-executed
-    /// sends; action-only intents (`has_dedup_guard == false`) have no such
-    /// guard and can double-execute if their transaction landed unobserved,
-    /// so they only retry pre-send failures. A failed lookup of a submitted
-    /// signature also retries: the fresh attempt resolves that same signature
-    /// from the outbox before it sends anything.
+    /// double-report the outcome). A failed follow-up after a confirmed commit
+    /// always retries, resuming from the outbox without resending the commit;
+    /// otherwise only plausibly transient errors retry. Commit tasks give
+    /// on-chain dedup (commit nonce) to re-executed sends; action-only intents
+    /// (`has_dedup_guard == false`) have no such guard and can double-execute
+    /// if their transaction landed unobserved, so they only retry pre-send
+    /// failures. A failed lookup of a submitted signature also retries: the
+    /// fresh attempt resolves that same signature from the outbox before it
+    /// sends anything.
     pub(crate) fn is_retriable(&self, has_dedup_guard: bool) -> bool {
         let Err(err) = &self.inner else { return false };
+        if self.progress.confirmed_commit.is_some() {
+            return !self.callbacks_reported;
+        }
         if self.callbacks_reported
             || !(self.is_unresolved() || self.progress.can_retry())
             || !err.is_transient()

@@ -314,7 +314,10 @@ async fn intent_execution_preserves_recovery_and_completion() {
             }
         }
         if result.inner.is_err() {
-            assert!(!result.is_retriable(true));
+            assert_eq!(
+                result.is_retriable(true),
+                result.progress.confirmed_commit.is_some()
+            );
         }
         crate::execution::cleanup::clean(
             ctx.signer(),
