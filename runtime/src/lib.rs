@@ -50,6 +50,13 @@ fn load_programs(programs: &[LoadableProgram]) -> Result<HashMap<Pubkey, Vec<u8>
 
 fn builtins() -> HashMap<Pubkey, BuiltinFunctionWithContext> {
     let mut builtins = HashMap::<Pubkey, BuiltinFunctionWithContext>::new();
+    builtins.insert(
+        program::CRANK_PROGRAM_ID,
+        (
+            program::supersize::Entrypoint::vm,
+            program::supersize::Entrypoint::codegen,
+        ),
+    );
     builtins.insert(program::ID, (Entrypoint::vm, Entrypoint::codegen));
     builtins.insert(
         program::CALLBACK_PROGRAM_ID,

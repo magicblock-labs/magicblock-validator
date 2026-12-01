@@ -4,6 +4,7 @@ pub mod errors;
 mod magic_accounts;
 mod magic_context;
 mod schedule_task;
+pub mod supersize;
 pub use magic_context::MagicContext;
 mod intent_bundles;
 pub mod magicblock_processor;

@@ -14,7 +14,7 @@ use crate::{
 pub(crate) fn process_schedule_task(
     signers: HashSet<Pubkey>,
     invoke_context: &mut InvokeContext<'_, '_>,
-    args: ScheduleTaskArgs,
+    mut args: ScheduleTaskArgs,
 ) -> Result<(), InstructionError> {
     const PAYER_IDX: u16 = 0;
 
@@ -88,6 +88,8 @@ pub(crate) fn process_schedule_task(
     }
 
     validate_cranks_instructions(invoke_context, &args.instructions)?;
+
+    crate::supersize::wrap_join_payout(invoke_context, &mut args.instructions)?;
 
     let schedule_request = ScheduleTaskRequest {
         id: args.task_id,
