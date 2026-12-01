@@ -2,6 +2,7 @@ use std::{mem, time::Duration};
 
 use mbv_core::traits::ActionError;
 use program::outbox::PendingTransaction;
+use rpc_client::MagicBlockRpcClientError;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::SerializableTransaction;
 use solana_signature::Signature;
@@ -189,7 +190,8 @@ impl<'a> TransactionExecutor<'a> {
             if let Some(ref pending) = self.pending_transaction {
                 self.report.progress.transaction =
                     TransactionProgress::Submitted(pending.signature);
-                if resolve_pending_signature(&ctx.intent_client, pending).await? {
+                if let Some(Ok(())) = resolve_pending_signature(&ctx.intent_client, pending).await?
+                {
                     self.report.progress.transaction =
                         TransactionProgress::Confirmed(pending.signature);
                     break Ok(Ok(pending.signature));
@@ -246,18 +248,35 @@ impl<'a> TransactionExecutor<'a> {
             let signature = &pending.signature;
 
             // Send signed tx
-            let execution_result = ctx
+            let mut expired = false;
+            let execution_result = match ctx
                 .intent_client
                 .send_signed_tx_with_retries(&prepared_transaction, &self.current.tasks)
-                .await;
-
-            if let Err(err) = &execution_result
-                && err.is_unconfirmed()
-                && self.current_attempt < TRANSACTION_LOOP_CEILING
+                .await
             {
-                warn!(%signature, error = ?err, "Resolving unconfirmed transaction");
-                continue;
-            }
+                Err(err) if err.is_unconfirmed() => {
+                    warn!(%signature, error = ?err, "Resolving unconfirmed transaction");
+                    match resolve_pending_signature(&ctx.intent_client, &pending).await? {
+                        Some(result) => result.map_err(|err| {
+                            TransactionExecutionError::try_from_transaction_error(
+                                err,
+                                Some(*signature),
+                                &self.current.tasks,
+                                self.current.task_instruction_offset(),
+                            )
+                            .unwrap_or_else(|err| {
+                                MagicBlockRpcClientError::SentTransactionError(err, *signature)
+                                    .into()
+                            })
+                        }),
+                        None => {
+                            expired = true;
+                            Err(err)
+                        }
+                    }
+                }
+                result => result,
+            };
 
             // Result returned, cleanup pending signature
             self.pending_transaction = None;
@@ -269,11 +288,10 @@ impl<'a> TransactionExecutor<'a> {
                 }
                 Err(err) => err,
             };
-            if execution_err.is_rejected() {
+            if expired || execution_err.is_rejected() {
                 self.report.progress.transaction = TransactionProgress::Rejected(*signature);
             }
-            let flow = self.recover(&execution_err).await?;
-            if flow.is_break() {
+            if !expired && self.recover(&execution_err).await?.is_break() {
                 return Ok(Err(execution_err));
             }
             ctx.intent_client.invalidate_cached_blockhash().await;

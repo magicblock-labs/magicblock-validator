@@ -19,7 +19,7 @@ use solana_rpc_client_api::config::RpcTransactionConfig;
 use solana_signature::Signature;
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
-use solana_transaction_error::TransactionError;
+use solana_transaction_status_client_types::TransactionStatus;
 use tracing::warn;
 
 use crate::{
@@ -141,19 +141,10 @@ impl IntentExecutionClient {
         Ok(())
     }
 
-    /// Queries the full transaction history for the given signatures and
-    /// filters each result down to `commitment_config`.
-    /// Each entry is `None` if the signature was never included in a block,
-    /// or if it landed but hasn't yet reached the configured commitment
-    /// level - callers must not treat such an entry as final, since a
-    /// merely-processed transaction can still be dropped by a fork.
-    /// Use this for restart recovery where txs may be older than the RPC
-    /// node's recent signature cache.
-    pub(in crate::execution) async fn get_signature_statuses_with_history_at_commitment(
+    pub(in crate::execution) async fn get_signature_statuses_with_history(
         &self,
         signatures: &[Signature],
-        commitment_config: CommitmentConfig,
-    ) -> MagicBlockRpcClientResult<Vec<Option<Result<(), TransactionError>>>> {
+    ) -> MagicBlockRpcClientResult<Vec<Option<TransactionStatus>>> {
         let _timer = metrics::start_rpc_client_signature_history_timer();
         let response = self
             .rpc_client
@@ -161,17 +152,11 @@ impl IntentExecutionClient {
             .get_signature_statuses_with_history(signatures)
             .await
             .map_err(MagicBlockRpcClientError::from)?;
-        Ok(response
-            .value
-            .into_iter()
-            .map(|status| {
-                status.and_then(|status| {
-                    status
-                        .satisfies_commitment(commitment_config)
-                        .then(|| status.err.map_or(Ok(()), Err))
-                })
-            })
-            .collect())
+        Ok(response.value)
+    }
+
+    pub(in crate::execution) fn commitment(&self) -> CommitmentConfig {
+        self.rpc_client.commitment()
     }
 
     /// Returns whether `blockhash` is still within its valid window, i.e.
