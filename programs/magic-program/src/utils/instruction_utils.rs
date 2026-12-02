@@ -215,6 +215,22 @@ impl InstructionUtils {
         )
     }
 
+    pub fn remove_action_callbacks_instruction(
+        validator: Pubkey,
+        intent_id: u64,
+        action_ids: Vec<u64>,
+    ) -> Instruction {
+        let account_metas = vec![
+            AccountMeta::new_readonly(validator, true),
+            AccountMeta::new(outbox_intent_pda(intent_id), false),
+        ];
+        Instruction::new_with_wincode(
+            OUTBOX_INTENT_PROGRAM_ID,
+            &OutboxIntentInstruction::RemoveActionCallbacks { intent_id, action_ids },
+            account_metas,
+        )
+    }
+
     // -----------------
     // Schedule Task
     // -----------------

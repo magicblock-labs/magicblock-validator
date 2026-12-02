@@ -25,7 +25,13 @@ pub(crate) fn process_set_intent_execution_stage(
     recovery_commit_nonces: Vec<(Pubkey, u64)>,
 ) -> Result<(), InstructionError> {
     let validator_auth = authority();
-    let bundle = validate(&signers, invoke_context, &validator_auth, intent_id)?;
+    let bundle = validate(
+        "SetIntentExecutionStage",
+        &signers,
+        invoke_context,
+        &validator_auth,
+        intent_id,
+    )?;
 
     set_new_execution_stage(
         invoke_context,
@@ -36,7 +42,30 @@ pub(crate) fn process_set_intent_execution_stage(
     )
 }
 
+pub(crate) fn process_remove_action_callbacks(
+    signers: HashSet<Pubkey>,
+    invoke_context: &mut InvokeContext<'_, '_>,
+    intent_id: u64,
+    action_ids: Vec<u64>,
+) -> Result<(), InstructionError> {
+    const INSTRUCTION: &str = "RemoveActionCallbacks";
+    let mut bundle = validate(
+        INSTRUCTION,
+        &signers,
+        invoke_context,
+        &authority(),
+        intent_id,
+    )?;
+    for id in action_ids {
+        if let Some(action) = bundle.inner.intent_bundle.get_action_mut(id) {
+            action.callback = None;
+        }
+    }
+    write_bundle(invoke_context, INSTRUCTION, intent_id, &bundle)
+}
+
 fn validate(
+    instruction: &str,
     signers: &HashSet<Pubkey>,
     invoke_context: &InvokeContext<'_, '_>,
     validator_auth: &Pubkey,
@@ -50,7 +79,8 @@ fn validate(
     if provided_validator_auth != validator_auth {
         ic_msg!(
             invoke_context,
-            "SetIntentExecutionStage ERR: invalid validator authority {}, should be {}",
+            "{} ERR: invalid validator authority {}, should be {}",
+            instruction,
             provided_validator_auth,
             validator_auth
         );
@@ -59,7 +89,8 @@ fn validate(
     if !signers.contains(validator_auth) {
         ic_msg!(
             invoke_context,
-            "SetIntentExecutionStage ERR: validator authority {} not in signers",
+            "{} ERR: validator authority {} not in signers",
+            instruction,
             validator_auth
         );
         return Err(InstructionError::MissingRequiredSignature);
@@ -71,7 +102,8 @@ fn validate(
     let bundle = OutboxIntentBundle::try_from_bytes(intent_acc.borrow()?.data()).map_err(|_| {
         ic_msg!(
             invoke_context,
-            "SetIntentExecutionStage ERR: failed to deserialize outbox intent {}",
+            "{} ERR: failed to deserialize outbox intent {}",
+            instruction,
             intent_id
         );
         InstructionError::InvalidAccountData
@@ -82,7 +114,8 @@ fn validate(
     if !verify_outbox_intent_pda(intent_id, bundle.bump(), provided_pda) {
         ic_msg!(
             invoke_context,
-            "SetIntentExecutionStage ERR: account at idx {} is {}, invalid PDA for intent {}",
+            "{} ERR: account at idx {} is {}, invalid PDA for intent {}",
+            instruction,
             INTENT_PDA_IDX,
             provided_pda,
             intent_id
@@ -100,9 +133,6 @@ fn set_new_execution_stage(
     recovery_commit_nonces: Vec<(Pubkey, u64)>,
     mut bundle: OutboxIntentBundle,
 ) -> Result<(), InstructionError> {
-    let transaction_context = &*invoke_context.transaction_context;
-    let intent_acc = get_instruction_account_with_idx(transaction_context, INTENT_PDA_IDX)?;
-
     bundle.apply_stage_transition(stage, recovery_commit_nonces).map_err(|reason| {
         ic_msg!(
             invoke_context,
@@ -113,15 +143,38 @@ fn set_new_execution_stage(
         InstructionError::InvalidArgument
     })?;
 
+    write_bundle(
+        invoke_context,
+        "SetIntentExecutionStage",
+        intent_id,
+        &bundle,
+    )
+}
+
+fn write_bundle(
+    invoke_context: &InvokeContext<'_, '_>,
+    instruction: &str,
+    intent_id: u64,
+    bundle: &OutboxIntentBundle,
+) -> Result<(), InstructionError> {
+    let transaction_context = &*invoke_context.transaction_context;
+    let intent_acc = get_instruction_account_with_idx(transaction_context, INTENT_PDA_IDX)?;
     let data = bundle.try_to_bytes().map_err(|_| {
         ic_msg!(
             invoke_context,
-            "SetIntentExecutionStage ERR: failed to serialize outbox intent {}",
+            "{} ERR: failed to serialize outbox intent {}",
+            instruction,
             intent_id
         );
         InstructionError::InvalidAccountData
     })?;
-    intent_acc.borrow_mut()?.data_as_mut_slice().copy_from_slice(&data);
+    let mut account = intent_acc.borrow_mut()?;
+    let (written, rest) = account
+        .data_as_mut_slice()
+        .split_at_mut_checked(data.len())
+        .ok_or(InstructionError::InvalidAccountData)?;
+    written.copy_from_slice(&data);
+    rest.fill(0);
 
     Ok(())
 }

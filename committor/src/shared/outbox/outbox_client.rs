@@ -209,6 +209,19 @@ impl OutboxClient for InternalOutboxClient {
     {
         fetch_outbox_intent(&self.engine, intent_id).map_err(Into::into)
     }
+
+    async fn remove_action_callbacks(
+        &self,
+        intent_id: u64,
+        action_ids: Vec<u64>,
+    ) -> Result<(), InternalOutboxClientError> {
+        let ix = InstructionUtils::remove_action_callbacks_instruction(
+            self.engine.authority(),
+            intent_id,
+            action_ids,
+        );
+        self.execute(&[ix]).await
+    }
 }
 
 #[derive(thiserror::Error, Debug)]

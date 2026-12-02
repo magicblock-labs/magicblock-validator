@@ -34,6 +34,12 @@ pub(crate) trait OutboxClient: Send + Sync + 'static {
         &self,
         intent_id: u64,
     ) -> Result<Option<OutboxIntentBundle>, InternalOutboxClientError>;
+
+    async fn remove_action_callbacks(
+        &self,
+        intent_id: u64,
+        action_ids: Vec<u64>,
+    ) -> Result<(), InternalOutboxClientError>;
 }
 
 pub(crate) struct ScheduledBaseIntentMeta {

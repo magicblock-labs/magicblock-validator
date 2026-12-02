@@ -23,6 +23,7 @@ pub(in crate::execution) async fn report_and_close_intent(
     if let Err(err) = &result
         && (!is_terminal_execution_error(err) || !meta.included_pubkeys.is_empty())
     {
+        execution_report.record_callbacks(meta.id, outbox_client).await?;
         return result;
     }
 

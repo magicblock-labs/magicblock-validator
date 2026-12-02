@@ -484,7 +484,9 @@ pub enum OutboxIntentInstruction {
     /// # Account references
     /// - 0. [SIGNER] Sponsor (validator authority)
     /// - 1. [WRITE]  Outbox intent PDA to create
-    CreateOutboxIntent { data: Vec<u8> },
+    CreateOutboxIntent {
+        data: Vec<u8>,
+    },
 
     /// Closes the outbox intent PDA on successful execution of the intent.
     /// The PDA never held lamports, so this just zeroes and marks it closed
@@ -513,6 +515,11 @@ pub enum OutboxIntentInstruction {
         intent_id: u64,
         stage: ExecutionStage,
         recovery_commit_nonces: Vec<(Pubkey, u64)>,
+    },
+
+    RemoveActionCallbacks {
+        intent_id: u64,
+        action_ids: Vec<u64>,
     },
 }
 

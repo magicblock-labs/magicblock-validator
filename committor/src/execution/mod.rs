@@ -86,8 +86,8 @@ impl IntentExecutionResult {
     ///
     /// Never retries once action callbacks have reported (a retry would
     /// double-report the outcome). A failed follow-up after a confirmed commit
-    /// resumes from the outbox without resending the commit, so only its own
-    /// callbacks block the retry, not those of the commit transaction;
+    /// resumes from the outbox without resending the commit or the callbacks
+    /// recorded there, so only unrecorded callbacks block the retry;
     /// otherwise only plausibly transient errors retry. Commit tasks give
     /// on-chain dedup (commit nonce) to re-executed sends; action-only intents
     /// (`has_dedup_guard == false`) have no such guard and can double-execute
@@ -131,7 +131,7 @@ pub(crate) struct IntentExecutionReport {
     patched_errors: Vec<TransactionExecutionError>,
     /// Report of scheduled callbacks
     callbacks_report: Vec<Result<Signature, CallbackScheduleError>>,
-    follow_up_callbacks_reported: bool,
+    unrecorded_callbacks: Vec<u64>,
 }
 
 impl IntentExecutionReport {
@@ -149,7 +149,7 @@ impl IntentExecutionReport {
 
     pub(crate) fn callbacks_reported(&self) -> bool {
         if self.progress.confirmed_commit.is_some() {
-            self.follow_up_callbacks_reported
+            !self.unrecorded_callbacks.is_empty()
         } else {
             !self.callbacks_report.is_empty()
         }
@@ -159,8 +159,21 @@ impl IntentExecutionReport {
         &mut self,
         values: impl IntoIterator<Item = Result<Signature, CallbackScheduleError>>,
     ) {
-        self.follow_up_callbacks_reported |= self.progress.confirmed_commit.is_some();
         self.callbacks_report.extend(values);
+    }
+
+    pub(crate) async fn record_callbacks(
+        &mut self,
+        intent_id: u64,
+        outbox_client: &dyn crate::shared::outbox::OutboxClient,
+    ) -> IntentExecutorResult<()> {
+        if !self.unrecorded_callbacks.is_empty() {
+            outbox_client
+                .remove_action_callbacks(intent_id, self.unrecorded_callbacks.clone())
+                .await?;
+            self.unrecorded_callbacks.clear();
+        }
+        Ok(())
     }
 }
 

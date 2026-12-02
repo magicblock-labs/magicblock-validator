@@ -246,6 +246,7 @@ impl<'a> TransactionExecutor<'a> {
                 };
                 self.report.progress.transaction = TransactionProgress::Prepared(pending.signature);
                 let recovery_commit_nonces = recovery_commit_nonces(&self.current.tasks);
+                self.report.record_callbacks(self.intent_id, ctx.outbox_client.as_ref()).await?;
                 ctx.outbox_client
                     .set_intent_execution_stage(
                         self.intent_id,
@@ -368,7 +369,6 @@ impl<'a> TransactionExecutor<'a> {
             result.clone(),
         );
         if let (Err(_), Some(follow_up)) = (&result, &mut self.follow_up) {
-            self.report.follow_up_callbacks_reported |= follow_up.has_actions_callbacks();
             handle_actions_result(
                 &self.ctx.signer().pubkey(),
                 self.ctx.actions_callback_executor.as_ref(),

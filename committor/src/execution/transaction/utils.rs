@@ -246,7 +246,7 @@ pub(in crate::execution) fn split_for_follow_up(
 pub(in crate::execution) fn handle_undelegation_error(
     authority: &Pubkey,
     strategy: &mut TransactionStrategy,
-) -> Vec<BaseActionCallback> {
+) -> (Vec<u64>, Vec<BaseActionCallback>) {
     let position = strategy.tasks.iter().position(|el| matches!(el, Task::Undelegate(_)));
 
     if let Some(position) = position {
@@ -255,14 +255,17 @@ pub(in crate::execution) fn handle_undelegation_error(
             .tasks
             .drain(position..)
             .filter_map(|task| match task {
-                Task::BaseAction(mut action) => action.extract_callback(),
+                Task::BaseAction(mut action) => {
+                    let id = action.action().id;
+                    action.extract_callback().map(|callback| (id, callback))
+                }
                 _ => None,
             })
-            .collect();
+            .unzip();
         strategy.refresh_lookup_table_keys(authority);
         callbacks
     } else {
-        Vec::new()
+        Default::default()
     }
 }
 
@@ -276,6 +279,11 @@ pub(in crate::execution) fn handle_actions_result<A>(
 ) where
     A: ActionsCallbackScheduler + ?Sized,
 {
+    if result.is_err() {
+        execution_report
+            .unrecorded_callbacks
+            .extend(transaction_strategy.callback_action_ids());
+    }
     let callbacks = match result {
         // TODO(edwin): add in PR description
         // Timeout may be triggered right after tx was sent

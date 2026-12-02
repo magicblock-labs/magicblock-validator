@@ -20,7 +20,9 @@ use crate::{
         process_close_outbox_intent::process_close_outbox_intent,
         process_create_outbox_intent::process_create_outbox_intent,
         process_scheduled_commit_sent::process_scheduled_commit_sent,
-        process_set_intent_execution_stage::process_set_intent_execution_stage,
+        process_set_intent_execution_stage::{
+            process_remove_action_callbacks, process_set_intent_execution_stage,
+        },
     },
     schedule_task::{process_cancel_task, process_schedule_task},
     schedule_transactions::{
@@ -239,6 +241,9 @@ declare_process_instruction!(
             ),
             OutboxIntentInstruction::ScheduledCommitSent(receipt) => {
                 process_scheduled_commit_sent(signers, invoke_context, receipt)
+            }
+            OutboxIntentInstruction::RemoveActionCallbacks { intent_id, action_ids } => {
+                process_remove_action_callbacks(signers, invoke_context, intent_id, action_ids)
             }
         }
     }

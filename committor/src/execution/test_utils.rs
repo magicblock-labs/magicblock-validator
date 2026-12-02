@@ -136,6 +136,14 @@ impl OutboxClient for RecordingOutbox {
     > {
         Ok(None)
     }
+
+    async fn remove_action_callbacks(
+        &self,
+        _: u64,
+        _: Vec<u64>,
+    ) -> Result<(), crate::shared::outbox::outbox_client::InternalOutboxClientError> {
+        Ok(())
+    }
 }
 
 pub(super) enum Preparation {

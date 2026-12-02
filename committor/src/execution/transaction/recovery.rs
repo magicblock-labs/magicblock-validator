@@ -60,9 +60,10 @@ impl super::runner::TransactionExecutor<'_> {
                 if self.current.tasks.iter().any(|task| matches!(task, Task::Undelegate(_))) =>
             {
                 // Report only discarded actions; retained actions still need to execute.
-                let callbacks =
+                let (action_ids, callbacks) =
                     handle_undelegation_error(&self.ctx.signer().pubkey(), &mut self.current);
                 if !callbacks.is_empty() {
+                    self.report.unrecorded_callbacks.extend(action_ids);
                     self.report.add_callback_report(
                         self.ctx.actions_callback_executor.as_ref().schedule(
                             callbacks,

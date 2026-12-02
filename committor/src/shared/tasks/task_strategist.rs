@@ -78,6 +78,13 @@ impl TransactionStrategy {
             .any(BaseActionTask::has_callback)
     }
 
+    pub(crate) fn callback_action_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.tasks.iter().filter_map(|task| match task {
+            Task::BaseAction(action) if action.has_callback() => Some(action.action().id),
+            _ => None,
+        })
+    }
+
     pub(crate) fn uses_alts(&self) -> bool {
         !self.lookup_tables_keys.is_empty()
     }
