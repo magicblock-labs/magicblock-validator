@@ -17,6 +17,7 @@ use solana_message::{
     SimpleAddressLoader, compiled_instruction::CompiledInstruction, inner_instruction,
     v0::LoadedAddresses, v1::V1_PREFIX,
 };
+use solana_packet::PACKET_DATA_SIZE;
 use solana_pubkey::Pubkey;
 use solana_svm::transaction_processing_result::TransactionProcessingResultExtensions;
 use solana_transaction::{
@@ -30,6 +31,18 @@ use solana_transaction_status::{
 };
 
 use crate::error::RpcError;
+
+/// Oversized history transactions must use base64 regardless of the requested encoding.
+pub(crate) fn history_encoding(
+    encoding: UiTransactionEncoding,
+    wire_len: usize,
+) -> UiTransactionEncoding {
+    if wire_len > PACKET_DATA_SIZE {
+        UiTransactionEncoding::Base64
+    } else {
+        encoding
+    }
+}
 
 /// Projects a retained transaction into Solana RPC types.
 pub(crate) fn retained_transaction(
