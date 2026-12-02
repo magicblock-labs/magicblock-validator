@@ -12,17 +12,17 @@
 ## Prepare
 
 Stage `magicblock-validator`, `magicblock-verifier`, and `magicblock` from the
-[Validator v2.0.5 release](https://github.com/magicblock-labs/magicblock-validator/releases/tag/v2.0.5).
-For a fresh V1 cutover, build **adb-migrator 1.9.0** from its release tag with
-[`cargo build --release --locked`](https://github.com/magicblock-labs/adb-migrator/blob/1.9.0/README.md#2-build-and-configure).
-If V2 has already started on the migrated
-AccountsDB and needs a fix, see [Repair an already-migrated node](#repair-an-already-migrated-node)
+[Validator v2.0.6 release](https://github.com/magicblock-labs/magicblock-validator/releases/tag/v2.0.6).
+For a fresh V1 cutover, build **adb-migrator 1.11.0** from its release tag with
+[`cargo build --release --locked`](https://github.com/magicblock-labs/adb-migrator/blob/1.11.0/README.md#2-build-and-configure).
+If V2 has already started on the migrated AccountsDB and needs a fix, see
+[Repair an already-migrated node](#repair-an-already-migrated-node)
 instead of rerunning the migration.
 
-Validator v2.0.5 uses Engine 0.26.3; the migrator writes the Engine 0.26.0
-AccountsDB format. Rehearse migration and startup with this exact pair before
-cutover. Save a few account samples and transaction signatures from V1 for the
-post-migration checks.
+Validator v2.0.6 uses Engine 0.26.4; the migrator writes the Engine 0.26.3
+AccountsDB format. Engine 0.26.4 does not change that format. Rehearse migration
+and startup with this exact pair before cutover. Save a few account samples
+and transaction signatures from V1 for the post-migration checks.
 
 Stage `hydra-cranker` as a separate systemd service/container on the ER host,
 with a keypair funded on the ER. For Linux x64:
@@ -39,10 +39,11 @@ so an imported crank can trigger even if a later create or reschedule would
 hit the old limit. Upgrading the cranker or validator does not upgrade that
 program. See [Hydra operation](https://github.com/magicblock-labs/magicblock-validator/issues/1815).
 
-For Yellowstone, use the [MBV 2.0 branch](https://github.com/magicblock-labs/yellowstone-grpc/tree/mbv-2.0.0)
-and its [plugin build/config guide](https://github.com/magicblock-labs/yellowstone-grpc/blob/mbv-2.0.0/yellowstone-grpc-geyser/README.md).
+For Yellowstone, build the [MBV 2.0 fork at revision `6637fa5`](https://github.com/magicblock-labs/yellowstone-grpc/tree/6637fa5c88051f835776f04bd9a7fde49bfdf833),
+which matches Validator v2.0.6's Agave Geyser 4.2.2 interface. Follow its
+[plugin build/config guide](https://github.com/magicblock-labs/yellowstone-grpc/blob/6637fa5c88051f835776f04bd9a7fde49bfdf833/yellowstone-grpc-geyser/README.md).
 Set the plugin JSON's `libpath` to the rebuilt `.so` and list that JSON under
-`aperture.geyser-plugins`. The [sample JSON](https://github.com/magicblock-labs/yellowstone-grpc/blob/mbv-2.0.0/yellowstone-grpc-geyser/config.json)
+`aperture.geyser-plugins`. The [sample JSON](https://github.com/magicblock-labs/yellowstone-grpc/blob/6637fa5c88051f835776f04bd9a7fde49bfdf833/yellowstone-grpc-geyser/config.json)
 covers listeners, TLS, and filters.
 
 ### Storage
@@ -75,7 +76,7 @@ reflink support with `cp --reflink=always` on a nonempty temporary file.
 **Size ledger retention around the existing disk usage.** Engine's `size-limit`
 measures total used bytes on the ledger filesystem, including legacy RocksDB and
 any other files on that filesystem. A symlink to another filesystem doesn't count
-the target's usage against this limit. See [retention accounting](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.3/ledger/README.md#retention).
+the target's usage against this limit. See [retention accounting](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.4/ledger/README.md#retention).
 
 If the legacy ledger already occupies 60–70% of the filesystem, provision enough
 capacity for several days of coexistence. Set `size-limit` above the existing
@@ -89,11 +90,11 @@ allows roughly 200 GiB for V2 growth and leaves 124 GiB below filesystem capacit
 
 ### Programs and healthchecks
 
-Download [v42 calculator](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.3/programs/v42-calculator-program/README.md)
+Download [v42 calculator](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.4/programs/v42-calculator-program/README.md)
 from the same release as the validator for the operator healthcheck:
 
 ```sh
-gh release download v2.0.5 --repo magicblock-labs/magicblock-validator \
+gh release download v2.0.6 --repo magicblock-labs/magicblock-validator \
   --pattern v42_calculator_program.so --dir /opt/magicblock/programs
 ```
 
@@ -112,11 +113,11 @@ See [runtime program persistence](../runtime/README.md#integration).
 
 ## Configuration changes
 
-Create configs from the v2.0.0
-[leader](https://github.com/magicblock-labs/magicblock-validator/blob/v2.0.0/config.validator.example.toml) and
-[verifier](https://github.com/magicblock-labs/magicblock-validator/blob/v2.0.0/config.verifier.example.toml)
+Create configs from the v2.0.6
+[leader](https://github.com/magicblock-labs/magicblock-validator/blob/v2.0.6/config.validator.example.toml) and
+[verifier](https://github.com/magicblock-labs/magicblock-validator/blob/v2.0.6/config.verifier.example.toml)
 examples. Apply the following changes to TOML and service environment files;
-v2.0.0 rejects unknown settings.
+v2.0.6 rejects unknown settings.
 
 ### Move or replace
 
@@ -174,6 +175,11 @@ Copy the existing values for:
 | `chainlink.risk.risk-server-url` | Risk-server endpoint when risk checks are enabled. |
 | `chainlink.risk.check-strategy` | Default `all-signers`; use `relevant-programs` only if that is the intended risk policy. |
 
+If a scheduled target needs Crank as its top-level program, add the target's
+program ID to the leader's top-level `legacy-crank-programs` TOML array. Existing
+tasks keep their stored instructions. To apply the setting to an existing task,
+reschedule it using the remaining execution count if the task is finite.
+
 Example leader storage/timing settings:
 
 ```toml
@@ -201,7 +207,7 @@ at the next slot divisible by `superblock`, plus archive time.
 persisted-state divergence between seals; followers use the upstream records.
 Checksumming pauses execution, so adjust the example cadence for your state size.
 Checkpoints don't create snapshots or recovery points.
-See [checkpoint validation](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.3/replicator/README.md#stream-processing).
+See [checkpoint validation](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.4/replicator/README.md#stream-processing).
 
 ### Service environment and command line
 
@@ -243,7 +249,7 @@ claim schedule) with a cron job/systemd timer at the same cadence. Each invocati
 claims once and exits:
 
 ```sh
-/opt/magicblock/v2.0.5/magicblock claim-fees --config /etc/magicblock/validator-v2.toml
+/opt/magicblock/v2.0.6/magicblock claim-fees --config /etc/magicblock/validator-v2.toml
 ```
 
 The leader still initializes fee vaults at startup, but doesn't claim automatically.
@@ -255,7 +261,7 @@ values are unchanged. If the endpoint, block time, or fee metadata needs updatin
 run `sync` before reopening ingress:
 
 ```sh
-/opt/magicblock/v2.0.5/magicblock domain sync \
+/opt/magicblock/v2.0.6/magicblock domain sync \
   --config /etc/magicblock/validator-v2.toml \
   --country-code US --fqdn https://validator.example.com
 ```
@@ -284,8 +290,8 @@ databases, and their WAL/SHM files from the same stop.
 Substitute deployment paths and the base-chain RPC URL:
 
 ```sh
-MIGRATOR=/opt/adb-migrator/1.9.0/adb-migrator
-SOURCE=/home/magicblock/ledger
+MIGRATOR=/opt/adb-migrator/1.11.0/adb-migrator
+SOURCE=/srv/magicblock-v1-copy/ledger
 DESTINATION=/srv/magicblock-v2/accountsdb/migrated
 BASE_RPC_URL=https://your-base-chain-rpc.example
 SLOT_DURATION_MS=50
@@ -295,40 +301,25 @@ SLOT_DURATION_MS=50
   --destination "$DESTINATION" \
   --base-rpc-url "$BASE_RPC_URL" \
   --slot-duration-ms "$SLOT_DURATION_MS" \
-  --dry-run > dry-run-report.txt 2> dry-run.log
-```
-
-`SOURCE` contains `accountsdb/main` and both SQLite databases; all three are
-required. `DESTINATION` must not exist, but its parent must exist on the CoW mount.
-Match `SLOT_DURATION_MS` to V2's block time. The base-chain RPC needs transaction
-history for reconciliation. It is required for delegated accounts even when
-SQLite already contains commit IDs: the migrator starts local commit counters
-from the current confirmed delegation, not historical SQLite rows.
-
-Even a dry run can update V1 AccountsDB metadata or resize its index. Retain a
-separate copy of the original snapshot.
-
-Review the dry-run account/service counts, including closed, foreign, and stale
-delegation images. Investigate every `Unresolved intent` ID before proceeding;
-unresolved work can be omitted despite a successful exit. Migration stops if
-it cannot safely assign queued commit IDs or if dropping a closed delegation
-would cause V2 to skip attached actions. See the [dry-run report guide](https://github.com/magicblock-labs/adb-migrator/blob/1.9.0/README.md#3-dry-run-and-review)
-for what is retained or omitted.
-
-Run without `--dry-run`:
-
-```sh
-"$MIGRATOR" \
-  --source "$SOURCE" \
-  --destination "$DESTINATION" \
-  --base-rpc-url "$BASE_RPC_URL" \
-  --slot-duration-ms "$SLOT_DURATION_MS" \
   > migration-report.txt 2> migration.log
 ```
 
-Require exit status `0`, `Outcome: ✅ Passed`, and matching `Migration digest` /
-`Verified digest` within the migration report. Review unresolved IDs again.
-Dry-run and migration digests can differ because recovery timestamps differ.
+`SOURCE` contains `accountsdb/main` and both SQLite databases; all three are
+required. Run from a working copy of the stopped V1 snapshot: opening AccountsDB
+can update its metadata or resize its index. `DESTINATION` must not exist, but
+its parent must exist on the CoW mount. Match `SLOT_DURATION_MS` to V2's block
+time. Use a dedicated base-chain RPC with transaction history: the migrator reads
+confirmed state with up to 16 concurrent requests.
+
+One invocation checks the inputs, writes and verifies a staging database, and
+publishes it only after verification. There is no `--dry-run`; rehearse with a
+disposable copy and a fresh destination. Unresolved settlement work blocks
+publication. Review the [migration report and rules](https://github.com/magicblock-labs/adb-migrator/blob/1.11.0/README.md#3-migrate-and-verify),
+especially omitted accounts or committor rows and stale staged commits. The
+migrator reports stale staged commits without clearing them on the base chain.
+
+Require exit status `0`, `Outcome: ✅ Passed`, and matching `Migration digest`
+and `Verified digest` in the same report before starting V2.
 
 The migration carries accounts, queued intents, active tasks as Hydra cranks, and
 recoverable committor work. It preserves Magic rent backing, funds imported Hydra
@@ -340,12 +331,12 @@ Magic accounts. No separate scheduler migration is needed. Recovery rules:
 - Future task delays are preserved, with at least two destination slots before
   execution and no offline catch-up.
 
-See the [migrator's recovery rules](https://github.com/magicblock-labs/adb-migrator/blob/1.9.0/README.md#recovery-behavior)
+See the [migrator's recovery rules](https://github.com/magicblock-labs/adb-migrator/blob/1.11.0/README.md#recovery-behavior)
 for reconciliation and sequence handling.
 
 ### 3. Link the legacy ledger and start V2
 
-v2.0.0 reads legacy history at `<engine.ledger.directory>/rocksdb`:
+v2.0.6 reads legacy history at `<engine.ledger.directory>/rocksdb`:
 
 ```sh
 mkdir -p /srv/magicblock-v2/ledger
@@ -358,7 +349,7 @@ remain stopped while V2 uses them.
 Start the leader through its service unit, with the positional config path:
 
 ```sh
-/opt/magicblock/v2.0.5/magicblock-validator /etc/magicblock/validator-v2.toml
+/opt/magicblock/v2.0.6/magicblock-validator /etc/magicblock/validator-v2.toml
 ```
 
 Keep ingress closed for validation. Startup can submit fee-vault setup transactions
@@ -381,25 +372,24 @@ Run one for each ER. Scheduled tasks won't execute without it.
 
 ## Repair an already-migrated node
 
-For a stopped, standalone **Validator v2.0.4** that has already run on a migrated
-AccountsDB, build [adb-migrator 2.1.0](https://github.com/magicblock-labs/adb-migrator/blob/2.1.0/README.md)
-from its release tag. This is a repair tool, not a V1 migrator. If the node is
-still on v2.0.3 and only needs the rent and Magic ATA repairs, see the
+For a stopped, standalone **Validator v2.0.5** that has already run on a migrated
+AccountsDB, use the repair-only [adb-migrator 2.2.0](https://github.com/magicblock-labs/adb-migrator/blob/2.2.0/README.md).
+That is the validator version the repair release targets. For a node still on
+v2.0.4, see the [2.1.0 repair guide](https://github.com/magicblock-labs/adb-migrator/blob/2.1.0/README.md);
+for the rent and Magic ATA repairs on v2.0.3, see the
 [2.0.0 repair guide](https://github.com/magicblock-labs/adb-migrator/blob/2.0.0/README.md).
-Do not run either repair as a routine step after a fresh 1.9.0 migration.
+Do not run a repair as a routine step after fresh migration.
 
-Use the **original V1 snapshot** (with its scheduler SQLite database and any
-WAL), the **current V2 AccountsDB**, and the **original migration slot duration**.
-Follow the linked guide and review the dry run before applying changes in place.
-The tool restores rent flags, funds matching Hydra cranks, and reclassifies
-matching Magic ATA overlays. It reports missing or changed candidates instead of
-recreating them.
-
-To repair stale commit counters with 2.1.0, also supply the original committor
-SQLite database with its WAL, if present, and add `--base-rpc-url` for the
-validator's base chain. The tool uses finalized state for the same delegation.
-It leaves accounts with pending commits, failed undelegations, or uncertain
-delegation history unchanged.
+Use the **original V1 snapshot**, the **current V2 AccountsDB**, and the
+**original migration slot duration**. Keep the original scheduler database
+and, when available, the original committor database with their WAL files.
+Take a backup of the stopped V2 database before running 2.2.0: one invocation
+checks the inputs, applies changes in place, and verifies them. There is no
+`--dry-run`. Supply `--base-rpc-url` for a dedicated base-chain endpoint.
+The repair reconciles delegation slots, commit sequences, and saved settlement
+intents against confirmed state, in addition to rent, Hydra crank funding, and
+Magic ATA repairs. Follow the linked guide for session evidence and review the
+reports of retired accounts and intents, and undelegations without local work.
 
 Repair only when no verifiers are following the database and the leader can
 restart from the active AccountsDB without restoring an older snapshot or
@@ -407,10 +397,11 @@ replaying ledger entries. Keep the ledger unchanged. After restart, wait for a
 new completed snapshot before relying on snapshot recovery or bootstrapping a
 verifier; replay does not reproduce offline edits.
 
-For an existing V2 deployment, the [v2.0.5 upgrade](https://github.com/magicblock-labs/magicblock-validator/releases/tag/v2.0.5)
-also assumes **no active replication and no replay of pre-upgrade ledger
-entries**. Keep leader and verifier builds aligned. A fresh V1 cutover starts
-with a new Engine ledger; the legacy RocksDB link serves history, not replay.
+A fresh V1 cutover starts with a new Engine ledger; the legacy RocksDB link
+serves history, not replay. For an existing deployment crossing the
+[v2.0.5 upgrade](https://github.com/magicblock-labs/magicblock-validator/releases/tag/v2.0.5),
+its Engine upgrade assumes **no active replication and no replay of pre-upgrade
+ledger entries**. Keep leader and verifier builds aligned.
 
 ## Validation
 
@@ -419,7 +410,7 @@ the validator service. Keep it enabled after migration and wait for its subscrip
 before sending validation transactions:
 
 ```sh
-/opt/magicblock/v2.0.5/magicblock monitor --url http://127.0.0.1:8899
+/opt/magicblock/v2.0.6/magicblock monitor --url http://127.0.0.1:8899
 ```
 
 The command has no monitoring deadline and exits on WebSocket disconnection.
@@ -434,7 +425,7 @@ Chainlink and admission failures. See [monitor usage](../bins/magicblock/README.
 Then run the active healthcheck:
 
 ```sh
-/opt/magicblock/v2.0.5/magicblock healthcheck \
+/opt/magicblock/v2.0.6/magicblock healthcheck \
   --url http://127.0.0.1:8899 --timeout 10s
 ```
 
@@ -448,7 +439,7 @@ use `RUST_LOG=magicblock=debug`. See the [healthcheck guide](../bins/magicblock/
 - Query known V1 signatures/address history, then execute a small application
   transaction and verify its state changes and V2 history.
 - Complete a delegation → execution → commit/undelegation flow on the base chain.
-  Check representative commit and finalization bundles: v2.0.5 enforces a
+  Check representative commit and finalization bundles: v2.0.6 enforces a
   64-account lock limit per settlement transaction, including keys loaded
   through address lookup tables.
 - Check recovered committor work, callbacks, and scheduled tasks.
@@ -478,12 +469,12 @@ Wait for a **completed leader snapshot**: a finished `accountsdb.tar.zst` in the
 Engine ledger's superblock directories, not a `.tmp` file. Use the filesystem
 archive as the completion signal, not `getHighestSnapshotSlot`. The snapshot
 contains the migrated state needed to bootstrap the verifier.
-See [follower recovery](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.3/replicator/README.md#follower-recovery).
+See [follower recovery](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.4/replicator/README.md#follower-recovery).
 
 Start each verifier:
 
 ```sh
-/opt/magicblock/v2.0.5/magicblock-verifier /etc/magicblock/verifier-v2.toml
+/opt/magicblock/v2.0.6/magicblock-verifier /etc/magicblock/verifier-v2.toml
 ```
 
 Expect snapshot staging, an internal Engine restart, then a live stream. Check:
@@ -504,26 +495,17 @@ the initial observation period. See [metrics scraping](../metrics/README.md#scra
 
 ## Upgrade to v2.1.0
 
-Upgrade once the retained Engine history no longer connects to pre-cutover
-history. Engine is the only history backend in v2.1.0: RPC no longer serves
-transactions or blocks held only in the legacy ledger.
-
-Remove the top-level `[ledger]` section from the leader config and unset
-`MBV_LEDGER__BLOCK_CACHE_SIZE`, `MBV_LEDGER__VERIFY_KEYPAIR`, and
-`MBV_LEDGER__RESET` if set. Keep `[engine.ledger]` and point it at the existing
-V2 Engine ledger.
-
-The upgrade does not delete legacy files. Remove the symlink and archive or
-remove its target separately once it is no longer needed. Revisit
-`engine.ledger.size-limit` if you raised it temporarily for coexistence.
+Once running v2.0.x, follow the [v2.0.x → v2.1.0 upgrade guide](MIGRATION_V2_0_V2_1.md)
+for the removal of the legacy history backend, the ledger format change, and
+the verifier cutover.
 
 ## References
 
-- [Fresh migration: adb-migrator 1.9.0](https://github.com/magicblock-labs/adb-migrator/blob/1.9.0/README.md) · [Repair only: adb-migrator 2.1.0](https://github.com/magicblock-labs/adb-migrator/blob/2.1.0/README.md)
+- [Fresh migration: adb-migrator 1.11.0](https://github.com/magicblock-labs/adb-migrator/blob/1.11.0/README.md) · [Repair only: adb-migrator 2.2.0](https://github.com/magicblock-labs/adb-migrator/blob/2.2.0/README.md)
 - [Hydra cranker deployment](https://github.com/magicblock-labs/magicblock-validator/issues/1815)
-- [Yellowstone MBV 2.0 branch](https://github.com/magicblock-labs/yellowstone-grpc/tree/mbv-2.0.0) · [Plugin guide](https://github.com/magicblock-labs/yellowstone-grpc/blob/mbv-2.0.0/yellowstone-grpc-geyser/README.md) · [Sample config](https://github.com/magicblock-labs/yellowstone-grpc/blob/mbv-2.0.0/yellowstone-grpc-geyser/config.json)
-- [v42 calculator](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.3/programs/v42-calculator-program/README.md) · [Runtime program persistence](../runtime/README.md)
+- [Yellowstone MBV 2.0 source](https://github.com/magicblock-labs/yellowstone-grpc/tree/6637fa5c88051f835776f04bd9a7fde49bfdf833) · [Plugin guide](https://github.com/magicblock-labs/yellowstone-grpc/blob/6637fa5c88051f835776f04bd9a7fde49bfdf833/yellowstone-grpc-geyser/README.md) · [Sample config](https://github.com/magicblock-labs/yellowstone-grpc/blob/6637fa5c88051f835776f04bd9a7fde49bfdf833/yellowstone-grpc-geyser/config.json)
+- [v42 calculator](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.4/programs/v42-calculator-program/README.md) · [Runtime program persistence](../runtime/README.md)
 - [Leader](../bins/validator/README.md) · [Verifier](../bins/verifier/README.md)
 - [Configuration](../config/README.md) · [Operator commands](../bins/magicblock/README.md)
 - [Metrics](../metrics/README.md)
-- [Engine 0.26.3 replication](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.3/replicator/README.md)
+- [Engine 0.26.4 replication](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.4/replicator/README.md)

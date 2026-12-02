@@ -57,6 +57,12 @@ remotes = [
     "wss://api.devnet.solana.com"
 ]
 
+# Target program IDs that need Crank as the top-level program for scheduled
+# instructions. Unlisted targets use direct Hydra replay. Existing tasks keep
+# their stored instructions until rescheduled.
+# Default: []
+legacy-crank-programs = []
+
 [metrics]
 # Network address to bind the metrics service to.
 # Default: "127.0.0.1:9090"
