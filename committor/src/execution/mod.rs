@@ -15,6 +15,7 @@ use engine::Engine;
 use mbv_core::traits::CallbackScheduleError;
 use metrics::metrics;
 use progress::{ExecutionProgress, TransactionProgress};
+use rpc_client::utils::decide_rpc_error_flow;
 use solana_keypair::Keypair;
 use solana_signature::Signature;
 use transaction::error::TransactionExecutionError;
@@ -88,13 +89,26 @@ impl IntentExecutionResult {
     /// errors. Commit tasks give on-chain dedup (commit nonce) to re-executed
     /// sends; action-only intents (`has_dedup_guard == false`) have no such
     /// guard and can double-execute if their transaction landed unobserved,
-    /// so they only retry pre-send failures.
+    /// so they only retry pre-send failures. A failed lookup of a submitted
+    /// signature also retries: the fresh attempt resolves that same signature
+    /// from the outbox before it sends anything.
     pub(crate) fn is_retriable(&self, has_dedup_guard: bool) -> bool {
         let Err(err) = &self.inner else { return false };
-        if self.callbacks_reported || !self.progress.can_retry() || !err.is_transient() {
+        if self.callbacks_reported
+            || !(self.is_unresolved() || self.progress.can_retry())
+            || !err.is_transient()
+        {
             return false;
         }
         has_dedup_guard || !matches!(err, IntentExecutorError::FailedExecution(_))
+    }
+
+    pub(crate) fn is_unresolved(&self) -> bool {
+        matches!(
+            &self.inner,
+            Err(IntentExecutorError::GetPendingSignatureStatusError(err))
+                if decide_rpc_error_flow(err).is_continue()
+        )
     }
 
     pub(crate) fn is_ok(&self) -> bool {

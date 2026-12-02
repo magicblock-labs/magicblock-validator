@@ -38,7 +38,8 @@ const SCHEDULING_BATCH_SIZE: usize = 64;
 /// executor slot while sleeping; this cap keeps the total task population
 /// bounded when many intents fail together
 const MAX_SLEEPING_RETRIERS: usize = 5_000;
-/// Max executions of an intent whose failures were transient
+/// Max executions of an intent whose failures were transient. A failed lookup
+/// of a submitted signature keeps retrying beyond it until the lookup answers
 const MAX_INTENT_ATTEMPTS: u32 = 3;
 /// Backoff between intent attempts, scaled linearly by attempt number
 const INTENT_RETRY_BACKOFF: Duration = Duration::from_secs(1);
@@ -379,7 +380,9 @@ impl IntentExecutor {
             let result = runner.clone().execute(&current_intent).await;
 
             // break early if we can't retry anymore
-            if attempt >= MAX_INTENT_ATTEMPTS || !result.is_retriable(has_dedup_guard) {
+            if (attempt >= MAX_INTENT_ATTEMPTS && !result.is_unresolved())
+                || !result.is_retriable(has_dedup_guard)
+            {
                 break result;
             }
 

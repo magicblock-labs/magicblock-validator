@@ -47,7 +47,7 @@ pub(in crate::execution) struct TransactionExecutor<'a> {
     pub(super) committed_pubkeys: &'a [Pubkey],
     pub(super) current: TransactionStrategy,
     follow_up: Option<TransactionStrategy>,
-    pending_transaction: Option<PendingTransaction>,
+    pub(in crate::execution) pending_transaction: Option<PendingTransaction>,
     recovered_transaction: Option<PendingTransaction>,
     current_attempt: u8,
 }
@@ -182,7 +182,8 @@ impl<'a> TransactionExecutor<'a> {
         let ctx = self.ctx;
         let confirmed_commit = self.report.progress.confirmed_commit;
         let has_follow_up = self.follow_up.is_some();
-        let mut reconciled_outbox = self.recovered_transaction.is_some();
+        let mut reconciled_outbox =
+            self.recovered_transaction.is_some() || self.pending_transaction.is_some();
         loop {
             if self.pending_transaction.is_none() && !reconciled_outbox {
                 reconciled_outbox = true;
