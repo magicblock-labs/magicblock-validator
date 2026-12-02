@@ -39,15 +39,16 @@ impl ExecutionContext {
         report: &mut IntentExecutionReport,
         started_at: Instant,
     ) -> IntentExecutorResult<ExecutionOutput> {
+        let mut unsettled = None;
         if let Some(pending) = PendingExecution::from_status(status) {
             report.progress = ExecutionProgress {
                 confirmed_commit: pending.confirmed_commit,
                 transaction: TransactionProgress::Submitted(pending.transaction.signature),
             };
             // Resolve the old transaction before building replacement work: it may still land.
-            if let Some(Ok(())) =
-                resolve_pending_signature(&self.intent_client, &pending.transaction).await?
-            {
+            let resolved =
+                resolve_pending_signature(&self.intent_client, &pending.transaction).await?;
+            if let Some(Ok(())) = resolved {
                 report.progress.transaction =
                     TransactionProgress::Confirmed(pending.transaction.signature);
                 if !pending.has_follow_up {
@@ -63,13 +64,14 @@ impl ExecutionContext {
             } else {
                 report.progress.transaction =
                     TransactionProgress::Rejected(pending.transaction.signature);
+                unsettled = resolved.map(|_| pending.transaction);
             }
         } else if intent.is_empty() {
             return Err(IntentExecutorError::EmptyIntentError);
         }
 
         let committed_pubkeys = intent.get_all_committed_pubkeys();
-        let executor = if let Some(commit_signature) = report.progress.confirmed_commit {
+        let mut executor = if let Some(commit_signature) = report.progress.confirmed_commit {
             let strategy = self.build_follow_up(intent).await?;
             TransactionExecutor::resume_follow_up(
                 self,
@@ -82,6 +84,7 @@ impl ExecutionContext {
             let strategy = self.build_strategy(status, intent, &committed_pubkeys).await?;
             TransactionExecutor::new(self, report, intent.intent_id, &committed_pubkeys, strategy)
         };
+        executor.pending_transaction = unsettled;
         executor
             .execute(|| self.actions_timeout.checked_sub(started_at.elapsed()))
             .await
