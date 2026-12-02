@@ -508,6 +508,13 @@ Upgrade once the retained Engine history no longer connects to pre-cutover
 history. Engine is the only history backend in v2.1.0: RPC no longer serves
 transactions or blocks held only in the legacy ledger.
 
+Shut down cleanly before upgrading. [Engine 0.28.0](https://github.com/magicblock-labs/magicblock-engine/releases/tag/0.28.0)
+can read retained v1 segments, but opening the ledger upgrades the active
+superblock to v2, which older binaries cannot open. Upgrade the leader and
+verifiers together. Verifiers resume by byte offset, so the source history
+they resume against must use the same encoding policy and codec as the
+verifier.
+
 Remove the top-level `[ledger]` section from the leader config and unset
 `MBV_LEDGER__BLOCK_CACHE_SIZE`, `MBV_LEDGER__VERIFY_KEYPAIR`, and
 `MBV_LEDGER__RESET` if set. Keep `[engine.ledger]` and point it at the existing
