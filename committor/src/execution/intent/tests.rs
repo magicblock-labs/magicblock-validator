@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use mbv_core::traits::ActionError;
 use program::outbox::{ExecutionStage, PendingTransaction, TwoStageProgress};
 use rpc_client::MagicblockRpcClient;
 use solana_pubkey::Pubkey;
@@ -45,6 +46,8 @@ async fn intent_execution_preserves_recovery_and_completion() {
     use IntentKind::{Actions, CommitAndUndelegate, CommitOnly};
     use Resolution::{Confirmed, Expired, Rejected, Unavailable};
 
+    const CURRENT_SLOT: u64 = 100;
+    const TIMEOUT_SLOTS: u64 = 2;
     let pending = PendingTransaction {
         signature: Signature::new_unique(),
         blockhash: Default::default(),
@@ -128,6 +131,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
         let undelegated = Pubkey::new_unique();
         let undelegations = if kind == CommitAndUndelegate { vec![undelegated] } else { vec![] };
         let mut intent = create_test_intent_bundle(42, &[ACCOUNT], &undelegations).inner;
+        intent.slot = if status == &accepted { CURRENT_SLOT } else { CURRENT_SLOT - TIMEOUT_SLOTS };
         if actions_only {
             intent.intent_bundle = Default::default();
             intent.intent_bundle.standalone_actions.push(base_action());
@@ -173,7 +177,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
             );
         }
         let rpc = MagicblockRpcClient::from(RpcClient::new_mock_with_mocks_map("succeeds", mocks));
-        let base = executor(
+        let mut base = executor(
             if failure == PreparationFailure { vec![Preparation::Fail] } else { vec![] },
             Option::None,
         )
@@ -193,19 +197,13 @@ async fn intent_execution_preserves_recovery_and_completion() {
         if let OutboxIntentBundleStatus::Executing(stage) = status {
             outbox.stages.lock().unwrap().push(stage.clone());
         }
-        let preparator = base.transaction_preparator.clone();
-        let callbacks = base.actions_callback_executor.clone();
-        let ctx = ExecutionContext {
-            engine: base.context.engine,
-            intent_client: IntentExecutionClient::new(rpc, 0),
-            transaction_preparator: Arc::new(base.transaction_preparator),
-            task_info_provider: info.clone(),
-            outbox_client: outbox.clone(),
-            actions_callback_executor: Arc::new(base.actions_callback_executor),
-            actions_timeout_slots: 1200,
-            maintenance: tokio_util::task::TaskTracker::new(),
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let preparator = &base.transaction_preparator;
+        let ctx = &mut base.context;
+        ctx.intent_client = IntentExecutionClient::new(rpc, 0);
+        ctx.task_info_provider = info;
+        ctx.outbox_client = outbox.clone();
+        ctx.actions_timeout_slots = TIMEOUT_SLOTS;
+        ctx.current_slot.send_replace(CURRENT_SLOT);
         let (result, cleanup) = ctx.execute_intent(&intent, status).await;
         let succeeds = failure == None && resolution != Unavailable && resolution != Rejected;
         assert_eq!(
@@ -283,7 +281,14 @@ async fn intent_execution_preserves_recovery_and_completion() {
                 vec![Some(42)]
             );
         }
-        assert_eq!(callbacks.0.lock().unwrap().len(), usize::from(actions_only));
+        match base.actions_callback_executor.0.lock().unwrap().as_slice() {
+            [] => assert!(!actions_only),
+            [(_, Ok(()), _)] => assert!(actions_only && status == &accepted),
+            [(_, Err(ActionError::TimeoutError), _)] => {
+                assert!(actions_only && status != &accepted)
+            }
+            other => panic!("unexpected callbacks: {other:?}"),
+        }
         assert_eq!(result.callbacks_reported, actions_only);
         let mut expected_signatures = vec![];
         if let Some(stage) = outbox.stages.lock().unwrap().last() {

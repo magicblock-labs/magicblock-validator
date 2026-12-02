@@ -168,7 +168,9 @@ impl Leader {
                 commitment: CommitmentConfig::confirmed(),
                 websocket_uri: config.websocket_urls().next().map(ToOwned::to_owned),
                 compute_budget_config: ComputeBudgetConfig::new(config.commit.compute_unit_price),
-                actions_timeout_slots: DEFAULT_ACTIONS_TIMEOUT.div_duration_f64(blocktime) as u64,
+                actions_timeout_slots: DEFAULT_ACTIONS_TIMEOUT
+                    .as_nanos()
+                    .div_ceil(blocktime.as_nanos()) as u64,
                 slot_interval: blocktime,
             },
             chain_slot,

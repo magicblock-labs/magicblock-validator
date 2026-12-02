@@ -80,15 +80,7 @@ impl ExecutionContext {
             TransactionExecutor::new(self, report, intent.intent_id, &committed_pubkeys, strategy)
         };
         executor.pending_transaction = unsettled;
-        let deadline = intent.slot.saturating_add(self.actions_timeout_slots);
-        executor.execute(|| self.slot_reached(deadline)).await
-    }
-
-    async fn slot_reached(&self, slot: u64) {
-        while self.engine.blocks().current_slot() < slot {
-            let mut blocks = self.engine.blocks().subscribe().await;
-            while self.engine.blocks().current_slot() < slot && blocks.recv().await.is_some() {}
-        }
+        executor.execute(intent.slot.saturating_add(self.actions_timeout_slots)).await
     }
 
     async fn build_strategy(

@@ -91,12 +91,12 @@ impl<'a> TransactionExecutor<'a> {
         executor
     }
 
-    pub(in crate::execution) async fn execute<F: Future<Output = ()>>(
+    pub(in crate::execution) async fn execute(
         mut self,
-        expired: impl Fn() -> F,
+        deadline: u64,
     ) -> IntentExecutorResult<ExecutionOutput> {
         loop {
-            let result = self.execute_with_timeout(expired()).await;
+            let result = self.execute_with_timeout(deadline).await;
             let result = match result {
                 Ok(Err(err))
                     if self.is_combined()
@@ -159,15 +159,18 @@ impl<'a> TransactionExecutor<'a> {
 
     async fn execute_with_timeout(
         &mut self,
-        expired: impl Future<Output = ()>,
+        deadline: u64,
     ) -> IntentExecutorResult<Result<Signature, TransactionExecutionError>> {
         if self.current.has_actions_callbacks()
             || self.follow_up.as_ref().is_some_and(TransactionStrategy::has_actions_callbacks)
         {
-            tokio::select! {
-                biased;
-                _ = expired => {}
-                result = self.execute_current() => return result,
+            if self.ctx.engine.blocks().current_slot() < deadline {
+                let mut slots = self.ctx.current_slot.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = slots.wait_for(|slot| *slot >= deadline) => {}
+                    result = self.execute_current() => return result,
+                }
             }
             // Only callbacks expire. Keep actions and resolve any pending transaction
             // before preparing another one, since the cancelled send may still land.

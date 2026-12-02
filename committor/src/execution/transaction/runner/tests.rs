@@ -1,11 +1,14 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, pin::pin, sync::Arc, time::Duration};
 
+use futures_util::poll;
 use mbv_core::intent::types::CommittedAccount;
+use nucleus::ledger::Block;
 use program::outbox::{ExecutionStage, TwoStageProgress};
 use rpc_client::MagicblockRpcClient;
 use solana_account::Account;
 use solana_rpc_client::{mock_sender::MocksMap, nonblocking::rpc_client::RpcClient};
 use solana_rpc_client_api::request::RpcRequest;
+use tokio::sync::mpsc;
 
 use super::*;
 use crate::{
@@ -116,8 +119,18 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
             if has_pending_transaction {
                 runner.pending_transaction = Some(pending);
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
-            let result = runner.execute(|| tokio::time::sleep_until(deadline)).await.unwrap();
+            let slot = ctx.engine.blocks().current_slot();
+            let (blocks, receiver) = mpsc::channel(1);
+            let mut slots = pin!(ctx.track_slots(receiver));
+            let mut execution = pin!(runner.execute(slot + 2));
+            for completed in slot..=slot + 1 {
+                assert!(poll!(execution.as_mut()).is_pending());
+                assert!(ctx.actions_callback_executor.0.lock().unwrap().is_empty());
+                blocks.try_send(Block::new(completed, 0)).unwrap();
+                assert!(poll!(slots.as_mut()).is_pending());
+            }
+            assert_eq!(*ctx.current_slot.borrow(), slot + 2);
+            let result = execution.await.unwrap();
             let callbacks = ctx.actions_callback_executor.0.lock().unwrap();
             assert!(
                 matches!(
@@ -179,7 +192,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
         commit_signature,
         strategy(vec![]),
     )
-    .execute(|| tokio::time::sleep(Duration::from_secs(1)))
+    .execute(u64::MAX)
     .await;
     assert!(result.is_ok());
     assert!(ctx.transaction_preparator.prepared.lock().unwrap().is_empty());
@@ -195,23 +208,34 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
     assert_eq!(receipt.chain_signatures, vec![commit_signature]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn timeout_keeps_attempts_already_spent_on_current_transaction() {
-    let executor = executor(vec![Preparation::Wait], None).await;
+    let mut executor = executor(vec![Preparation::Wait], None).await;
+    let ctx = &executor.context;
     let mut report = IntentExecutionReport::default();
     let mut runner = TransactionExecutor::new(
-        &executor,
+        ctx,
         &mut report,
         42,
         &[ACCOUNT],
         strategy(vec![commit(), action()]).into(),
     );
     runner.current_attempt = 8;
-    runner
-        .execute_with_timeout(tokio::time::sleep(Duration::from_millis(10)))
-        .await
-        .unwrap()
-        .unwrap();
+    let slot = ctx.engine.blocks().current_slot();
+    let (blocks, receiver) = mpsc::channel(1);
+    drop(blocks);
+    let mut connected = ctx.current_slot.subscribe();
+    let advance = async {
+        connected.changed().await.unwrap();
+        executor.test_engine.advance(1).await;
+    };
+    tokio::join!(advance, async {
+        tokio::select! {
+            result = ctx.track_slots(receiver) => panic!("slot tracker stopped: {result:?}"),
+            result = runner.execute_with_timeout(slot + 1) => result.unwrap().unwrap(),
+        }
+    });
+    assert_eq!(*ctx.current_slot.borrow(), slot + 1);
     assert_eq!(runner.current_attempt, 10);
 }
 
@@ -238,7 +262,7 @@ async fn recovery_preserves_progress_and_resources() {
             &[ACCOUNT],
             split(vec![undelegate(), action()]),
         )
-        .execute(|| tokio::time::sleep(Duration::from_secs(60)))
+        .execute(u64::MAX)
         .await;
         if error.is_some() {
             assert!(
@@ -358,7 +382,7 @@ async fn recovery_preserves_progress_and_resources() {
                 strategy.into(),
             )
         };
-        let result = runner.execute(|| tokio::time::sleep(Duration::from_secs(60))).await;
+        let result = runner.execute(u64::MAX).await;
         assert_eq!(
             result.is_ok(),
             succeeds,
