@@ -117,10 +117,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
                 runner.pending_transaction = Some(pending);
             }
             let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
-            let result = runner
-                .execute(|| deadline.checked_duration_since(tokio::time::Instant::now()))
-                .await
-                .unwrap();
+            let result = runner.execute(|| tokio::time::sleep_until(deadline)).await.unwrap();
             let callbacks = ctx.actions_callback_executor.0.lock().unwrap();
             assert!(
                 matches!(
@@ -182,7 +179,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
         commit_signature,
         strategy(vec![]),
     )
-    .execute(|| Some(Duration::from_secs(1)))
+    .execute(|| tokio::time::sleep(Duration::from_secs(1)))
     .await;
     assert!(result.is_ok());
     assert!(ctx.transaction_preparator.prepared.lock().unwrap().is_empty());
@@ -211,7 +208,7 @@ async fn timeout_keeps_attempts_already_spent_on_current_transaction() {
     );
     runner.current_attempt = 8;
     runner
-        .execute_with_timeout(Some(Duration::from_millis(10)))
+        .execute_with_timeout(tokio::time::sleep(Duration::from_millis(10)))
         .await
         .unwrap()
         .unwrap();
@@ -241,7 +238,7 @@ async fn recovery_preserves_progress_and_resources() {
             &[ACCOUNT],
             split(vec![undelegate(), action()]),
         )
-        .execute(|| Some(Duration::from_secs(60)))
+        .execute(|| tokio::time::sleep(Duration::from_secs(60)))
         .await;
         if error.is_some() {
             assert!(
@@ -361,7 +358,7 @@ async fn recovery_preserves_progress_and_resources() {
                 strategy.into(),
             )
         };
-        let result = runner.execute(|| Some(Duration::from_secs(60))).await;
+        let result = runner.execute(|| tokio::time::sleep(Duration::from_secs(60))).await;
         assert_eq!(
             result.is_ok(),
             succeeds,
@@ -462,7 +459,7 @@ async fn recovery_preserves_progress_and_resources() {
     // Existing keys can be reserved under the read lock. Adding the missing key
     // waits for the write lock, giving cancellation a deterministic boundary.
     assert!(
-        timeout(
+        tokio::time::timeout(
             Duration::from_millis(1),
             tables.reserve_pubkeys(&authority, &requested, &mut cancelled.alt_reservation),
         )

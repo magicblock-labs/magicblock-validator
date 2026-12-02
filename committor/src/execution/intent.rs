@@ -1,7 +1,3 @@
-#[cfg(test)]
-use std::time::Duration;
-use std::time::Instant;
-
 use program::{
     magic_scheduled_base_intent::ScheduledIntentBundle,
     outbox_intent_bundles::OutboxIntentBundleStatus,
@@ -37,7 +33,6 @@ impl ExecutionContext {
         status: &OutboxIntentBundleStatus,
         intent: &ScheduledIntentBundle,
         report: &mut IntentExecutionReport,
-        started_at: Instant,
     ) -> IntentExecutorResult<ExecutionOutput> {
         let mut unsettled = None;
         if let Some(pending) = PendingExecution::from_status(status) {
@@ -85,9 +80,15 @@ impl ExecutionContext {
             TransactionExecutor::new(self, report, intent.intent_id, &committed_pubkeys, strategy)
         };
         executor.pending_transaction = unsettled;
-        executor
-            .execute(|| self.actions_timeout.checked_sub(started_at.elapsed()))
-            .await
+        let deadline = intent.slot.saturating_add(self.actions_timeout_slots);
+        executor.execute(|| self.slot_reached(deadline)).await
+    }
+
+    async fn slot_reached(&self, slot: u64) {
+        while self.engine.blocks().current_slot() < slot {
+            let mut blocks = self.engine.blocks().subscribe().await;
+            while self.engine.blocks().current_slot() < slot && blocks.recv().await.is_some() {}
+        }
     }
 
     async fn build_strategy(
@@ -173,10 +174,9 @@ impl ExecutionContext {
         IntentExecutionResult,
         Vec<crate::execution::preparation::cleanup_resources::CleanupResources>,
     ) {
-        let started_at = Instant::now();
         let meta = ScheduledBaseIntentMeta::new(intent);
         let mut report = IntentExecutionReport::default();
-        let result = self.execute_inner(status, intent, &mut report, started_at).await;
+        let result = self.execute_inner(status, intent, &mut report).await;
         let result =
             report_and_close_intent(result, meta, &mut report, self.outbox_client.as_ref()).await;
 

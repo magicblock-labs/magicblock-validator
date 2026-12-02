@@ -1,4 +1,4 @@
-use std::{mem, time::Duration};
+use std::mem;
 
 use mbv_core::traits::ActionError;
 use program::outbox::PendingTransaction;
@@ -7,7 +7,6 @@ use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::SerializableTransaction;
 use solana_signature::Signature;
 use solana_signer::Signer;
-use tokio::time::timeout;
 use tracing::{error, info, warn};
 
 use super::{
@@ -92,12 +91,12 @@ impl<'a> TransactionExecutor<'a> {
         executor
     }
 
-    pub(in crate::execution) async fn execute(
+    pub(in crate::execution) async fn execute<F: Future<Output = ()>>(
         mut self,
-        time_left: impl Fn() -> Option<Duration>,
+        expired: impl Fn() -> F,
     ) -> IntentExecutorResult<ExecutionOutput> {
         loop {
-            let result = self.execute_with_timeout(time_left()).await;
+            let result = self.execute_with_timeout(expired()).await;
             let result = match result {
                 Ok(Err(err))
                     if self.is_combined()
@@ -160,15 +159,15 @@ impl<'a> TransactionExecutor<'a> {
 
     async fn execute_with_timeout(
         &mut self,
-        time_left: Option<Duration>,
+        expired: impl Future<Output = ()>,
     ) -> IntentExecutorResult<Result<Signature, TransactionExecutionError>> {
         if self.current.has_actions_callbacks()
             || self.follow_up.as_ref().is_some_and(TransactionStrategy::has_actions_callbacks)
         {
-            if let Some(time_left) = time_left
-                && let Ok(result) = timeout(time_left, self.execute_current()).await
-            {
-                return result;
+            tokio::select! {
+                biased;
+                _ = expired => {}
+                result = self.execute_current() => return result,
             }
             // Only callbacks expire. Keep actions and resolve any pending transaction
             // before preparing another one, since the cancelled send may still land.

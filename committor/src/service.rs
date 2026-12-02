@@ -78,7 +78,7 @@ impl CommittorService {
             task_info_provider: task_info_provider.clone(),
             outbox_client: outbox.clone(),
             actions_callback_executor: callbacks,
-            actions_timeout: config.actions_timeout,
+            actions_timeout_slots: config.actions_timeout_slots,
             maintenance: tasks.clone(),
             cancel: CancellationToken::new(),
         });

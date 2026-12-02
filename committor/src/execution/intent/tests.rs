@@ -202,7 +202,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
             task_info_provider: info.clone(),
             outbox_client: outbox.clone(),
             actions_callback_executor: Arc::new(base.actions_callback_executor),
-            actions_timeout: Duration::from_secs(60),
+            actions_timeout_slots: 1200,
             maintenance: tokio_util::task::TaskTracker::new(),
             cancel: tokio_util::sync::CancellationToken::new(),
         };

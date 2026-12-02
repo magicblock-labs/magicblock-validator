@@ -306,7 +306,7 @@ pub(super) async fn executor(steps: Vec<Preparation>, error: Option<&str>) -> Ex
         task_info_provider: Arc::new(RpcTaskInfoProvider::new(rpc)),
         outbox_client: outbox_client.clone(),
         actions_callback_executor: Arc::new(actions_callback_executor.clone()),
-        actions_timeout: std::time::Duration::from_secs(60),
+        actions_timeout_slots: 1200,
         maintenance: tokio_util::task::TaskTracker::new(),
         cancel: tokio_util::sync::CancellationToken::new(),
     };

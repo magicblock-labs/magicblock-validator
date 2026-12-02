@@ -161,14 +161,15 @@ impl Leader {
     ) -> CommittorService {
         let er_rpc = Arc::new(RpcClient::new(config.aperture.listen.http()));
         let callbacks = Arc::new(ActionsCallbackService::new(er_rpc, engine.clone()));
+        let blocktime = config.engine.blockstore.blocktime;
         CommittorService::new(
             CommittorConfig {
                 rpc_uri: config.rpc_url().to_owned(),
                 commitment: CommitmentConfig::confirmed(),
                 websocket_uri: config.websocket_urls().next().map(ToOwned::to_owned),
                 compute_budget_config: ComputeBudgetConfig::new(config.commit.compute_unit_price),
-                actions_timeout: DEFAULT_ACTIONS_TIMEOUT,
-                slot_interval: config.engine.blockstore.blocktime,
+                actions_timeout_slots: DEFAULT_ACTIONS_TIMEOUT.div_duration_f64(blocktime) as u64,
+                slot_interval: blocktime,
             },
             chain_slot,
             engine.clone(),

@@ -36,7 +36,7 @@ pub(crate) struct ExecutionContext {
     pub task_info_provider: Arc<dyn TaskInfoProvider>,
     pub outbox_client: Arc<dyn crate::shared::outbox::OutboxClient>,
     pub actions_callback_executor: Arc<dyn mbv_core::traits::ActionsCallbackScheduler>,
-    pub actions_timeout: std::time::Duration,
+    pub actions_timeout_slots: u64,
     pub maintenance: tokio_util::task::TaskTracker,
     pub cancel: tokio_util::sync::CancellationToken,
 }
