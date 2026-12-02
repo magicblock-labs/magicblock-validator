@@ -117,8 +117,9 @@ impl ExecutionContext {
             .then_some(intent.intent_id);
         // Resumed work must respect the plan already recorded in the outbox.
         if pending.is_some_and(|progress| !progress.has_follow_up) {
-            commit_tasks.extend(follow_up_tasks);
-            return Ok(TaskStrategist::build_strategy(commit_tasks, &authority, nonce)?.into());
+            commit_tasks.extend(follow_up_tasks.iter().cloned());
+            let strategy = TaskStrategist::build_strategy(commit_tasks, &authority, nonce)?;
+            return Ok(TransactionPlan::combined(strategy, &follow_up_tasks));
         }
         Ok(if pending.is_some() {
             TaskStrategist::build_split_plan(commit_tasks, follow_up_tasks, &authority, nonce)?
@@ -182,7 +183,7 @@ impl ExecutionContext {
         let result = IntentExecutionResult {
             inner: result,
             progress: report.progress,
-            callbacks_reported: !report.callbacks_report.is_empty(),
+            callbacks_reported: report.callbacks_reported(),
         };
         (result, report.cleanup)
     }

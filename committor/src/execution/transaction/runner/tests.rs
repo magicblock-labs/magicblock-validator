@@ -61,6 +61,7 @@ fn split(follow_up: Vec<Task>) -> TransactionPlan {
     TransactionPlan {
         current: strategy(vec![commit()]),
         follow_up: Some(strategy(follow_up)),
+        follow_up_actions: vec![],
     }
 }
 

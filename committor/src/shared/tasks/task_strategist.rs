@@ -86,9 +86,25 @@ impl TransactionStrategy {
 pub(crate) struct TransactionPlan {
     pub current: TransactionStrategy,
     pub follow_up: Option<TransactionStrategy>,
+    pub follow_up_actions: Vec<u64>,
 }
 
 impl TransactionPlan {
+    pub(crate) fn combined(current: TransactionStrategy, follow_up_tasks: &[Task]) -> Self {
+        let follow_up_actions = follow_up_tasks
+            .iter()
+            .filter_map(|task| match task {
+                Task::BaseAction(task) => Some(task.action().id),
+                _ => None,
+            })
+            .collect();
+        Self {
+            current,
+            follow_up: None,
+            follow_up_actions,
+        }
+    }
+
     pub(crate) fn uses_alts(&self) -> bool {
         self.current.uses_alts()
             || self.follow_up.as_ref().is_some_and(TransactionStrategy::uses_alts)
@@ -97,7 +113,7 @@ impl TransactionPlan {
 
 impl From<TransactionStrategy> for TransactionPlan {
     fn from(current: TransactionStrategy) -> Self {
-        Self { current, follow_up: None }
+        Self::combined(current, &[])
     }
 }
 
@@ -139,7 +155,7 @@ impl TaskStrategist {
         let combined_tasks = [commit_tasks.clone(), follow_up_tasks.clone()].concat();
         let combined_plan =
             match TaskStrategist::build_strategy(combined_tasks, authority, uniqueness_nonce) {
-                Ok(strategy) => TransactionPlan::from(strategy),
+                Ok(strategy) => TransactionPlan::combined(strategy, &follow_up_tasks),
                 Err(TaskStrategistError::FailedToFit) => {
                     // Split the tasks when they do not fit together.
                     return Self::build_split_plan(
@@ -183,6 +199,7 @@ impl TaskStrategist {
         Ok(TransactionPlan {
             current: commit_strategy,
             follow_up: Some(follow_up_strategy),
+            follow_up_actions: vec![],
         })
     }
 

@@ -47,6 +47,7 @@ pub(in crate::execution) struct TransactionExecutor<'a> {
     pub(super) committed_pubkeys: &'a [Pubkey],
     pub(super) current: TransactionStrategy,
     follow_up: Option<TransactionStrategy>,
+    follow_up_actions: Vec<u64>,
     pub(in crate::execution) pending_transaction: Option<PendingTransaction>,
     recovered_transaction: Option<PendingTransaction>,
     current_attempt: u8,
@@ -60,7 +61,11 @@ impl<'a> TransactionExecutor<'a> {
         committed_pubkeys: &'a [Pubkey],
         plan: TransactionPlan,
     ) -> Self {
-        let TransactionPlan { current, follow_up } = plan;
+        let TransactionPlan {
+            current,
+            follow_up,
+            follow_up_actions,
+        } = plan;
         Self {
             ctx,
             report,
@@ -68,6 +73,7 @@ impl<'a> TransactionExecutor<'a> {
             committed_pubkeys,
             current,
             follow_up,
+            follow_up_actions,
             pending_transaction: None,
             recovered_transaction: None,
             current_attempt: 0,
@@ -96,12 +102,13 @@ impl<'a> TransactionExecutor<'a> {
                 Ok(Err(err))
                     if self.is_combined()
                         && !self.committed_pubkeys.is_empty()
-                        && self.has_tasks_after_commit()
+                        && self.has_follow_up_tasks()
                         && err.is_recoverable_by_splitting() =>
                 {
                     let (current, follow_up) = split_for_follow_up(
                         &self.ctx.signer().pubkey(),
                         mem::take(&mut self.current),
+                        |task| self.is_follow_up(task),
                     );
                     self.current = current;
                     self.follow_up = Some(follow_up);
@@ -361,6 +368,7 @@ impl<'a> TransactionExecutor<'a> {
             result.clone(),
         );
         if let (Err(_), Some(follow_up)) = (&result, &mut self.follow_up) {
+            self.report.follow_up_callbacks_reported |= follow_up.has_actions_callbacks();
             handle_actions_result(
                 &self.ctx.signer().pubkey(),
                 self.ctx.actions_callback_executor.as_ref(),
@@ -376,11 +384,15 @@ impl<'a> TransactionExecutor<'a> {
         self.follow_up.is_none() && self.report.progress.confirmed_commit.is_none()
     }
 
-    fn has_tasks_after_commit(&self) -> bool {
-        self.current
-            .tasks
-            .iter()
-            .rposition(|task| matches!(task, Task::CommitFinalize(_)))
-            .is_some_and(|index| index + 1 < self.current.tasks.len())
+    fn has_follow_up_tasks(&self) -> bool {
+        self.current.tasks.iter().any(|task| self.is_follow_up(task))
+    }
+
+    fn is_follow_up(&self, task: &Task) -> bool {
+        match task {
+            Task::CommitFinalize(_) => false,
+            Task::Undelegate(_) => true,
+            Task::BaseAction(task) => self.follow_up_actions.contains(&task.action().id),
+        }
     }
 }

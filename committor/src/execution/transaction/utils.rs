@@ -200,22 +200,14 @@ pub(in crate::execution) fn requires_uniqueness_nonce(commit_tasks: &[Task]) -> 
     })
 }
 
-/// Splits a transaction at its last commit, retaining later tasks in the follow-up.
+/// Splits a transaction into its commit and the follow-up tasks selected by `is_follow_up`.
 pub(in crate::execution) fn split_for_follow_up(
     authority: &Pubkey,
     strategy: TransactionStrategy,
+    is_follow_up: impl Fn(&Task) -> bool,
 ) -> (TransactionStrategy, TransactionStrategy) {
-    // Keep tasks through the last commit together; the remaining tasks form the follow-up.
-    let last_commit_ind =
-        strategy.tasks.iter().rposition(|el| matches!(el, Task::CommitFinalize(_)));
-    let (mut commit_tasks, mut follow_up_tasks) = (vec![], vec![]);
-    for (i, el) in strategy.tasks.into_iter().enumerate() {
-        if Some(i) <= last_commit_ind {
-            commit_tasks.push(el);
-        } else {
-            follow_up_tasks.push(el);
-        }
-    }
+    let (follow_up_tasks, commit_tasks): (Vec<_>, Vec<_>) =
+        strategy.tasks.into_iter().partition(is_follow_up);
 
     let commit_alt_pubkeys = if strategy.lookup_tables_keys.is_empty() {
         vec![]

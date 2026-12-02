@@ -86,7 +86,8 @@ impl IntentExecutionResult {
     ///
     /// Never retries once action callbacks have reported (a retry would
     /// double-report the outcome). A failed follow-up after a confirmed commit
-    /// always retries, resuming from the outbox without resending the commit;
+    /// resumes from the outbox without resending the commit, so only its own
+    /// callbacks block the retry, not those of the commit transaction;
     /// otherwise only plausibly transient errors retry. Commit tasks give
     /// on-chain dedup (commit nonce) to re-executed sends; action-only intents
     /// (`has_dedup_guard == false`) have no such guard and can double-execute
@@ -130,6 +131,7 @@ pub(crate) struct IntentExecutionReport {
     patched_errors: Vec<TransactionExecutionError>,
     /// Report of scheduled callbacks
     callbacks_report: Vec<Result<Signature, CallbackScheduleError>>,
+    follow_up_callbacks_reported: bool,
 }
 
 impl IntentExecutionReport {
@@ -145,10 +147,19 @@ impl IntentExecutionReport {
         &self.callbacks_report
     }
 
+    pub(crate) fn callbacks_reported(&self) -> bool {
+        if self.progress.confirmed_commit.is_some() {
+            self.follow_up_callbacks_reported
+        } else {
+            !self.callbacks_report.is_empty()
+        }
+    }
+
     pub(crate) fn add_callback_report(
         &mut self,
         values: impl IntoIterator<Item = Result<Signature, CallbackScheduleError>>,
     ) {
+        self.follow_up_callbacks_reported |= self.progress.confirmed_commit.is_some();
         self.callbacks_report.extend(values);
     }
 }
