@@ -13,13 +13,14 @@ use crate::{
     execution::{
         ExecutionContext, ExecutionOutput, IntentExecutionReport, IntentExecutionResult,
         error::{IntentExecutorError, IntentExecutorResult},
-        progress::{ExecutionProgress, TransactionProgress},
+        progress::ExecutionProgress,
         task_builder::{TaskBuilder, TaskBuilderError},
         transaction::{
             runner::TransactionExecutor,
-            utils::{requires_uniqueness_nonce, resolve_pending_signature},
+            utils::{requires_uniqueness_nonce, resolve_outbox_transaction},
         },
         utils::report_and_close_intent,
+        worker::ExecutorSlot,
     },
     shared::{
         account_state::AccountSnapshot,
@@ -38,19 +39,18 @@ impl ExecutionContext {
         intent: &ScheduledIntentBundle,
         report: &mut IntentExecutionReport,
         started_at: Instant,
+        slot: &mut ExecutorSlot,
     ) -> IntentExecutorResult<ExecutionOutput> {
-        let mut unsettled = None;
         if let Some(pending) = PendingExecution::from_status(status) {
-            report.progress = ExecutionProgress {
-                confirmed_commit: pending.confirmed_commit,
-                transaction: TransactionProgress::Submitted(pending.transaction.signature),
-            };
-            // Resolve the old transaction before building replacement work: it may still land.
-            let resolved =
-                resolve_pending_signature(&self.intent_client, &pending.transaction).await?;
-            if let Some(Ok(())) = resolved {
-                report.progress.transaction =
-                    TransactionProgress::Confirmed(pending.transaction.signature);
+            report.progress.confirmed_commit = pending.confirmed_commit;
+            if resolve_outbox_transaction(
+                &self.intent_client,
+                &pending.transaction,
+                &mut report.progress.transaction,
+                slot,
+            )
+            .await?
+            {
                 if !pending.has_follow_up {
                     return Ok(ExecutionOutput {
                         confirmed_commit: pending.confirmed_commit,
@@ -61,17 +61,13 @@ impl ExecutionContext {
                     confirmed_commit: Some(pending.transaction.signature),
                     ..Default::default()
                 };
-            } else {
-                report.progress.transaction =
-                    TransactionProgress::Rejected(pending.transaction.signature);
-                unsettled = resolved.map(|_| pending.transaction);
             }
         } else if intent.is_empty() {
             return Err(IntentExecutorError::EmptyIntentError);
         }
 
         let committed_pubkeys = intent.get_all_committed_pubkeys();
-        let mut executor = if let Some(commit_signature) = report.progress.confirmed_commit {
+        let executor = if let Some(commit_signature) = report.progress.confirmed_commit {
             let strategy = self.build_follow_up(intent).await?;
             TransactionExecutor::resume_follow_up(
                 self,
@@ -84,9 +80,10 @@ impl ExecutionContext {
             let strategy = self.build_strategy(status, intent, &committed_pubkeys).await?;
             TransactionExecutor::new(self, report, intent.intent_id, &committed_pubkeys, strategy)
         };
-        executor.pending_transaction = unsettled;
         executor
-            .execute(|| self.actions_timeout.checked_sub(started_at.elapsed()))
+            .execute(slot, || {
+                self.actions_timeout.checked_sub(started_at.elapsed())
+            })
             .await
     }
 
@@ -168,6 +165,7 @@ impl ExecutionContext {
         &self,
         intent: &ScheduledIntentBundle,
         status: &OutboxIntentBundleStatus,
+        slot: &mut ExecutorSlot,
     ) -> (
         IntentExecutionResult,
         Vec<crate::execution::preparation::cleanup_resources::CleanupResources>,
@@ -175,7 +173,7 @@ impl ExecutionContext {
         let started_at = Instant::now();
         let meta = ScheduledBaseIntentMeta::new(intent);
         let mut report = IntentExecutionReport::default();
-        let result = self.execute_inner(status, intent, &mut report, started_at).await;
+        let result = self.execute_inner(status, intent, &mut report, started_at, slot).await;
         let result =
             report_and_close_intent(result, meta, &mut report, self.outbox_client.as_ref()).await;
 

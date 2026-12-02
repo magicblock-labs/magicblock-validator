@@ -141,8 +141,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
             let statuses = match resolution {
                 Confirmed => vec![],
                 Rejected => vec![
-                    r#"[{"slot":1,"confirmations":null,"err":"AccountNotFound","status":{"Err":"AccountNotFound"},"confirmationStatus":"finalized"}]"#;
-                    2
+                    r#"[{"slot":1,"confirmations":null,"err":"AccountNotFound","status":{"Err":"AccountNotFound"},"confirmationStatus":"finalized"}]"#,
                 ],
                 Expired => vec!["[null]"],
                 Unavailable => vec!["[]"; 5],
@@ -206,7 +205,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
             maintenance: tokio_util::task::TaskTracker::new(),
             cancel: tokio_util::sync::CancellationToken::new(),
         };
-        let (result, cleanup) = ctx.execute_intent(&intent, status).await;
+        let (result, cleanup) = ctx.execute_intent(&intent, status, &mut executor_slot()).await;
         let succeeds = failure == None && resolution != Unavailable && resolution != Rejected;
         assert_eq!(
             result.is_ok(),

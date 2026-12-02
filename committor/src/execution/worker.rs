@@ -34,21 +34,40 @@ const SCHEDULER_CAPACITY: usize = 3_000;
 const SCHEDULER_HARD_CAPACITY: usize = 6_000;
 /// Yield between batches, including when the in-memory backlog is always ready.
 const SCHEDULING_BATCH_SIZE: usize = 64;
-/// Max intents concurrently sleeping in retry backoff. Retries release their
-/// executor slot while sleeping; this cap keeps the total task population
-/// bounded when many intents fail together
-const MAX_SLEEPING_RETRIERS: usize = 5_000;
-/// Max executions of an intent whose failures were transient. A failed lookup
-/// of a submitted signature keeps retrying beyond it until the lookup answers
+/// Bounds active and sleeping intents together, including unresolved submissions.
+const MAX_IN_FLIGHT_INTENTS: usize = MAX_EXECUTORS as usize + 5_000;
+/// Max executions of an intent whose failures were transient
 const MAX_INTENT_ATTEMPTS: u32 = 3;
 /// Backoff between intent attempts, scaled linearly by attempt number
 const INTENT_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
-/// Concurrency limits shared between the engine and its executor tasks
-struct ExecutionLimits {
+pub(crate) struct ExecutorSlot {
     executors: Arc<Semaphore>,
-    retries: Arc<Semaphore>,
     capacity_changed: Arc<Notify>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl ExecutorSlot {
+    pub(super) fn new(permit: OwnedSemaphorePermit, capacity_changed: Arc<Notify>) -> Self {
+        Self {
+            executors: permit.semaphore().clone(),
+            capacity_changed,
+            permit: Some(permit),
+        }
+    }
+
+    pub(super) async fn acquire(&mut self) -> Result<(), tokio::sync::AcquireError> {
+        if self.permit.is_none() {
+            self.permit = Some(self.executors.clone().acquire_owned().await?);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn backoff(&mut self, delay: Duration) {
+        drop(self.permit.take());
+        self.capacity_changed.notify_one();
+        sleep(delay).await;
+    }
 }
 
 #[cfg(test)]
@@ -89,7 +108,6 @@ pub(crate) struct IntentExecutor {
     scheduler: Arc<Mutex<IntentScheduler>>,
     running_executors: tokio::task::JoinSet<()>,
     executors_semaphore: Arc<Semaphore>,
-    retries_semaphore: Arc<Semaphore>,
     execution_capacity_changed: Arc<Notify>,
     scheduler_needs_drain: bool,
     #[cfg(test)]
@@ -110,7 +128,6 @@ impl IntentExecutor {
             runner,
             running_executors: tokio::task::JoinSet::new(),
             executors_semaphore: Arc::new(Semaphore::new(MAX_EXECUTORS as usize)),
-            retries_semaphore: Arc::new(Semaphore::new(MAX_SLEEPING_RETRIERS)),
             scheduler: Arc::new(Mutex::new(IntentScheduler::new())),
             execution_capacity_changed: Arc::new(Notify::new()),
             scheduler_needs_drain: false,
@@ -186,18 +203,12 @@ impl IntentExecutor {
             // Spawn executor
             let runner = self.runner.clone();
             let scheduler = self.scheduler.clone();
-            let limits = ExecutionLimits {
-                executors: self.executors_semaphore.clone(),
-                retries: self.retries_semaphore.clone(),
-                capacity_changed: self.execution_capacity_changed.clone(),
-            };
-
+            let slot = ExecutorSlot::new(permit, self.execution_capacity_changed.clone());
             self.running_executors.spawn(self.tasks.track_future(Self::execute(
                 runner,
                 intent,
                 scheduler,
-                limits,
-                permit,
+                slot,
                 self.stop.clone(),
                 #[cfg(test)]
                 self.result_sender.clone(),
@@ -213,6 +224,13 @@ impl IntentExecutor {
     async fn next_scheduled_intent(
         &mut self,
     ) -> Result<Option<OutboxIntentBundle>, IntentScheduleError> {
+        if self.running_executors.len() >= MAX_IN_FLIGHT_INTENTS {
+            if let Some(result) = self.running_executors.join_next().await {
+                result?;
+            }
+            self.scheduler_needs_drain = true;
+            return Ok(None);
+        }
         let blocked = self.scheduler.lock().intents_blocked();
         let can_receive = blocked < SCHEDULER_CAPACITY
             || (blocked < SCHEDULER_HARD_CAPACITY
@@ -259,15 +277,13 @@ impl IntentExecutor {
         runner: Arc<dyn IntentRunner>,
         intent: OutboxIntentBundle,
         scheduler: Arc<Mutex<IntentScheduler>>,
-        limits: ExecutionLimits,
-        execution_permit: OwnedSemaphorePermit,
+        mut slot: ExecutorSlot,
         stop: tokio_util::sync::CancellationToken,
         #[cfg(test)] result_sender: broadcast::Sender<RecordedResult>,
     ) {
         let instant = Instant::now();
 
-        let Some((mut result, execution_permit)) =
-            Self::execute_with_retries(runner, &intent, limits, execution_permit, stop).await
+        let Some(mut result) = Self::execute_with_retries(runner, &intent, &mut slot, stop).await
         else {
             return;
         };
@@ -317,9 +333,6 @@ impl IntentExecutor {
                 &result_sender,
             );
         }
-
-        // Free worker
-        drop(execution_permit);
     }
 
     #[cfg(test)]
@@ -347,23 +360,19 @@ impl IntentExecutor {
     }
 
     /// Executes an intent, retrying plausibly-transient failures with a
-    /// fresh attempt. Returns the final result together with whichever
-    /// execution permit is still held (`None` only if the executors
-    /// semaphore closed mid-retry).
+    /// fresh attempt.
     async fn execute_with_retries(
         runner: Arc<dyn IntentRunner>,
         intent: &OutboxIntentBundle,
-        limits: ExecutionLimits,
-        execution_permit: OwnedSemaphorePermit,
+        slot: &mut ExecutorSlot,
         stop: tokio_util::sync::CancellationToken,
-    ) -> Option<(IntentExecutionResult, Option<OwnedSemaphorePermit>)> {
+    ) -> Option<IntentExecutionResult> {
         // Commit tasks give on-chain dedup (commit nonce) to re-executed
         // sends; action-only intents can double-execute if their transaction
         // landed unobserved, so they only retry pre-send failures
         let has_dedup_guard = !intent.get_all_committed_pubkeys().is_empty();
 
         let mut attempt = 0;
-        let mut execution_permit = Some(execution_permit);
         let mut current_intent = intent.clone();
         let result = loop {
             if stop.is_cancelled() {
@@ -377,21 +386,12 @@ impl IntentExecutor {
             if stop.is_cancelled() {
                 return None;
             }
-            let result = runner.clone().execute(&current_intent).await;
+            let result = runner.clone().execute(&current_intent, slot).await;
 
             // break early if we can't retry anymore
-            if (attempt >= MAX_INTENT_ATTEMPTS && !result.is_unresolved())
-                || !result.is_retriable(has_dedup_guard)
-            {
+            if attempt >= MAX_INTENT_ATTEMPTS || !result.is_retriable(has_dedup_guard) {
                 break result;
             }
-
-            // Sleeping retries release their executor slot but must stay
-            // bounded; without a free retry slot the failure is terminal
-            let Ok(retry_permit) = limits.retries.clone().try_acquire_owned() else {
-                warn!(intent_id = intent.intent_id, "Retry capacity exhausted");
-                break result;
-            };
 
             if let Err(err) = &result.inner {
                 warn!(intent_id = intent.intent_id, attempt, error = ?err, "Transient intent failure, retrying");
@@ -402,30 +402,12 @@ impl IntentExecutor {
             // Per-intent jitter decorrelates synchronized retry bursts when
             // many intents fail together during an outage
             let jitter = Duration::from_millis((intent.intent_id % 8) * 125);
-            drop(execution_permit.take());
-            // notify_one retains a notification if the engine is not yet
-            // waiting, so a release around guard evaluation cannot be missed.
-            limits.capacity_changed.notify_one();
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => return None,
-                _ = sleep(INTENT_RETRY_BACKOFF * attempt + jitter) => {},
-            }
-            execution_permit = match tokio::select! {
-                biased;
-                _ = stop.cancelled() => return None,
-                permit = limits.executors.clone().acquire_owned() => permit,
-            } {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    error!(SEMAPHORE_CLOSED_MSG);
-                    break result;
-                }
-            };
-            drop(retry_permit);
+            stop.run_until_cancelled(slot.backoff(INTENT_RETRY_BACKOFF * attempt + jitter))
+                .await?;
+            stop.run_until_cancelled(slot.acquire()).await?.ok()?;
         };
 
-        Some((result, execution_permit))
+        Some(result)
     }
 
     /// Records metrics related to intent execution
@@ -1109,7 +1091,11 @@ mod tests {
 
     #[async_trait]
     impl IntentRunner for MockRunner {
-        async fn execute(self: Arc<Self>, _intent: &OutboxIntentBundle) -> IntentExecutionResult {
+        async fn execute(
+            self: Arc<Self>,
+            _intent: &OutboxIntentBundle,
+            _slot: &mut ExecutorSlot,
+        ) -> IntentExecutionResult {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             self.on_task_started();
 
