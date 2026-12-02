@@ -5,13 +5,14 @@ use mbv_core::{
     traits::{ActionError, ActionResult, ActionsCallbackScheduler},
 };
 use program::outbox::PendingTransaction;
+use rpc_client::utils::decide_rpc_error_flow;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction_error::{TransactionError, TransactionResult};
 use tokio::time::sleep;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{
     execution::{
@@ -149,7 +150,8 @@ pub(in crate::execution) async fn check_pending_signature(
 
 /// Waits until a pending signature resolves definitively, sleeping and
 /// re-checking while `Pending` (naturally bounded by the blockhash's own
-/// expiry window). Returns `Some(Ok(()))` if the transaction landed
+/// expiry window) or while the lookup fails with a transient RPC error.
+/// Returns `Some(Ok(()))` if the transaction landed
 /// successfully, `Some(Err(_))` with its error if it landed and failed, and
 /// `None` if its blockhash expired without landing.
 /// Callers that don't already sit inside a retry loop (e.g. resuming after
@@ -168,7 +170,16 @@ pub(in crate::execution) async fn resolve_pending_signature(
 
     let mut consecutive_anomalies = 0u8;
     loop {
-        match check_pending_signature(client, pending).await? {
+        let status = match check_pending_signature(client, pending).await {
+            Err(IntentExecutorError::GetPendingSignatureStatusError(err))
+                if decide_rpc_error_flow(&err).is_continue() =>
+            {
+                warn!(pending_signature = ?pending.signature, error = ?err, "Retrying pending signature lookup");
+                PendingSignatureStatus::Pending
+            }
+            status => status?,
+        };
+        match status {
             PendingSignatureStatus::Succeeded => return Ok(Some(Ok(()))),
             PendingSignatureStatus::Failed(err) => return Ok(Some(Err(err))),
             PendingSignatureStatus::Rejected => return Ok(None),
