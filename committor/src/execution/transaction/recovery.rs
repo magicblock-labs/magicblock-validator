@@ -19,7 +19,7 @@ use crate::{
 };
 
 impl super::runner::TransactionExecutor<'_> {
-    pub(in crate::execution) async fn recover_outbox_action(
+    pub(in crate::execution) async fn recover_outbox_failure(
         &mut self,
         pending: PendingTransaction,
         err: TransactionError,
@@ -27,23 +27,37 @@ impl super::runner::TransactionExecutor<'_> {
     ) -> IntentExecutorResult<()> {
         let mapped =
             TransactionExecutionError::landed(err.clone(), pending.signature, Some(&self.current));
-        if !self.committed_pubkeys.is_empty()
-            && matches!(mapped, TransactionExecutionError::ActionsError(..))
-            && slot
-                .stop
-                .run_until_cancelled(self.ctx.intent_client.matches_pending_strategy(
-                    self.ctx.signer(),
-                    &pending,
-                    &self.current,
-                ))
-                .await
-                .ok_or(IntentExecutorError::Shutdown)?
-            && self.recover(&mapped).await?.is_continue()
-        {
-            self.report.add_patched_error(mapped);
-            return Ok(());
+        let split = self.can_split(&mapped);
+        let action = matches!(mapped, TransactionExecutionError::ActionsError(..));
+        let follow_up_instruction = self.report.progress.confirmed_commit.is_some()
+            && matches!(err, TransactionError::InstructionError(..))
+            && !mapped.is_recoverable_by_splitting();
+        if !(split || follow_up_instruction || (action && !self.committed_pubkeys.is_empty())) {
+            return Err(TransactionExecutionError::landed(err, pending.signature, None).into());
         }
-        Err(TransactionExecutionError::landed(err, pending.signature, None).into())
+        if !slot
+            .stop
+            .run_until_cancelled(self.ctx.intent_client.matches_pending_strategy(
+                self.ctx.signer(),
+                &pending,
+                &self.current,
+            ))
+            .await
+            .ok_or(IntentExecutorError::Shutdown)?
+        {
+            return Err(IntentExecutorError::UnverifiedOutboxFailure(
+                pending.signature,
+                err,
+            ));
+        }
+        if split {
+            self.split(mapped);
+        } else if action && self.recover(&mapped).await?.is_continue() {
+            self.report.add_patched_error(mapped);
+        } else {
+            return Err(mapped.into());
+        }
+        Ok(())
     }
 
     /// Repairs rejected work; preparation records already own its cleanup resources.
