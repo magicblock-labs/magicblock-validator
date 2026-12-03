@@ -95,6 +95,7 @@ impl<'a> TransactionExecutor<'a> {
         loop {
             let result = self.execute_with_timeout(slot, time_left()).await;
             let result = match result {
+                Err(err @ IntentExecutorError::Shutdown) => return Err(err),
                 Ok(Err(err))
                     if self.is_combined()
                         && !self.committed_pubkeys.is_empty()

@@ -1,7 +1,6 @@
 #[cfg(test)]
 use crate::execution::{
-    error::IntentExecutorError, progress::ExecutionProgress,
-    transaction::error::TransactionExecutionError,
+    progress::ExecutionProgress, transaction::error::TransactionExecutionError,
 };
 use std::{
     sync::Arc,
@@ -18,11 +17,15 @@ use tokio::{
     time::sleep,
 };
 use tokio_stream::StreamExt;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, instrument, trace, warn};
 
 use crate::execution::{
-    ExecutionOutput, IntentExecutionResult, IntentRunner, error::IntentExecutorResult,
-    queue::IntentScheduleError, scheduler::IntentScheduler, stream::IntentStream,
+    ExecutionOutput, IntentExecutionResult, IntentRunner,
+    error::{IntentExecutorError, IntentExecutorResult},
+    queue::IntentScheduleError,
+    scheduler::IntentScheduler,
+    stream::IntentStream,
 };
 
 const SEMAPHORE_CLOSED_MSG: &str = "Executors semaphore closed!";
@@ -45,14 +48,20 @@ pub(crate) struct ExecutorSlot {
     executors: Arc<Semaphore>,
     capacity_changed: Arc<Notify>,
     permit: Option<OwnedSemaphorePermit>,
+    pub(super) stop: CancellationToken,
 }
 
 impl ExecutorSlot {
-    pub(super) fn new(permit: OwnedSemaphorePermit, capacity_changed: Arc<Notify>) -> Self {
+    pub(super) fn new(
+        permit: OwnedSemaphorePermit,
+        capacity_changed: Arc<Notify>,
+        stop: CancellationToken,
+    ) -> Self {
         Self {
             executors: permit.semaphore().clone(),
             capacity_changed,
             permit: Some(permit),
+            stop,
         }
     }
 
@@ -112,7 +121,7 @@ pub(crate) struct IntentExecutor {
     scheduler_needs_drain: bool,
     #[cfg(test)]
     result_sender: broadcast::Sender<RecordedResult>,
-    stop: tokio_util::sync::CancellationToken,
+    stop: CancellationToken,
     tasks: tokio_util::task::TaskTracker,
 }
 
@@ -133,13 +142,13 @@ impl IntentExecutor {
             scheduler_needs_drain: false,
             #[cfg(test)]
             result_sender: broadcast::channel(100).0,
-            stop: tokio_util::sync::CancellationToken::new(),
+            stop: CancellationToken::new(),
         }
     }
 
     pub(crate) async fn run(
         mut self,
-        stop: tokio_util::sync::CancellationToken,
+        stop: CancellationToken,
     ) -> Result<(), tokio::task::JoinError> {
         self.stop = stop.clone();
         tokio::select! {
@@ -156,7 +165,7 @@ impl IntentExecutor {
     #[cfg(test)]
     fn spawn(self) -> broadcast::Sender<RecordedResult> {
         let sender = self.result_sender.clone();
-        tokio::spawn(self.run(tokio_util::sync::CancellationToken::new()));
+        tokio::spawn(self.run(CancellationToken::new()));
         sender
     }
 
@@ -203,13 +212,16 @@ impl IntentExecutor {
             // Spawn executor
             let runner = self.runner.clone();
             let scheduler = self.scheduler.clone();
-            let slot = ExecutorSlot::new(permit, self.execution_capacity_changed.clone());
+            let slot = ExecutorSlot::new(
+                permit,
+                self.execution_capacity_changed.clone(),
+                self.stop.clone(),
+            );
             self.running_executors.spawn(self.tasks.track_future(Self::execute(
                 runner,
                 intent,
                 scheduler,
                 slot,
-                self.stop.clone(),
                 #[cfg(test)]
                 self.result_sender.clone(),
             )));
@@ -278,13 +290,11 @@ impl IntentExecutor {
         intent: OutboxIntentBundle,
         scheduler: Arc<Mutex<IntentScheduler>>,
         mut slot: ExecutorSlot,
-        stop: tokio_util::sync::CancellationToken,
         #[cfg(test)] result_sender: broadcast::Sender<RecordedResult>,
     ) {
         let instant = Instant::now();
 
-        let Some(mut result) = Self::execute_with_retries(runner, &intent, &mut slot, stop).await
-        else {
+        let Some(mut result) = Self::execute_with_retries(runner, &intent, &mut slot).await else {
             return;
         };
 
@@ -365,7 +375,6 @@ impl IntentExecutor {
         runner: Arc<dyn IntentRunner>,
         intent: &OutboxIntentBundle,
         slot: &mut ExecutorSlot,
-        stop: tokio_util::sync::CancellationToken,
     ) -> Option<IntentExecutionResult> {
         // Commit tasks give on-chain dedup (commit nonce) to re-executed
         // sends; action-only intents can double-execute if their transaction
@@ -375,7 +384,7 @@ impl IntentExecutor {
         let mut attempt = 0;
         let mut current_intent = intent.clone();
         let result = loop {
-            if stop.is_cancelled() {
+            if slot.stop.is_cancelled() {
                 return None;
             }
             attempt += 1;
@@ -383,10 +392,13 @@ impl IntentExecutor {
                 current_intent = runner.reconcile_intent(&current_intent).await;
             }
 
-            if stop.is_cancelled() {
+            if slot.stop.is_cancelled() {
                 return None;
             }
             let result = runner.clone().execute(&current_intent, slot).await;
+            if matches!(result.inner, Err(IntentExecutorError::Shutdown)) {
+                return None;
+            }
 
             // break early if we can't retry anymore
             if attempt >= MAX_INTENT_ATTEMPTS || !result.is_retriable(has_dedup_guard) {
@@ -402,6 +414,7 @@ impl IntentExecutor {
             // Per-intent jitter decorrelates synchronized retry bursts when
             // many intents fail together during an outage
             let jitter = Duration::from_millis((intent.intent_id % 8) * 125);
+            let stop = slot.stop.clone();
             stop.run_until_cancelled(slot.backoff(INTENT_RETRY_BACKOFF * attempt + jitter))
                 .await?;
             stop.run_until_cancelled(slot.acquire()).await?.ok()?;
@@ -524,7 +537,7 @@ mod tests {
             };
             let attempts = runner.attempts.clone();
             let (sender, worker, _) = setup_engine_with_runner(runner);
-            let stop = tokio_util::sync::CancellationToken::new();
+            let stop = CancellationToken::new();
             let task = tokio::spawn(worker.run(stop.clone()));
             sender
                 .send(create_test_intent_bundle(1, &[Pubkey::new_unique()], &[]))

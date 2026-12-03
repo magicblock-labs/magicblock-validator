@@ -35,7 +35,8 @@ pub(in crate::execution) async fn report_and_close_intent(
 
 fn is_terminal_execution_error(err: &IntentExecutorError) -> bool {
     match err {
-        IntentExecutorError::OutboxClientError(_)
+        IntentExecutorError::Shutdown
+        | IntentExecutorError::OutboxClientError(_)
         | IntentExecutorError::GetPendingSignatureStatusError(_)
         | IntentExecutorError::PendingSignatureResolutionError(_)
         | IntentExecutorError::FailedPreparation(_)

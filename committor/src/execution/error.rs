@@ -50,6 +50,8 @@ impl InternalError {
 
 #[derive(thiserror::Error, Debug)]
 pub enum IntentExecutorError {
+    #[error("Shutdown interrupted pending signature resolution")]
+    Shutdown,
     #[error("Intent scheduler state is inconsistent: {0}")]
     SchedulerError(#[from] IntentSchedulerError),
     #[error("EmptyIntentError")]
