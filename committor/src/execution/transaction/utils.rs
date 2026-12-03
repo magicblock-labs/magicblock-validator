@@ -71,13 +71,22 @@ pub(crate) async fn prepare_transaction<T: TransactionPreparator + ?Sized>(
 }
 
 enum PendingSignatureStatus {
+    /// The transaction reached the configured commitment, with its on-chain result.
     Landed(TransactionResult<()>),
+    /// The signature may still land or reach commitment. Callers must keep polling.
     Pending,
+    /// The blockhash expired and history has no record of the signature.
     Expired,
+    /// The RPC omitted the entry for the requested signature.
     Anomalous,
 }
 
-/// Check expiry first so a transaction that lands between the two reads is visible.
+/// A missing signature in transaction history is ambiguous while the blockhash
+/// is valid. The transaction could still land even if the send timed out.
+///
+/// Check blockhash validity before signature status. Once the blockhash expires,
+/// it stays expired. A transaction can land between the two reads, so checking
+/// history first could mistake a landed transaction for one that is safe to resend.
 async fn check_pending_signature(
     client: &IntentExecutionClient,
     pending: &PendingTransaction,
@@ -92,11 +101,14 @@ async fn check_pending_signature(
         Some(Some(status)) if status.satisfies_commitment(client.commitment()) => Ok(
             PendingSignatureStatus::Landed(status.err.map_or(Ok(()), Err)),
         ),
+        // A null entry means the node searched for the signature and did not find it.
         Some(None) if !blockhash_still_valid => {
             info!(pending_signature = ?pending.signature, "Pending transaction's blockhash expired without landing");
             Ok(PendingSignatureStatus::Expired)
         }
         Some(_) => Ok(PendingSignatureStatus::Pending),
+        // A one-signature query must return one entry, even for an unknown signature.
+        // Treating an empty response as expiry could execute the intent twice.
         None => {
             error!(pending_signature = ?pending.signature, "RPC returned no entry for requested signature status");
             Ok(PendingSignatureStatus::Anomalous)
@@ -104,6 +116,8 @@ async fn check_pending_signature(
     }
 }
 
+/// Returns `true` for a successful outbox transaction and `false` for expiry.
+/// A landed failure carries its original error and signature back to the caller.
 pub(in crate::execution) async fn resolve_outbox_transaction(
     client: &IntentExecutionClient,
     pending: &PendingTransaction,
@@ -122,7 +136,9 @@ pub(in crate::execution) async fn resolve_outbox_transaction(
     Ok(false)
 }
 
-/// Returns the landed result, or `None` when the blockhash expired without landing.
+/// Polls the same signature after an interrupted send or a restart. Returns the
+/// on-chain result at the configured commitment, or `None` if the blockhash
+/// expired without landing. Shutdown leaves the signature pending for restart.
 pub(in crate::execution) async fn resolve_pending_signature(
     client: &IntentExecutionClient,
     pending: &PendingTransaction,
@@ -141,6 +157,8 @@ async fn poll_pending_signature(
     pending: &PendingTransaction,
     slot: &mut ExecutorSlot,
 ) -> IntentExecutorResult<Option<TransactionResult<()>>> {
+    // Bound consecutive malformed responses. A pending status or a retryable
+    // transport error keeps the same signature under observation.
     const MAX_CONSECUTIVE_ANOMALIES: u8 = 5;
 
     let mut consecutive_anomalies = 0u8;

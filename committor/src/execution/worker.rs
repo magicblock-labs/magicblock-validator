@@ -37,13 +37,16 @@ const SCHEDULER_CAPACITY: usize = 3_000;
 const SCHEDULER_HARD_CAPACITY: usize = 6_000;
 /// Yield between batches, including when the in-memory backlog is always ready.
 const SCHEDULING_BATCH_SIZE: usize = 64;
-/// Bounds active and sleeping intents together, including unresolved submissions.
+/// Bounds active and sleeping intents together. Retries and pending-signature
+/// lookups release their executor permit during backoff but still count here.
 const MAX_IN_FLIGHT_INTENTS: usize = MAX_EXECUTORS as usize + 5_000;
 /// Max executions of an intent whose failures were transient
 const MAX_INTENT_ATTEMPTS: u32 = 3;
 /// Backoff between intent attempts, scaled linearly by attempt number
 const INTENT_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
+/// Holds a runner's permit from the shared executor pool. Dropping the slot
+/// releases any permit still held when the runner exits.
 pub(crate) struct ExecutorSlot {
     executors: Arc<Semaphore>,
     capacity_changed: Arc<Notify>,
@@ -74,6 +77,7 @@ impl ExecutorSlot {
 
     pub(super) async fn backoff(&mut self, delay: Duration) {
         drop(self.permit.take());
+        // notify_one retains a notification if the scheduler hasn't started waiting yet.
         self.capacity_changed.notify_one();
         sleep(delay).await;
     }
@@ -370,7 +374,8 @@ impl IntentExecutor {
     }
 
     /// Executes an intent, retrying plausibly-transient failures with a
-    /// fresh attempt.
+    /// fresh attempt. Returns `None` when shutdown interrupts execution or
+    /// the semaphore closes while the runner is waiting to retry.
     async fn execute_with_retries(
         runner: Arc<dyn IntentRunner>,
         intent: &OutboxIntentBundle,
