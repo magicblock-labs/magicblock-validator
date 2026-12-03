@@ -142,9 +142,7 @@ impl ExecutionContext {
         if let Some((pending, err)) = failed_transaction {
             executor.recover_outbox_failure(pending, err, slot).await?;
         }
-        executor
-            .execute(slot, intent.slot.saturating_add(self.actions_timeout_slots))
-            .await
+        executor.execute(slot).await
     }
 
     async fn build_strategy(
@@ -246,7 +244,7 @@ impl ExecutionContext {
                 .actions_callback_executor
                 .submit(intent.intent_id, &history.callbacks, true)
                 .await,
-            ..Default::default()
+            ..IntentExecutionReport::new(intent.slot.saturating_add(self.actions_timeout_slots))
         };
         let result = self.execute_inner(status, intent, &mut report, history, slot).await;
         let result = report_and_close_intent(result, meta, &mut report, self).await;

@@ -98,10 +98,9 @@ impl<'a> TransactionExecutor<'a> {
     pub(in crate::execution) async fn execute(
         mut self,
         slot: &mut ExecutorSlot,
-        deadline: u64,
     ) -> IntentExecutorResult<ExecutionOutput> {
         loop {
-            let result = self.execute_with_timeout(slot, deadline).await;
+            let result = self.execute_with_timeout(slot).await;
             let result = match result {
                 Err(err @ IntentExecutorError::Shutdown) => return Err(err),
                 Ok(Err(err)) if self.can_split(&err) => {
@@ -151,18 +150,16 @@ impl<'a> TransactionExecutor<'a> {
     async fn execute_with_timeout(
         &mut self,
         slot: &mut ExecutorSlot,
-        deadline: u64,
     ) -> IntentExecutorResult<Result<Signature, TransactionExecutionError>> {
         if self.current.has_actions_callbacks()
             || self.follow_up.as_ref().is_some_and(TransactionStrategy::has_actions_callbacks)
         {
-            if self.ctx.engine.blocks().current_slot() < deadline {
-                let mut slots = self.ctx.current_slot.subscribe();
-                tokio::select! {
-                    biased;
-                    _ = slots.wait_for(|slot| *slot >= deadline) => {}
-                    result = self.execute_current(slot) => return result,
-                }
+            let deadline = self.report.callback_deadline;
+            let mut slots = self.ctx.current_slot.subscribe();
+            tokio::select! {
+                biased;
+                _ = slots.wait_for(|slot| *slot >= deadline) => {}
+                result = self.execute_current(slot) => return result,
             }
             // Only callbacks expire. Keep actions and resolve any pending transaction
             // before preparing another one, since the cancelled send may still land.

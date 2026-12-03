@@ -14,7 +14,7 @@ use std::sync::Arc;
 use engine::Engine;
 use mbv_core::{
     intent::BaseActionCallback,
-    traits::{ActionResult, CallbackScheduleError, RecordedCallbacks},
+    traits::{ActionError, ActionResult, CallbackScheduleError, RecordedCallbacks},
 };
 use metrics::metrics;
 use nucleus::ledger::Block;
@@ -132,6 +132,7 @@ impl IntentExecutionResult {
 #[derive(Default)]
 pub(crate) struct IntentExecutionReport {
     pub progress: ExecutionProgress,
+    callback_deadline: u64,
     /// Resource ownership from each preparation attempt, including failed attempts.
     cleanup: Vec<CleanupResources>,
     patched_errors: Vec<String>,
@@ -141,6 +142,13 @@ pub(crate) struct IntentExecutionReport {
 }
 
 impl IntentExecutionReport {
+    fn new(callback_deadline: u64) -> Self {
+        Self {
+            callback_deadline,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn add_patched_error(&mut self, value: TransactionExecutionError) {
         let message = value.to_string();
         if self.patched_errors.len() + self.changes.patched_errors.len() < MAX_RECORDED_REPAIRS
@@ -161,6 +169,11 @@ impl IntentExecutionReport {
         if callbacks.is_empty() {
             return;
         }
+        let (base_signature, result) = if *ctx.current_slot.borrow() >= self.callback_deadline {
+            (None, Err(ActionError::TimeoutError))
+        } else {
+            (base_signature, result)
+        };
         let (action_ids, callbacks) = callbacks.into_iter().unzip();
         let batch = CallbackBatch {
             action_ids,
