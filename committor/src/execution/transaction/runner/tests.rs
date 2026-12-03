@@ -118,7 +118,9 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
             }
             let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
             let result = runner
-                .execute(|| deadline.checked_duration_since(tokio::time::Instant::now()))
+                .execute(&mut executor_slot(), || {
+                    deadline.checked_duration_since(tokio::time::Instant::now())
+                })
                 .await
                 .unwrap();
             let callbacks = ctx.actions_callback_executor.0.lock().unwrap();
@@ -182,7 +184,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
         commit_signature,
         strategy(vec![]),
     )
-    .execute(|| Some(Duration::from_secs(1)))
+    .execute(&mut executor_slot(), || Some(Duration::from_secs(1)))
     .await;
     assert!(result.is_ok());
     assert!(ctx.transaction_preparator.prepared.lock().unwrap().is_empty());
@@ -209,9 +211,9 @@ async fn timeout_keeps_attempts_already_spent_on_current_transaction() {
         &[ACCOUNT],
         strategy(vec![commit(), action()]).into(),
     );
-    runner.current_attempt = 8;
+    runner.current_attempt = 9;
     runner
-        .execute_with_timeout(Some(Duration::from_millis(10)))
+        .execute_with_timeout(&mut executor_slot(), Some(Duration::from_millis(10)))
         .await
         .unwrap()
         .unwrap();
@@ -241,7 +243,7 @@ async fn recovery_preserves_progress_and_resources() {
             &[ACCOUNT],
             split(vec![undelegate(), action()]),
         )
-        .execute(|| Some(Duration::from_secs(60)))
+        .execute(&mut executor_slot(), || Some(Duration::from_secs(60)))
         .await;
         if error.is_some() {
             assert!(
@@ -361,7 +363,7 @@ async fn recovery_preserves_progress_and_resources() {
                 strategy.into(),
             )
         };
-        let result = runner.execute(|| Some(Duration::from_secs(60))).await;
+        let result = runner.execute(&mut executor_slot(), || Some(Duration::from_secs(60))).await;
         report.update_outbox(42, &ctx, None).await.unwrap();
         assert_eq!(
             result.is_ok(),

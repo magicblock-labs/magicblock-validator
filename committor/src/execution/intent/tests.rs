@@ -211,8 +211,9 @@ async fn intent_execution_preserves_recovery_and_completion() {
             maintenance: tokio_util::task::TaskTracker::new(),
             cancel: tokio_util::sync::CancellationToken::new(),
         };
-        let (result, cleanup) =
-            ctx.execute_recorded_intent(&intent, status, &Default::default()).await;
+        let (result, cleanup) = ctx
+            .execute_recorded_intent(&intent, status, &Default::default(), &mut executor_slot())
+            .await;
         let succeeds = failure == None && resolution != Unavailable;
         assert_eq!(
             result.is_ok(),

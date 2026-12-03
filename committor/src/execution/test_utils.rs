@@ -26,6 +26,7 @@ use solana_rpc_client_api::{
 };
 use solana_signature::Signature;
 use solana_signer::Signer;
+use tokio::sync::Semaphore;
 
 use crate::{
     execution::{
@@ -36,6 +37,7 @@ use crate::{
             delivery_preparator::{BufferExecutionError, DeliveryPreparatorResult},
             error::{PreparatorResult, TransactionPreparatorError},
         },
+        worker::ExecutorSlot,
     },
     shared::{
         account_state::RpcTaskInfoProvider,
@@ -49,6 +51,11 @@ use crate::{
 
 pub(super) const ACCOUNT: Pubkey = Pubkey::new_from_array([7; 32]);
 pub(super) const RESERVED_ALT_KEY: Pubkey = Pubkey::new_from_array([9; 32]);
+
+pub(super) fn executor_slot() -> ExecutorSlot {
+    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    ExecutorSlot::new(permit, Arc::default(), Default::default())
+}
 
 pub(super) fn send_transaction_error(message: &str) -> MagicBlockRpcClientError {
     MagicBlockRpcClientError::SendTransaction(Box::new(RpcClientError {

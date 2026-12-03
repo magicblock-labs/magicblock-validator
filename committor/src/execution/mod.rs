@@ -20,11 +20,11 @@ use mbv_core::{
 use metrics::metrics;
 use program::outbox::{CallbackBatch, ExecutionStage, MAX_RECORDED_REPAIRS, OutboxChanges};
 use progress::{ExecutionProgress, TransactionProgress};
-use rpc_client::utils::decide_rpc_error_flow;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use transaction::error::TransactionExecutionError;
+use worker::ExecutorSlot;
 
 use crate::{
     execution::{
@@ -96,21 +96,10 @@ impl IntentExecutionResult {
         if self.progress.confirmed_commit.is_some() {
             return true;
         }
-        if self.callbacks_reported
-            || !(self.is_unresolved() || self.progress.can_retry())
-            || !err.is_transient()
-        {
+        if self.callbacks_reported || !self.progress.can_retry() || !err.is_transient() {
             return false;
         }
         has_dedup_guard || !matches!(err, IntentExecutorError::FailedExecution(_))
-    }
-
-    pub(crate) fn is_unresolved(&self) -> bool {
-        matches!(
-            &self.inner,
-            Err(IntentExecutorError::GetPendingSignatureStatusError(err))
-                if decide_rpc_error_flow(err).is_continue()
-        )
     }
 
     pub(crate) fn is_ok(&self) -> bool {
@@ -191,6 +180,7 @@ pub(crate) trait IntentRunner: Send + Sync {
     async fn execute(
         self: Arc<Self>,
         intent: &program::outbox_intent_bundles::OutboxIntentBundle,
+        slot: &mut ExecutorSlot,
     ) -> IntentExecutionResult;
     async fn reconcile_intent(
         &self,
@@ -205,9 +195,10 @@ impl IntentRunner for ExecutionContext {
     async fn execute(
         self: Arc<Self>,
         intent: &program::outbox_intent_bundles::OutboxIntentBundle,
+        slot: &mut ExecutorSlot,
     ) -> IntentExecutionResult {
         let (result, resources) = self
-            .execute_recorded_intent(&intent.inner, intent.status(), &intent.recovery)
+            .execute_recorded_intent(&intent.inner, intent.status(), &intent.recovery, slot)
             .await;
         let close_buffers = result.is_ok();
         let output = result.inner.as_ref().ok().copied();

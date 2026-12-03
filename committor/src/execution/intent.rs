@@ -13,13 +13,14 @@ use crate::{
     execution::{
         ExecutionContext, ExecutionOutput, IntentExecutionReport, IntentExecutionResult,
         error::{IntentExecutorError, IntentExecutorResult},
-        progress::{ExecutionProgress, TransactionProgress},
+        progress::ExecutionProgress,
         task_builder::{TaskBuilder, TaskBuilderError},
         transaction::{
             runner::TransactionExecutor,
-            utils::{requires_uniqueness_nonce, resolve_pending_signature},
+            utils::{requires_uniqueness_nonce, resolve_outbox_transaction},
         },
         utils::report_and_close_intent,
+        worker::ExecutorSlot,
     },
     shared::{
         account_state::AccountSnapshot,
@@ -39,22 +40,21 @@ impl ExecutionContext {
         report: &mut IntentExecutionReport,
         started_at: Instant,
         history: &OutboxRecovery,
+        slot: &mut ExecutorSlot,
     ) -> IntentExecutorResult<ExecutionOutput> {
-        let mut unsettled = None;
         let mut rejected_follow_up = None;
         let mut selected_actions = history.stage_actions.as_deref();
         let pending = PendingExecution::from_status(status);
         if let Some(pending) = pending {
-            report.progress = ExecutionProgress {
-                confirmed_commit: pending.confirmed_commit,
-                transaction: TransactionProgress::Submitted(pending.transaction.signature),
-            };
-            // Resolve the old transaction before building replacement work: it may still land.
-            let resolved =
-                resolve_pending_signature(&self.intent_client, &pending.transaction).await?;
-            if let Some(Ok(())) = resolved {
-                report.progress.transaction =
-                    TransactionProgress::Confirmed(pending.transaction.signature);
+            report.progress.confirmed_commit = pending.confirmed_commit;
+            if resolve_outbox_transaction(
+                &self.intent_client,
+                &pending,
+                &mut report.progress.transaction,
+                slot,
+            )
+            .await?
+            {
                 let callbacks = intent
                     .intent_bundle
                     .actions()
@@ -91,17 +91,8 @@ impl ExecutionContext {
                         signature: pending.transaction.signature,
                     });
                 }
-            } else {
-                report.progress.transaction =
-                    TransactionProgress::Rejected(pending.transaction.signature);
-                // A failed follow-up cannot land successfully later. Preserve its commit
-                // and prepare a fresh follow-up. Other stages still use the recorded
-                // transaction error to decide whether their work can be repaired.
-                if pending.confirmed_commit.is_some() {
-                    rejected_follow_up = Some(pending.transaction);
-                } else {
-                    unsettled = resolved.map(|_| pending.transaction);
-                }
+            } else if pending.confirmed_commit.is_some() {
+                rejected_follow_up = Some(pending.transaction);
             }
         } else if intent.is_empty() {
             return Err(IntentExecutorError::EmptyIntentError);
@@ -127,9 +118,10 @@ impl ExecutionContext {
             TransactionExecutor::new(self, report, intent.intent_id, &committed_pubkeys, strategy)
         };
         executor.rejected_follow_up = rejected_follow_up;
-        executor.pending_transaction = unsettled;
         executor
-            .execute(|| self.actions_timeout.checked_sub(started_at.elapsed()))
+            .execute(slot, || {
+                self.actions_timeout.checked_sub(started_at.elapsed())
+            })
             .await
     }
 
@@ -220,6 +212,7 @@ impl ExecutionContext {
         intent: &ScheduledIntentBundle,
         status: &OutboxIntentBundleStatus,
         history: &OutboxRecovery,
+        slot: &mut ExecutorSlot,
     ) -> (
         IntentExecutionResult,
         Vec<crate::execution::preparation::cleanup_resources::CleanupResources>,
@@ -234,7 +227,8 @@ impl ExecutionContext {
                 .await,
             ..Default::default()
         };
-        let result = self.execute_inner(status, intent, &mut report, started_at, history).await;
+        let result =
+            self.execute_inner(status, intent, &mut report, started_at, history, slot).await;
         let result = report_and_close_intent(result, meta, &mut report, self).await;
 
         let result = IntentExecutionResult {

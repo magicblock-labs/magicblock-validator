@@ -20,7 +20,10 @@ pub(in crate::execution) async fn report_and_close_intent(
     // An unsettled reservation cannot be discarded: later IDs depend on it. A
     // confirmed commit still owes its follow-up. Retain the outbox for recovery
     // even when the delivery error is permanent.
-    if matches!(result, Err(IntentExecutorError::OutboxClientError(_))) {
+    if matches!(
+        result,
+        Err(IntentExecutorError::Shutdown | IntentExecutorError::OutboxClientError(_))
+    ) {
         return result;
     }
     execution_report.update_outbox(meta.id, ctx, None).await?;
@@ -38,7 +41,8 @@ pub(in crate::execution) async fn report_and_close_intent(
 
 fn is_terminal_execution_error(err: &IntentExecutorError) -> bool {
     match err {
-        IntentExecutorError::OutboxClientError(_)
+        IntentExecutorError::Shutdown
+        | IntentExecutorError::OutboxClientError(_)
         | IntentExecutorError::GetPendingSignatureStatusError(_)
         | IntentExecutorError::PendingSignatureResolutionError(_)
         | IntentExecutorError::LegacySplitPlanUnavailable(_)
