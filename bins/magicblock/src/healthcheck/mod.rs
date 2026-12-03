@@ -107,10 +107,14 @@ impl Args {
             .await
             .with_context(|| format!("accountSubscribe {HEALTHCHECK_ACCOUNT_PUBKEY}"))?;
 
-        deadline
+        let returned = deadline
             .run("sending transaction", rpc.send_transaction(&transaction))
             .await
             .with_context(|| format!("sendTransaction via {}", rpc.url()))?;
+        ensure!(
+            returned == signature,
+            "sendTransaction returned {returned}, expected {signature}"
+        );
         debug!(%signature, "Submitted healthcheck transaction");
 
         // The shared account stream checks delivery; signature status identifies our own probe.

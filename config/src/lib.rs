@@ -28,9 +28,7 @@ pub mod consts;
 mod tests;
 pub mod types;
 
-use crate::config::{
-    ChainSyncConfig, CommittorConfig, LoadableProgram, WebSocketProvider,
-};
+use crate::config::{ChainSyncConfig, CommittorConfig, LoadableProgram, WebSocketProvider};
 use crate::types::network::websocket_url;
 
 const VERIFIER_ENV_VAR_PREFIX: &str = "MBV_VERIFIER_";
