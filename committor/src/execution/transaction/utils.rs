@@ -23,7 +23,6 @@ use crate::{
             error::TransactionPreparatorError,
         },
         progress::TransactionProgress,
-        transaction::error::TransactionExecutionError,
         worker::ExecutorSlot,
     },
     shared::tasks::{
@@ -116,24 +115,21 @@ async fn check_pending_signature(
     }
 }
 
-/// Returns `true` for a successful outbox transaction and `false` for expiry.
-/// A landed failure carries its original error and signature back to the caller.
+/// Records the outbox transaction's progress and preserves its on-chain result.
 pub(in crate::execution) async fn resolve_outbox_transaction(
     client: &IntentExecutionClient,
     pending: &PendingTransaction,
     progress: &mut TransactionProgress,
     slot: &mut ExecutorSlot,
-) -> IntentExecutorResult<bool> {
+) -> IntentExecutorResult<Option<TransactionResult<()>>> {
     let signature = pending.signature;
     *progress = TransactionProgress::Submitted(signature);
     let result = resolve_pending_signature(client, pending, slot).await?;
-    *progress = TransactionProgress::Rejected(signature);
-    if let Some(result) = result {
-        result.map_err(|err| TransactionExecutionError::landed(err, signature, None))?;
-        *progress = TransactionProgress::Confirmed(signature);
-        return Ok(true);
-    }
-    Ok(false)
+    *progress = match result {
+        Some(Ok(())) => TransactionProgress::Confirmed(signature),
+        _ => TransactionProgress::Rejected(signature),
+    };
+    Ok(result)
 }
 
 /// Polls the same signature after an interrupted send or a restart. Returns the
