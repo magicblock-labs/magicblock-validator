@@ -49,7 +49,7 @@ pub(in crate::execution) struct TransactionExecutor<'a> {
     follow_up: Option<TransactionStrategy>,
     follow_up_actions: Vec<u64>,
     pub(in crate::execution) pending_transaction: Option<PendingTransaction>,
-    recovered_transaction: Option<PendingTransaction>,
+    pub(in crate::execution) rejected_follow_up: Option<PendingTransaction>,
     current_attempt: u8,
 }
 
@@ -75,7 +75,7 @@ impl<'a> TransactionExecutor<'a> {
             follow_up,
             follow_up_actions,
             pending_transaction: None,
-            recovered_transaction: None,
+            rejected_follow_up: None,
             current_attempt: 0,
         }
     }
@@ -113,23 +113,21 @@ impl<'a> TransactionExecutor<'a> {
                     self.current = current;
                     self.follow_up = Some(follow_up);
                     self.current_attempt = 0;
+                    self.rejected_follow_up = None;
                     self.report.add_patched_error(err);
                     continue;
                 }
                 result => result,
             };
 
-            // Retain the existing callback policy after settlement and for actions
-            // alone. Unsettled reservations stay pending instead of reporting failure.
-            let unsettled = self.report.progress.confirmed_commit.is_none()
-                && !self.committed_pubkeys.is_empty();
-            let report_callbacks = (self.is_combined() || result.is_ok())
-                && (!unsettled || matches!(&result, Ok(Ok(_))));
+            let standalone = self.is_combined() && self.committed_pubkeys.is_empty();
+            let rejected_follow_up = self.report.progress.confirmed_commit.is_some()
+                && matches!(&result, Ok(Err(err)) if err.is_rejected());
             let result =
                 result.and_then(|result| result.map_err(IntentExecutorError::FailedExecution));
-            if report_callbacks {
+            if result.is_ok() || standalone || rejected_follow_up {
                 self.execute_callbacks(
-                    result.as_ref().ok().copied(),
+                    result.as_ref().ok().copied().or_else(|| result.as_ref().err()?.signature()),
                     result.as_ref().map(|_| ()).map_err(ActionError::from),
                 );
             }
@@ -143,6 +141,7 @@ impl<'a> TransactionExecutor<'a> {
                             ..Default::default()
                         };
                         self.pending_transaction = None;
+                        self.rejected_follow_up = None;
                         self.current_attempt = 0;
                     } else {
                         let output = ExecutionOutput {
@@ -173,7 +172,18 @@ impl<'a> TransactionExecutor<'a> {
             // Only callbacks expire. Keep actions and resolve any pending transaction
             // before preparing another one, since the cancelled send may still land.
             info!("Intent callbacks timed out; continuing execution");
+            if let TransactionProgress::Prepared(signature) = self.report.progress.transaction {
+                self.pending_transaction = self
+                    .ctx
+                    .outbox_client
+                    .fetch_outbox_intent(self.intent_id)
+                    .await?
+                    .and_then(|bundle| PendingExecution::from_status(bundle.status()))
+                    .map(|stage| stage.transaction)
+                    .filter(|pending| pending.signature == signature);
+            }
             self.execute_callbacks(None, Err(ActionError::TimeoutError));
+            self.report.update_outbox(self.intent_id, self.ctx, None).await?;
         }
         self.execute_current().await
     }
@@ -189,30 +199,11 @@ impl<'a> TransactionExecutor<'a> {
         let ctx = self.ctx;
         let confirmed_commit = self.report.progress.confirmed_commit;
         let has_follow_up = self.follow_up.is_some();
-        let mut reconciled_outbox =
-            self.recovered_transaction.is_some() || self.pending_transaction.is_some();
         loop {
-            if self.pending_transaction.is_none() && !reconciled_outbox {
-                reconciled_outbox = true;
-                self.recovered_transaction = self.recover_pending_from_outbox().await;
-            }
-
-            if let Some(pending) = self.recovered_transaction {
-                self.report.progress.transaction =
-                    TransactionProgress::Submitted(pending.signature);
-                let resolved = resolve_pending_signature(&ctx.intent_client, &pending).await?;
-                self.recovered_transaction = None;
-                if let Some(Ok(())) = resolved {
-                    self.report.progress.transaction =
-                        TransactionProgress::Confirmed(pending.signature);
-                    break Ok(Ok(pending.signature));
-                }
-                self.report.progress.transaction = TransactionProgress::Rejected(pending.signature);
-            }
-
             // Resolve a previously sent transaction before skipping an empty follow-up.
             if let Some(commit_signature) = confirmed_commit
                 && self.current.tasks.is_empty()
+                && self.pending_transaction.is_none()
             {
                 return Ok(Ok(commit_signature));
             }
@@ -235,6 +226,7 @@ impl<'a> TransactionExecutor<'a> {
                     ctx.transaction_preparator.as_ref(),
                     &self.current,
                     cleanup,
+                    confirmed_commit.and(self.rejected_follow_up),
                 )
                 .await
                 .map_err(IntentExecutorError::FailedPreparation)?;
@@ -246,18 +238,16 @@ impl<'a> TransactionExecutor<'a> {
                 };
                 self.report.progress.transaction = TransactionProgress::Prepared(pending.signature);
                 let recovery_commit_nonces = recovery_commit_nonces(&self.current.tasks);
-                self.report.record_callbacks(self.intent_id, ctx.outbox_client.as_ref()).await?;
-                ctx.outbox_client
-                    .set_intent_execution_stage(
-                        self.intent_id,
-                        PendingExecution {
-                            transaction: pending,
-                            confirmed_commit,
-                            has_follow_up,
-                        }
-                        .into_stage(),
-                        recovery_commit_nonces,
-                    )
+                let stage = PendingExecution {
+                    transaction: pending,
+                    confirmed_commit,
+                    has_follow_up,
+                }
+                .into_stage();
+                self.report.changes.stage_actions =
+                    self.current.tasks.iter().filter_map(Task::action_id).collect();
+                self.report
+                    .update_outbox(self.intent_id, ctx, Some((stage, recovery_commit_nonces)))
                     .await?;
 
                 // Now record locally signature of tx we about to send
@@ -309,6 +299,7 @@ impl<'a> TransactionExecutor<'a> {
                 Err(err) => err,
             };
             if expired || execution_err.is_rejected() {
+                self.rejected_follow_up = Some(pending);
                 self.report.progress.transaction = TransactionProgress::Rejected(*signature);
             }
             let stop = !expired && self.recover(&execution_err).await?.is_break();
@@ -321,7 +312,6 @@ impl<'a> TransactionExecutor<'a> {
                 && self.current.tasks.is_empty()
             {
                 // Failed actions can leave no work after a confirmed commit.
-                // Keep undelegation failures visible even when patching removes all tasks.
                 if matches!(execution_err, TransactionExecutionError::ActionsError(..)) {
                     self.report.add_patched_error(execution_err);
                     return Ok(Ok(commit_signature));
@@ -339,44 +329,16 @@ impl<'a> TransactionExecutor<'a> {
         }
     }
 
-    async fn recover_pending_from_outbox(&self) -> Option<PendingTransaction> {
-        match self.ctx.outbox_client.fetch_outbox_intent(self.intent_id).await {
-            Ok(Some(bundle)) => PendingExecution::from_status(bundle.status())
-                .filter(|pending| {
-                    pending.has_follow_up == self.follow_up.is_some()
-                        && pending.confirmed_commit.is_some()
-                            == self.report.progress.confirmed_commit.is_some()
-                })
-                .map(|pending| pending.transaction),
-            Ok(None) => None,
-            Err(_) => {
-                warn!(
-                    intent_id = self.intent_id,
-                    "Failed to reconcile pending transaction from outbox"
-                );
-                None
-            }
-        }
-    }
-
     fn execute_callbacks(&mut self, signature: Option<Signature>, result: Result<(), ActionError>) {
         handle_actions_result(
-            &self.ctx.signer().pubkey(),
-            self.ctx.actions_callback_executor.as_ref(),
+            self.ctx,
             self.report,
             &mut self.current,
             signature,
             result.clone(),
         );
         if let (Err(_), Some(follow_up)) = (&result, &mut self.follow_up) {
-            handle_actions_result(
-                &self.ctx.signer().pubkey(),
-                self.ctx.actions_callback_executor.as_ref(),
-                self.report,
-                follow_up,
-                signature,
-                result,
-            );
+            handle_actions_result(self.ctx, self.report, follow_up, signature, result);
         }
     }
 

@@ -65,6 +65,13 @@ impl Task {
             }
         }
     }
+
+    pub fn action_id(&self) -> Option<u64> {
+        match self {
+            Self::BaseAction(value) => Some(value.action().id),
+            _ => None,
+        }
+    }
 }
 
 impl LabelValue for Task {

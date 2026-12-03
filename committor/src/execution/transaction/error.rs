@@ -80,6 +80,7 @@ impl TransactionExecutionError {
             Self::CpiLimitError(_, _)
                 | Self::LoadedAccountsDataSizeExceeded(_, _)
                 | Self::TransactionTooLargeError(_)
+                | Self::UndelegationError(_, _)
         )
     }
 

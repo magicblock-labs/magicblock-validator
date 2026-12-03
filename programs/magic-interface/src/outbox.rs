@@ -25,6 +25,33 @@ pub struct SentCommit {
     pub callbacks_scheduling_results: Vec<String>,
 }
 
+pub const MAX_RECORDED_REPAIRS: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+pub struct CallbackBatch {
+    pub action_ids: Vec<u64>,
+    pub blockhash: Hash,
+    pub base_signature: Option<Signature>,
+    pub error: Option<String>,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+pub struct OutboxChanges {
+    pub removed_actions: Vec<u64>,
+    pub stage_actions: Vec<u64>,
+    pub callbacks: Vec<CallbackBatch>,
+    pub patched_errors: Vec<String>,
+}
+
+impl OutboxChanges {
+    pub fn is_empty(&self) -> bool {
+        self.removed_actions.is_empty()
+            && self.stage_actions.is_empty()
+            && self.callbacks.is_empty()
+            && self.patched_errors.is_empty()
+    }
+}
+
 /// A transaction that was sent but not yet confirmed, along with the
 /// blockhash it was built with. The blockhash is needed on recovery to
 /// tell apart "may still land" (blockhash still valid) from "guaranteed

@@ -364,20 +364,28 @@ impl IntentExecutor {
 
         let mut attempt = 0;
         let mut execution_permit = Some(execution_permit);
-        let mut current_intent = intent.clone();
+        let mut previous: Option<IntentExecutionResult> = None;
         let result = loop {
             if stop.is_cancelled() {
                 return None;
             }
             attempt += 1;
-            if attempt > 1 {
-                current_intent = runner.reconcile_intent(&current_intent).await;
-            }
-
-            if stop.is_cancelled() {
-                return None;
-            }
-            let result = runner.clone().execute(&current_intent).await;
+            let result = if let Some(mut result) = previous.take() {
+                match runner.reconcile_intent(intent).await {
+                    Ok(latest) => {
+                        if stop.is_cancelled() {
+                            return None;
+                        }
+                        runner.clone().execute(&latest).await
+                    }
+                    Err(err) => {
+                        result.inner = Err(err);
+                        result
+                    }
+                }
+            } else {
+                runner.clone().execute(intent).await
+            };
 
             // break early if we can't retry anymore
             if (attempt >= MAX_INTENT_ATTEMPTS && !result.is_unresolved())
@@ -423,6 +431,7 @@ impl IntentExecutor {
                 }
             };
             drop(retry_permit);
+            previous = Some(result);
         };
 
         Some((result, execution_permit))

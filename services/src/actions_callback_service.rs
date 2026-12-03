@@ -1,19 +1,19 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use engine::Engine;
 use futures_util::future::join_all;
 use magic_program_api::{
     CALLBACK_PROGRAM_ID,
-    instruction::{CallbackInstruction, MagicBlockInstruction},
+    instruction::CallbackInstruction,
+    outbox::CallbackBatch,
     pda::CALLBACK_SIGNER,
     response::{ActionReceipt, MagicResponse, MagicResponseV1},
 };
 use mbv_core::{
     intent::BaseActionCallback,
-    traits::{ActionResult, ActionsCallbackScheduler, CallbackScheduleError},
+    traits::{
+        ActionsCallbackScheduler, CallbackScheduleError, CallbackSubmission, RecordedCallbacks,
+    },
 };
 use solana_instruction::{AccountMeta, Instruction};
 use solana_message::{Message, VersionedMessage};
@@ -22,7 +22,6 @@ use solana_rpc_client::{nonblocking::rpc_client::RpcClient, rpc_client::Serializ
 use solana_signature::Signature;
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
-use tracing::info;
 
 pub struct ActionsCallbackService {
     rpc_client: Arc<RpcClient>,
@@ -34,57 +33,57 @@ impl ActionsCallbackService {
         Self { rpc_client, engine }
     }
 
-    fn build_transactions(
+    async fn submit_callback(
         &self,
-        callbacks: Vec<BaseActionCallback>,
-        signature: Option<Signature>,
-        result: ActionResult,
-    ) -> Vec<Result<VersionedTransaction, CallbackScheduleError>> {
-        /// Counter used to make each callback transaction unique
-        static TX_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        let authority_pubkey = self.engine.signer().pubkey();
-        let blockhash = self.engine.blockhash();
-        let result: Result<(), String> = result.map_err(|e| e.to_string());
-
-        callbacks
-            .into_iter()
-            .map(|callback| {
-                // Make each callback TX unique
-                let counter = TX_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let noop_ix = Instruction::new_with_wincode(
-                    magic_program_api::ID,
-                    &MagicBlockInstruction::Noop(counter),
-                    vec![],
-                );
-
-                let callback_ix = Self::build_callback_instruction(
-                    callback,
-                    &authority_pubkey,
-                    signature,
-                    result.clone(),
-                )?;
-                let message = Message::new_with_blockhash(
-                    &[noop_ix, callback_ix],
-                    Some(&authority_pubkey),
-                    &blockhash,
-                );
-                VersionedTransaction::try_new(
-                    VersionedMessage::Legacy(message),
-                    &[self.engine.signer()],
-                )
-                .map_err(|e| CallbackScheduleError::SigningError(e.to_string()))
-            })
-            .collect()
+        intent_id: u64,
+        action_id: u64,
+        callback: &BaseActionCallback,
+        batch: &CallbackBatch,
+        recovering: bool,
+    ) -> Result<Signature, CallbackScheduleError> {
+        let authority = self.engine.signer();
+        let ix = Self::build_callback_instruction(
+            intent_id,
+            action_id,
+            callback.clone(),
+            &authority.pubkey(),
+            batch.base_signature,
+            batch.error.clone(),
+        )?;
+        let message =
+            Message::new_with_blockhash(&[ix], Some(&authority.pubkey()), &batch.blockhash);
+        let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(message), &[authority])
+            .map_err(|err| CallbackScheduleError::SigningError(err.to_string()))?;
+        let signature = *tx.get_signature();
+        let recorded = async || {
+            self.engine
+                .transactions()
+                .status(signature)
+                .await
+                .is_ok_and(|status| status.is_some())
+        };
+        if recovering && recorded().await {
+            return Ok(signature);
+        }
+        match self.rpc_client.send_transaction(&tx).await {
+            Ok(sent) => Ok(sent),
+            Err(_) if recorded().await => Ok(signature),
+            Err(err) => Err(CallbackScheduleError::Submission(
+                signature,
+                err.to_string(),
+            )),
+        }
     }
 
     fn build_callback_instruction(
+        intent_id: u64,
+        action_id: u64,
         callback: BaseActionCallback,
         authority: &Pubkey,
         signature: Option<Signature>,
-        result: Result<(), String>,
+        error: Option<String>,
     ) -> Result<Instruction, CallbackScheduleError> {
-        let inner_instruction = Self::build_inner_instruction(callback, signature, result)?;
+        let inner_instruction = Self::build_inner_instruction(callback, signature, error)?;
 
         // Mandatory accounts for magic-program
         let mut account_metas = vec![
@@ -101,7 +100,11 @@ impl ActionsCallbackService {
             }),
         );
 
-        let data = CallbackInstruction::ExecuteCallback { instruction: inner_instruction };
+        let data = CallbackInstruction::ExecuteIntentCallback {
+            intent_id,
+            action_id,
+            instruction: inner_instruction,
+        };
         let instruction = Instruction::new_with_wincode(CALLBACK_PROGRAM_ID, &data, account_metas);
 
         Ok(instruction)
@@ -110,12 +113,12 @@ impl ActionsCallbackService {
     fn build_inner_instruction(
         callback: BaseActionCallback,
         signature: Option<Signature>,
-        result: Result<(), String>,
+        error: Option<String>,
     ) -> Result<Instruction, CallbackScheduleError> {
         let response = MagicResponse::V1(MagicResponseV1 {
-            ok: result.is_ok(),
+            ok: error.is_none(),
             data: callback.payload,
-            error: result.err().unwrap_or_default(),
+            error: error.unwrap_or_default(),
             receipt: signature.map(|signature| ActionReceipt { signature }),
         });
         let mut data = callback.discriminator;
@@ -146,44 +149,22 @@ impl ActionsCallbackService {
 }
 
 impl ActionsCallbackScheduler for ActionsCallbackService {
-    fn schedule(
-        &self,
-        callbacks: Vec<BaseActionCallback>,
-        signature: Option<Signature>,
-        result: ActionResult,
-    ) -> Vec<Result<Signature, CallbackScheduleError>> {
-        let transactions_result = self.build_transactions(callbacks, signature, result);
-
-        let mut valid_transactions = vec![];
-        let signatures = transactions_result
-            .into_iter()
-            .map(|el| match el {
-                Ok(tx) => {
-                    let signature = *tx.get_signature();
-                    valid_transactions.push(tx);
-                    Ok(signature)
-                }
-                Err(err) => Err(err),
-            })
-            .collect();
-
-        if !valid_transactions.is_empty() {
-            let rpc_client = self.rpc_client.clone();
-            tokio::spawn(async move {
-                let send_futs = valid_transactions.iter().map(|tx| rpc_client.send_transaction(tx));
-                join_all(send_futs).await.into_iter().enumerate().for_each(|(i, result)| {
-                    if let Err(err) = result {
-                        let signature = valid_transactions[i].get_signature();
-                        info!(
-                            error = ?err,
-                            signature = ?signature,
-                            "Failed to send action callback transaction"
-                        );
-                    }
-                });
-            });
-        }
-
-        signatures
+    fn submit<'a>(
+        &'a self,
+        intent_id: u64,
+        records: &'a [RecordedCallbacks],
+        recovering: bool,
+    ) -> CallbackSubmission<'a> {
+        let calls = records.iter().flat_map(move |record| {
+            record
+                .batch
+                .action_ids
+                .iter()
+                .zip(&record.callbacks)
+                .map(move |(&id, callback)| {
+                    self.submit_callback(intent_id, id, callback, &record.batch, recovering)
+                })
+        });
+        Box::pin(join_all(calls))
     }
 }

@@ -99,6 +99,41 @@ impl IntentExecutionClient {
         Ok(())
     }
 
+    pub(super) async fn confirmed_transaction(
+        &self,
+        signature: Signature,
+        authority: &Pubkey,
+    ) -> IntentExecutorResult<VersionedTransaction> {
+        use solana_transaction_status_client_types::UiTransactionEncoding;
+        let config = RpcTransactionConfig {
+            encoding: Some(UiTransactionEncoding::Base64),
+            commitment: Some(self.commitment()),
+            max_supported_transaction_version: Some(1),
+        };
+        let response = self
+            .rpc_client
+            .get_transaction(&signature, Some(config))
+            .await
+            .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
+        response
+            .transaction
+            .transaction
+            .decode()
+            .filter(|tx| {
+                tx.signatures.first() == Some(&signature)
+                    && tx.message.static_account_keys().first() == Some(authority)
+                    && signature.verify(authority.as_ref(), &tx.message.serialize())
+            })
+            .ok_or(IntentExecutorError::LegacySplitPlanUnavailable(signature))
+    }
+
+    pub(in crate::execution) async fn new_blockhash_after(
+        &self,
+        previous: &Hash,
+    ) -> MagicBlockRpcClientResult<Hash> {
+        Ok(self.rpc_client.get_inner().get_new_latest_blockhash(previous).await?)
+    }
+
     pub(in crate::execution) async fn invalidate_cached_blockhash(&self) {
         self.rpc_client.invalidate_cached_blockhash().await;
     }
