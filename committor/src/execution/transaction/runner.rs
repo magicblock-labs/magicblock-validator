@@ -191,17 +191,22 @@ impl<'a> TransactionExecutor<'a> {
         }
         // Resolve a previously sent transaction before skipping an empty follow-up.
         if let Some(pending) = self.recovered_transaction {
-            let confirmed = resolve_outbox_transaction(
+            match resolve_outbox_transaction(
                 &ctx.intent_client,
                 &pending,
                 &mut self.report.progress.transaction,
                 slot,
             )
-            .await?;
-            self.recovered_transaction = None;
-            if confirmed {
-                return Ok(Ok(pending.signature));
+            .await?
+            {
+                Some(Ok(())) => {
+                    self.recovered_transaction = None;
+                    return Ok(Ok(pending.signature));
+                }
+                Some(Err(err)) => self.recover_outbox_action(pending, err, slot).await?,
+                None => {}
             }
+            self.recovered_transaction = None;
         }
 
         if let Some(commit_signature) = confirmed_commit

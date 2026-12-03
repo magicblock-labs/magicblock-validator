@@ -41,7 +41,7 @@ impl From<MagicBlockRpcClientError> for TransactionExecutionError {
 }
 
 impl TransactionExecutionError {
-    pub(super) fn landed(
+    pub(in crate::execution) fn landed(
         err: TransactionError,
         signature: Signature,
         sent: Option<&TransactionStrategy>,
