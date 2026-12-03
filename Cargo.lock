@@ -3807,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "magicblock-chainsync"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "base64 0.22.1",
  "derive_more",
