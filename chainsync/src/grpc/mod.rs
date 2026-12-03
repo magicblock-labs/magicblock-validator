@@ -78,7 +78,10 @@ pub(super) enum Event {
     /// Canonical DLP request to undelegate a local account, observed at this slot.
     UndelegationRequested { pubkey: Pubkey, slot: u64 },
     /// Accounts undelegated in a successful transaction at this slot.
-    Undelegated { pubkeys: SmallVec<[Pubkey; 1]>, slot: u64 },
+    Undelegated {
+        accounts: SmallVec<[UndelegatedAccount; 1]>,
+        slot: u64,
+    },
     /// This account was included in a sent filter for the given subscription generation.
     /// Reports a local send, not server acknowledgement or proof of gapless coverage.
     Confirmed {
@@ -89,6 +92,13 @@ pub(super) enum Event {
     },
     /// The outer stream attempt ended; Yellowstone's internal reconnect does not emit this.
     Lost(usize),
+}
+
+/// A confirmed undelegation target and any verified wallet and mint seeds from its callback.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct UndelegatedAccount {
+    pub(super) pubkey: Pubkey,
+    pub(super) eata_seeds: Option<[Pubkey; 2]>,
 }
 
 #[expect(

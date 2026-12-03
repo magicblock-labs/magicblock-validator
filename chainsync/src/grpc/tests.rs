@@ -6,6 +6,7 @@ use super::{
 };
 use crate::transport::{Account, DELEGATION_SLOT, UNAVAILABLE, within, yellowstone::Server};
 use delegation_program_api::{
+    consts::EXTERNAL_UNDELEGATE_DISCRIMINATOR,
     discriminator::DlpDiscriminator,
     pda::{
         delegation_record_pda_from_delegated_account,
@@ -15,6 +16,7 @@ use delegation_program_api::{
 };
 use engine::{Engine, testkit::TestEngine};
 use futures::StreamExt;
+use mbv_core::token_programs::{EATA_PROGRAM_ID, derive_eata};
 use solana_account::AccountMode;
 use solana_sdk_ids::sysvar::clock;
 use tokio::{
@@ -408,11 +410,23 @@ async fn plugin_applies_account_and_dlp_filters_and_preserves_clock_after_rebuil
 }
 
 /// Outer/CPI releases require local authority, except timeout rollback; targets deduplicate
-/// and malformed CPI cannot return partial results.
+/// and malformed CPI cannot return partial results. Only matching callback seeds route a projection.
 #[test]
-fn undelegation_targets_deduplicate_outer_and_cpi_without_partial_decode() {
-    let target = Pubkey::new_unique();
+fn undelegation_decoder_validates_targets_and_callback_seeds() {
+    let wallet = Pubkey::new_unique();
+    let mint = Pubkey::new_unique();
+    let target = derive_eata(&wallet, &mint);
     let authority = Pubkey::new_unique();
+    let callback = |wallet: Pubkey| {
+        let seeds = vec![wallet.to_bytes().to_vec(), mint.to_bytes().to_vec()];
+        InnerInstruction {
+            program_id_index: 3,
+            accounts: vec![1],
+            data: [EXTERNAL_UNDELEGATE_DISCRIMINATOR.as_slice(), &borsh::to_vec(&seeds).unwrap()]
+                .concat(),
+            ..Default::default()
+        }
+    };
     let outer = CompiledInstruction {
         program_id_index: 0,
         accounts: vec![2, 1],
@@ -432,6 +446,7 @@ fn undelegation_targets_deduplicate_outer_and_cpi_without_partial_decode() {
                     delegation_program_api::id().to_bytes().to_vec(),
                     target.to_bytes().to_vec(),
                     authority.to_bytes().to_vec(),
+                    EATA_PROGRAM_ID.to_bytes().to_vec(),
                 ],
                 instructions: vec![
                     outer,
@@ -448,7 +463,7 @@ fn undelegation_targets_deduplicate_outer_and_cpi_without_partial_decode() {
         meta: Some(TransactionStatusMeta {
             inner_instructions: vec![InnerInstructions {
                 index: 0,
-                instructions: vec![inner],
+                instructions: vec![inner, callback(wallet)],
             }],
             ..Default::default()
         }),
@@ -456,10 +471,22 @@ fn undelegation_targets_deduplicate_outer_and_cpi_without_partial_decode() {
     };
     assert_eq!(
         undelegated_accounts(&tx, authority).unwrap().as_slice(),
-        &[target]
+        &[UndelegatedAccount {
+            pubkey: target,
+            eata_seeds: Some([wallet, mint])
+        }]
     );
     let foreign = Pubkey::new_unique();
     assert!(undelegated_accounts(&tx, foreign).unwrap().is_empty());
+
+    // Mismatched seeds cannot redirect an authentic release to a different ATA.
+    tx.meta.as_mut().unwrap().inner_instructions[0].instructions[1] = callback(foreign);
+    let without_seeds = [UndelegatedAccount { pubkey: target, eata_seeds: None }];
+    assert_eq!(
+        undelegated_accounts(&tx, authority).unwrap().as_slice(),
+        &without_seeds,
+    );
+    tx.meta.as_mut().unwrap().inner_instructions[0].instructions.pop();
 
     // A timeout rollback has no validator account and must survive the authority filter.
     let inner = &mut tx.meta.as_mut().unwrap().inner_instructions[0].instructions[0];
@@ -467,12 +494,13 @@ fn undelegation_targets_deduplicate_outer_and_cpi_without_partial_decode() {
     inner.data = DlpDiscriminator::UndelegateWithRollbackAfterTimeout.to_vec();
     assert_eq!(
         undelegated_accounts(&tx, foreign).unwrap().as_slice(),
-        &[target]
+        &without_seeds,
     );
     // A valid outer release must not escape when a later CPI cannot be decoded.
-    for (accounts, error) in
-        [(vec![], "missing undelegated account"), (vec![3], "invalid account index")]
-    {
+    for (accounts, error) in [
+        (vec![], "missing undelegated account"),
+        (vec![u8::MAX], "invalid account index"),
+    ] {
         tx.meta.as_mut().unwrap().inner_instructions[0].instructions[0].accounts = accounts;
         assert!(
             matches!(undelegated_accounts(&tx, authority), Err(Error::Protocol(cause)) if cause == error)

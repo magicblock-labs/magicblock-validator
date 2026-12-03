@@ -4195,6 +4195,7 @@ dependencies = [
  "humantime-serde",
  "hyper",
  "hyper-util",
+ "magicblock-core",
  "magicblock-delegation-program-api",
  "magicblock-engine",
  "magicblock-engine-nucleus",

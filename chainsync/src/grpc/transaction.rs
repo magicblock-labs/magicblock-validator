@@ -1,7 +1,9 @@
-use super::{Error, Result, pubkey};
-use delegation_program_api::discriminator::DlpDiscriminator::{
-    self, Undelegate, UndelegateWithRollbackAfterTimeout,
+use super::{Error, Result, UndelegatedAccount, pubkey};
+use delegation_program_api::{
+    consts::EXTERNAL_UNDELEGATE_DISCRIMINATOR,
+    discriminator::DlpDiscriminator::{self, Undelegate, UndelegateWithRollbackAfterTimeout},
 };
+use mbv_core::token_programs::{EATA_PROGRAM_ID, try_derive_eata_address_and_bump};
 use smallvec::SmallVec;
 use solana_pubkey::Pubkey;
 use yellowstone_grpc_proto::prelude::SubscribeUpdateTransactionInfo;
@@ -12,7 +14,7 @@ use yellowstone_grpc_proto::prelude::SubscribeUpdateTransactionInfo;
 pub(super) fn undelegated_accounts(
     tx: &SubscribeUpdateTransactionInfo,
     authority: Pubkey,
-) -> Result<SmallVec<[Pubkey; 1]>> {
+) -> Result<SmallVec<[UndelegatedAccount; 1]>> {
     let meta = tx.meta.as_ref().ok_or(Error::Protocol("missing transaction metadata"))?;
     let transaction =
         tx.transaction.as_ref().ok_or(Error::Protocol("missing transaction message"))?;
@@ -33,19 +35,16 @@ pub(super) fn undelegated_accounts(
         pubkey(bytes)
     };
     let dlp = delegation_program_api::id();
-    // Resolve both instruction kinds against static keys only; lookup-table keys are unsupported.
     let outer = message
         .instructions
         .iter()
         .map(|ix| (ix.program_id_index, &ix.accounts, &ix.data));
-    let inner = meta
-        .inner_instructions
-        .iter()
-        .flat_map(|group| &group.instructions)
-        .map(|ix| (ix.program_id_index, &ix.accounts, &ix.data));
-    let mut undelegated = SmallVec::new();
-    for (program, accounts, data) in outer.chain(inner) {
-        if key(program as usize)? != dlp {
+    let inner = meta.inner_instructions.iter().flat_map(|group| &group.instructions);
+    let mut accounts = SmallVec::<[UndelegatedAccount; 1]>::new();
+    for (program_index, account_indices, data) in
+        outer.chain(inner.clone().map(|ix| (ix.program_id_index, &ix.accounts, &ix.data)))
+    {
+        if key(program_index as usize)? != dlp {
             continue;
         }
         // DLP dispatches on the first discriminator byte and ignores the remaining bytes.
@@ -53,7 +52,7 @@ pub(super) fn undelegated_accounts(
         let Ok(discriminator) = DlpDiscriminator::try_from(tag) else { continue };
         // Resolve instruction-account positions through the transaction's static key indices.
         let account = |position, missing| {
-            let index = *accounts.get(position).ok_or(Error::Protocol(missing))?;
+            let index = *account_indices.get(position).ok_or(Error::Protocol(missing))?;
             key(usize::from(index))
         };
         let position = match discriminator {
@@ -68,9 +67,45 @@ pub(super) fn undelegated_accounts(
             UndelegateWithRollbackAfterTimeout => 0,
             _ => continue,
         };
-        undelegated.push(account(position, "missing undelegated account")?);
+        let pubkey = account(position, "missing undelegated account")?;
+        accounts.push(UndelegatedAccount { pubkey, eata_seeds: None });
     }
-    undelegated.sort_unstable();
-    undelegated.dedup();
-    Ok(undelegated)
+    accounts.sort_unstable_by_key(|account| account.pubkey);
+    accounts.dedup_by_key(|account| account.pubkey);
+    if accounts.is_empty() {
+        return Ok(accounts);
+    }
+
+    // A callback can supply identity only for a release already accepted above.
+    // Its seeds must derive that exact PDA, so no instruction nesting match is needed.
+    for ix in inner {
+        let Some(seeds) = ix.data.strip_prefix(&EXTERNAL_UNDELEGATE_DISCRIMINATOR) else {
+            continue;
+        };
+        if key(ix.program_id_index as usize)? != EATA_PROGRAM_ID {
+            continue;
+        }
+        let Some(&target) = ix.accounts.first() else { continue };
+        let Ok(eata) = key(usize::from(target)) else { continue };
+        let Ok(index) = accounts.binary_search_by_key(&eata, |account| account.pubkey) else {
+            continue;
+        };
+        if let Some(seeds) = callback_eata_seeds(eata, seeds) {
+            accounts[index].eata_seeds = Some(seeds);
+        }
+    }
+    Ok(accounts)
+}
+
+fn callback_eata_seeds(eata: Pubkey, seeds: &[u8]) -> Option<[Pubkey; 2]> {
+    // Decode the Borsh seed vector as exactly two 32-byte seeds, without allocating.
+    let (2, 32, wallet, 32, mint) =
+        borsh::from_slice::<(u32, u32, [u8; 32], u32, [u8; 32])>(seeds).ok()?
+    else {
+        return None;
+    };
+    let wallet = Pubkey::new_from_array(wallet);
+    let mint = Pubkey::new_from_array(mint);
+    let (derived, _) = try_derive_eata_address_and_bump(&wallet, &mint)?;
+    (derived == eata).then_some([wallet, mint])
 }

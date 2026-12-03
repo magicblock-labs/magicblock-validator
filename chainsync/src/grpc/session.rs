@@ -234,9 +234,9 @@ impl Session {
     async fn transaction(&mut self, update: SubscribeUpdateTransaction) -> Result<()> {
         self.matcher.set_slot(update.slot);
         let transaction = update.transaction.ok_or(Error::Protocol("missing transaction"))?;
-        let pubkeys = transaction::undelegated_accounts(&transaction, self.authority)?;
-        if !pubkeys.is_empty() {
-            let event = Event::Undelegated { pubkeys, slot: update.slot };
+        let accounts = transaction::undelegated_accounts(&transaction, self.authority)?;
+        if !accounts.is_empty() {
+            let event = Event::Undelegated { accounts, slot: update.slot };
             self.send(event).await;
         }
         Ok(())
