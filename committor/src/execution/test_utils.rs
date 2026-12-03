@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use engine::{Engine, testkit::TestEngine};
 use mbv_core::{
     intent::{BaseAction, BaseActionCallback, ProgramArgs},
-    traits::{ActionResult, ActionsCallbackScheduler, CallbackScheduleError},
+    traits::{ActionsCallbackScheduler, CallbackSubmission, RecordedCallbacks},
 };
 use program::{
     SentCommit,
@@ -25,6 +25,7 @@ use solana_rpc_client_api::{
 };
 use solana_signature::Signature;
 use solana_signer::Signer;
+use tokio::sync::Semaphore;
 
 use crate::{
     execution::{
@@ -35,6 +36,7 @@ use crate::{
             delivery_preparator::{BufferExecutionError, DeliveryPreparatorResult},
             error::{PreparatorResult, TransactionPreparatorError},
         },
+        worker::ExecutorSlot,
     },
     shared::{
         account_state::RpcTaskInfoProvider,
@@ -48,6 +50,11 @@ use crate::{
 
 pub(super) const ACCOUNT: Pubkey = Pubkey::new_from_array([7; 32]);
 pub(super) const RESERVED_ALT_KEY: Pubkey = Pubkey::new_from_array([9; 32]);
+
+pub(super) fn executor_slot() -> ExecutorSlot {
+    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    ExecutorSlot::new(permit, Arc::default(), Default::default())
+}
 
 pub(super) fn send_transaction_error(message: &str) -> MagicBlockRpcClientError {
     MagicBlockRpcClientError::SendTransaction(Box::new(RpcClientError {
@@ -90,12 +97,13 @@ pub(super) struct RecordingOutbox {
 
 #[async_trait]
 impl OutboxClient for RecordingOutbox {
-    async fn set_intent_execution_stage(
+    async fn update_outbox_intent(
         &self,
         _: u64,
-        stage: ExecutionStage,
-        nonces: Vec<(Pubkey, u64)>,
+        stage: Option<(ExecutionStage, Vec<(Pubkey, u64)>)>,
+        _: program::outbox::OutboxChanges,
     ) -> Result<(), crate::shared::outbox::outbox_client::InternalOutboxClientError> {
+        let Some((stage, nonces)) = stage else { return Ok(()) };
         let mut stages = self.stages.lock().unwrap();
         if let Some(previous) = stages.last() {
             previous.clone().apply_stage_transition(stage.clone()).unwrap();
@@ -134,14 +142,6 @@ impl OutboxClient for RecordingOutbox {
         crate::shared::outbox::outbox_client::InternalOutboxClientError,
     > {
         Ok(None)
-    }
-
-    async fn remove_action_callbacks(
-        &self,
-        _: u64,
-        _: Vec<u64>,
-    ) -> Result<(), crate::shared::outbox::outbox_client::InternalOutboxClientError> {
-        Ok(())
     }
 }
 
@@ -219,29 +219,31 @@ impl TransactionPreparator for RecordingPreparator {
     }
 }
 
-type CallbackResults = Vec<(Option<Signature>, ActionResult, Pubkey)>;
+type CallbackResults = Vec<(Option<Signature>, Result<(), String>, Pubkey)>;
 
 #[derive(Clone, Default)]
 pub(super) struct Callbacks(pub Arc<Mutex<CallbackResults>>);
 
 impl ActionsCallbackScheduler for Callbacks {
-    fn schedule(
-        &self,
-        callbacks: Vec<BaseActionCallback>,
-        signature: Option<Signature>,
-        result: ActionResult,
-    ) -> Vec<Result<Signature, CallbackScheduleError>> {
-        callbacks
-            .into_iter()
-            .map(|callback| {
-                self.0.lock().unwrap().push((
-                    signature,
-                    result.clone(),
+    fn submit<'a>(
+        &'a self,
+        _: u64,
+        records: &'a [RecordedCallbacks],
+        _: bool,
+    ) -> CallbackSubmission<'a> {
+        let mut calls = self.0.lock().unwrap();
+        let mut results = Vec::new();
+        for record in records {
+            for callback in &record.callbacks {
+                calls.push((
+                    record.batch.base_signature,
+                    record.batch.error.clone().map_or(Ok(()), Err),
                     callback.destination_program,
                 ));
-                Ok(Signature::new_unique())
-            })
-            .collect()
+                results.push(Ok(Signature::new_unique()));
+            }
+        }
+        Box::pin(std::future::ready(results))
     }
 }
 

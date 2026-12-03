@@ -1,16 +1,12 @@
 use std::ops::ControlFlow;
 
 use mbv_core::traits::ActionError;
-use solana_signer::Signer;
 use tracing::error;
 
 use crate::{
     execution::{
         error::{IntentExecutorError, IntentExecutorResult},
-        transaction::{
-            error::TransactionExecutionError,
-            utils::{handle_actions_result, handle_undelegation_error},
-        },
+        transaction::{error::TransactionExecutionError, utils::handle_actions_result},
     },
     shared::tasks::Task,
 };
@@ -31,8 +27,7 @@ impl super::runner::TransactionExecutor<'_> {
 
         match err {
             TransactionExecutionError::ActionsError(err, signature) => handle_actions_result(
-                &self.ctx.signer().pubkey(),
-                self.ctx.actions_callback_executor.as_ref(),
+                self.ctx,
                 self.report,
                 &mut self.current,
                 *signature,
@@ -55,23 +50,6 @@ impl super::runner::TransactionExecutor<'_> {
                     .await
                     .map_err(IntentExecutorError::FailedPreparation)?
                     .map_err(IntentExecutorError::FailedExecution)?;
-            }
-            TransactionExecutionError::UndelegationError(_, _)
-                if self.current.tasks.iter().any(|task| matches!(task, Task::Undelegate(_))) =>
-            {
-                // Report only discarded actions; retained actions still need to execute.
-                let (action_ids, callbacks) =
-                    handle_undelegation_error(&self.ctx.signer().pubkey(), &mut self.current);
-                if !callbacks.is_empty() {
-                    self.report.unrecorded_callbacks.extend(action_ids);
-                    self.report.add_callback_report(
-                        self.ctx.actions_callback_executor.as_ref().schedule(
-                            callbacks,
-                            err.signature(),
-                            Err(ActionError::from(err)),
-                        ),
-                    );
-                }
             }
             _ => return Ok(ControlFlow::Break(())),
         };

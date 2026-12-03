@@ -2,6 +2,7 @@ pub(crate) mod cleanup;
 pub(crate) mod client;
 pub(crate) mod error;
 pub(crate) mod intent;
+mod legacy_split;
 pub(crate) mod progress;
 pub(crate) mod transaction;
 pub(crate) mod utils;
@@ -12,15 +13,20 @@ mod test_utils;
 use std::sync::Arc;
 
 use engine::Engine;
-use mbv_core::traits::CallbackScheduleError;
+use mbv_core::{
+    intent::BaseActionCallback,
+    traits::{ActionResult, CallbackScheduleError, RecordedCallbacks},
+};
 use metrics::metrics;
 use nucleus::ledger::Block;
+use program::outbox::{CallbackBatch, ExecutionStage, MAX_RECORDED_REPAIRS, OutboxChanges};
 use progress::{ExecutionProgress, TransactionProgress};
-use rpc_client::utils::decide_rpc_error_flow;
 use solana_keypair::Keypair;
+use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use tokio::sync::{mpsc, watch};
 use transaction::error::TransactionExecutionError;
+use worker::ExecutorSlot;
 
 use crate::{
     execution::{
@@ -105,39 +111,18 @@ pub(crate) struct IntentExecutionResult {
 }
 
 impl IntentExecutionResult {
-    /// Whether a failed execution is safe to retry with a fresh attempt.
-    ///
-    /// Never retries once action callbacks have reported (a retry would
-    /// double-report the outcome). A failed follow-up after a confirmed commit
-    /// resumes from the outbox without resending the commit or the callbacks
-    /// recorded there, so only unrecorded callbacks block the retry;
-    /// otherwise only plausibly transient errors retry. Commit tasks give
-    /// on-chain dedup (commit nonce) to re-executed sends; action-only intents
-    /// (`has_dedup_guard == false`) have no such guard and can double-execute
-    /// if their transaction landed unobserved, so they only retry pre-send
-    /// failures. A failed lookup of a submitted signature also retries: the
-    /// fresh attempt resolves that same signature from the outbox before it
-    /// sends anything.
     pub(crate) fn is_retriable(&self, has_dedup_guard: bool) -> bool {
         let Err(err) = &self.inner else { return false };
-        if self.progress.confirmed_commit.is_some() {
-            return !self.callbacks_reported;
+        if matches!(err, IntentExecutorError::LegacySplitPlanUnavailable(_)) {
+            return false;
         }
-        if self.callbacks_reported
-            || !(self.is_unresolved() || self.progress.can_retry())
-            || !err.is_transient()
-        {
+        if self.progress.confirmed_commit.is_some() {
+            return true;
+        }
+        if self.callbacks_reported || !self.progress.can_retry() || !err.is_transient() {
             return false;
         }
         has_dedup_guard || !matches!(err, IntentExecutorError::FailedExecution(_))
-    }
-
-    pub(crate) fn is_unresolved(&self) -> bool {
-        matches!(
-            &self.inner,
-            Err(IntentExecutorError::GetPendingSignatureStatusError(err))
-                if decide_rpc_error_flow(err).is_continue()
-        )
     }
 
     pub(crate) fn is_ok(&self) -> bool {
@@ -150,52 +135,65 @@ pub(crate) struct IntentExecutionReport {
     pub progress: ExecutionProgress,
     /// Resource ownership from each preparation attempt, including failed attempts.
     cleanup: Vec<CleanupResources>,
-    /// Errors we patched trying to recover intent
-    patched_errors: Vec<TransactionExecutionError>,
-    /// Report of scheduled callbacks
-    callbacks_report: Vec<Result<Signature, CallbackScheduleError>>,
-    unrecorded_callbacks: Vec<u64>,
+    patched_errors: Vec<String>,
+    callback_results: Vec<Result<Signature, CallbackScheduleError>>,
+    pending_callbacks: Vec<RecordedCallbacks>,
+    changes: OutboxChanges,
 }
 
 impl IntentExecutionReport {
     pub(crate) fn add_patched_error(&mut self, value: TransactionExecutionError) {
-        self.patched_errors.push(value);
-    }
-
-    pub(crate) fn patched_errors(&self) -> &[TransactionExecutionError] {
-        &self.patched_errors
-    }
-
-    pub(crate) fn callbacks_report(&self) -> &[Result<Signature, CallbackScheduleError>] {
-        &self.callbacks_report
-    }
-
-    pub(crate) fn callbacks_reported(&self) -> bool {
-        if self.progress.confirmed_commit.is_some() {
-            !self.unrecorded_callbacks.is_empty()
-        } else {
-            !self.callbacks_report.is_empty()
+        let message = value.to_string();
+        if self.patched_errors.len() + self.changes.patched_errors.len() < MAX_RECORDED_REPAIRS
+            && !self.patched_errors.contains(&message)
+            && !self.changes.patched_errors.contains(&message)
+        {
+            self.changes.patched_errors.push(message);
         }
     }
 
-    pub(crate) fn add_callback_report(
+    fn record_callbacks(
         &mut self,
-        values: impl IntoIterator<Item = Result<Signature, CallbackScheduleError>>,
+        ctx: &ExecutionContext,
+        callbacks: Vec<(u64, BaseActionCallback)>,
+        base_signature: Option<Signature>,
+        result: ActionResult,
     ) {
-        self.callbacks_report.extend(values);
+        if callbacks.is_empty() {
+            return;
+        }
+        let (action_ids, callbacks) = callbacks.into_iter().unzip();
+        let batch = CallbackBatch {
+            action_ids,
+            blockhash: ctx.engine.blockhash(),
+            base_signature,
+            error: result.err().map(|err| err.to_string()),
+        };
+        self.pending_callbacks.push(RecordedCallbacks { batch, callbacks });
     }
 
-    pub(crate) async fn record_callbacks(
+    pub(crate) async fn update_outbox(
         &mut self,
         intent_id: u64,
-        outbox_client: &dyn crate::shared::outbox::OutboxClient,
+        ctx: &ExecutionContext,
+        stage: Option<(ExecutionStage, Vec<(Pubkey, u64)>)>,
     ) -> IntentExecutorResult<()> {
-        if !self.unrecorded_callbacks.is_empty() {
-            outbox_client
-                .remove_action_callbacks(intent_id, self.unrecorded_callbacks.clone())
-                .await?;
-            self.unrecorded_callbacks.clear();
+        self.changes.callbacks =
+            self.pending_callbacks.iter().map(|record| record.batch.clone()).collect();
+        if self.changes.is_empty() && stage.is_none() {
+            return Ok(());
         }
+        ctx.outbox_client
+            .update_outbox_intent(intent_id, stage, self.changes.clone())
+            .await?;
+        let results = ctx
+            .actions_callback_executor
+            .submit(intent_id, &self.pending_callbacks, false)
+            .await;
+        self.callback_results.extend(results);
+        self.pending_callbacks.clear();
+        self.patched_errors.append(&mut self.changes.patched_errors);
+        self.changes = OutboxChanges::default();
         Ok(())
     }
 }
@@ -205,12 +203,13 @@ pub(crate) trait IntentRunner: Send + Sync {
     async fn execute(
         self: Arc<Self>,
         intent: &program::outbox_intent_bundles::OutboxIntentBundle,
+        slot: &mut ExecutorSlot,
     ) -> IntentExecutionResult;
     async fn reconcile_intent(
         &self,
         intent: &program::outbox_intent_bundles::OutboxIntentBundle,
-    ) -> program::outbox_intent_bundles::OutboxIntentBundle {
-        intent.clone()
+    ) -> IntentExecutorResult<program::outbox_intent_bundles::OutboxIntentBundle> {
+        Ok(intent.clone())
     }
 }
 
@@ -219,8 +218,11 @@ impl IntentRunner for ExecutionContext {
     async fn execute(
         self: Arc<Self>,
         intent: &program::outbox_intent_bundles::OutboxIntentBundle,
+        slot: &mut ExecutorSlot,
     ) -> IntentExecutionResult {
-        let (result, resources) = self.execute_intent(&intent.inner, intent.status()).await;
+        let (result, resources) = self
+            .execute_recorded_intent(&intent.inner, intent.status(), &intent.recovery, slot)
+            .await;
         let close_buffers = result.is_ok();
         let output = result.inner.as_ref().ok().copied();
         let ctx = self.clone();
@@ -245,15 +247,13 @@ impl IntentRunner for ExecutionContext {
     async fn reconcile_intent(
         &self,
         intent: &program::outbox_intent_bundles::OutboxIntentBundle,
-    ) -> program::outbox_intent_bundles::OutboxIntentBundle {
-        match self.outbox_client.fetch_outbox_intent(intent.intent_id).await {
-            Ok(Some(bundle)) => bundle,
-            Ok(None) => intent.clone(),
-            Err(err) => {
-                tracing::warn!(intent_id = intent.intent_id, error = ?err, "Failed to reconcile outbox intent before retry");
-                intent.clone()
-            }
-        }
+    ) -> IntentExecutorResult<program::outbox_intent_bundles::OutboxIntentBundle> {
+        self.outbox_client.fetch_outbox_intent(intent.intent_id).await?.ok_or_else(|| {
+            crate::shared::outbox::outbox_client::InternalOutboxClientError::MissingIntent(
+                intent.intent_id,
+            )
+            .into()
+        })
     }
 }
 

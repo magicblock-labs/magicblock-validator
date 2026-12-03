@@ -102,7 +102,13 @@ async fn intent_execution_preserves_recovery_and_completion() {
         ),
         (&committing, Expired, None, split_tasks, CommitAndUndelegate),
         (&following, Confirmed, None, &[], CommitAndUndelegate),
-        (&following, Rejected, None, &[], CommitAndUndelegate),
+        (
+            &following,
+            Rejected,
+            None,
+            follow_up_tasks,
+            CommitAndUndelegate,
+        ),
         (&combined, Unavailable, None, &[], CommitAndUndelegate),
         (
             &accepted,
@@ -145,8 +151,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
             let statuses = match resolution {
                 Confirmed => vec![],
                 Rejected => vec![
-                    r#"[{"slot":1,"confirmations":null,"err":"AccountNotFound","status":{"Err":"AccountNotFound"},"confirmationStatus":"finalized"}]"#;
-                    2
+                    r#"[{"slot":1,"confirmations":null,"err":"AccountNotFound","status":{"Err":"AccountNotFound"},"confirmationStatus":"finalized"}]"#,
                 ],
                 Expired => vec!["[null]"],
                 Unavailable => vec!["[]"; 5],
@@ -204,8 +209,10 @@ async fn intent_execution_preserves_recovery_and_completion() {
         ctx.outbox_client = outbox.clone();
         ctx.actions_timeout_slots = TIMEOUT_SLOTS;
         ctx.current_slot.send_replace(CURRENT_SLOT);
-        let (result, cleanup) = ctx.execute_intent(&intent, status).await;
-        let succeeds = failure == None && resolution != Unavailable && resolution != Rejected;
+        let (result, cleanup) = ctx
+            .execute_recorded_intent(&intent, status, &Default::default(), &mut executor_slot())
+            .await;
+        let succeeds = failure == None && resolution != Unavailable;
         assert_eq!(
             result.is_ok(),
             succeeds,
@@ -231,10 +238,6 @@ async fn intent_execution_preserves_recovery_and_completion() {
             )),
             None if resolution == Unavailable => assert!(matches!(result.inner,
                 Err(IntentExecutorError::PendingSignatureResolutionError(sig)) if sig == pending.signature)),
-            None if resolution == Rejected => assert!(matches!(
-                result.inner,
-                Err(IntentExecutorError::FailedExecution(_))
-            )),
             None => match result.inner.as_ref().unwrap().confirmed_commit {
                 Option::None => {
                     assert!(status == &accepted || status == &combined);
@@ -284,7 +287,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
         match base.actions_callback_executor.0.lock().unwrap().as_slice() {
             [] => assert!(!actions_only),
             [(_, Ok(()), _)] => assert!(actions_only && status == &accepted),
-            [(_, Err(ActionError::TimeoutError), _)] => {
+            [(_, Err(error), _)] if error == &ActionError::TimeoutError.to_string() => {
                 assert!(actions_only && status != &accepted)
             }
             other => panic!("unexpected callbacks: {other:?}"),
@@ -310,7 +313,6 @@ async fn intent_execution_preserves_recovery_and_completion() {
                     failure != PreparationFailure
                         && failure != CommitRejected
                         && resolution != Unavailable
-                        && resolution != Rejected
                 )
             );
             if let Some(sent) = reports.first() {

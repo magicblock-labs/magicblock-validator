@@ -1,9 +1,9 @@
 use crate::{
     execution::{
-        ExecutionOutput, IntentExecutionReport,
+        ExecutionContext, ExecutionOutput, IntentExecutionReport,
         error::{IntentExecutorError, IntentExecutorResult},
     },
-    shared::outbox::{OutboxClient, ScheduledBaseIntentMeta},
+    shared::outbox::ScheduledBaseIntentMeta,
 };
 
 /// Reports terminal intent execution outcomes. The `ScheduledCommitSent`
@@ -15,29 +15,37 @@ pub(in crate::execution) async fn report_and_close_intent(
     result: IntentExecutorResult<ExecutionOutput>,
     meta: ScheduledBaseIntentMeta,
     execution_report: &mut IntentExecutionReport,
-    outbox_client: &dyn OutboxClient,
+    ctx: &ExecutionContext,
 ) -> IntentExecutorResult<ExecutionOutput> {
     // An unsettled reservation cannot be discarded: later IDs depend on it. A
     // confirmed commit still owes its follow-up. Retain the outbox for recovery
     // even when the delivery error is permanent.
+    if matches!(
+        result,
+        Err(IntentExecutorError::Shutdown | IntentExecutorError::OutboxClientError(_))
+    ) {
+        return result;
+    }
+    execution_report.update_outbox(meta.id, ctx, None).await?;
     if let Err(err) = &result
         && (!is_terminal_execution_error(err) || !meta.included_pubkeys.is_empty())
     {
-        execution_report.record_callbacks(meta.id, outbox_client).await?;
         return result;
     }
 
     let payload = crate::execution::report::build_sent_commit(meta, &result, execution_report);
-    outbox_client.notify_commit_sent(payload).await?;
+    ctx.outbox_client.notify_commit_sent(payload).await?;
 
     result
 }
 
 fn is_terminal_execution_error(err: &IntentExecutorError) -> bool {
     match err {
-        IntentExecutorError::OutboxClientError(_)
+        IntentExecutorError::Shutdown
+        | IntentExecutorError::OutboxClientError(_)
         | IntentExecutorError::GetPendingSignatureStatusError(_)
         | IntentExecutorError::PendingSignatureResolutionError(_)
+        | IntentExecutorError::LegacySplitPlanUnavailable(_)
         | IntentExecutorError::FailedPreparation(_)
         | IntentExecutorError::SchedulerError(_)
         | IntentExecutorError::PoisonedIntentError => false,

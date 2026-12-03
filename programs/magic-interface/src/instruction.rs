@@ -438,6 +438,11 @@ pub enum CallbackInstruction {
     /// | `1` | Callback signer PDA | - |
     /// | `2..n` | Accounts required by the embedded instructions | - |
     ExecuteCallback { instruction: Instruction },
+    ExecuteIntentCallback {
+        intent_id: u64,
+        action_id: u64,
+        instruction: Instruction,
+    },
 }
 
 /// Instructions for the Magic account builtin program: creates,
@@ -520,6 +525,12 @@ pub enum OutboxIntentInstruction {
     RemoveActionCallbacks {
         intent_id: u64,
         action_ids: Vec<u64>,
+    },
+
+    UpdateOutboxIntent {
+        intent_id: u64,
+        stage: Option<(ExecutionStage, Vec<(Pubkey, u64)>)>,
+        changes: crate::outbox::OutboxChanges,
     },
 }
 

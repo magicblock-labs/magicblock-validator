@@ -13,8 +13,8 @@
 
 Stage `magicblock-validator`, `magicblock-verifier`, and `magicblock` from the
 [Validator v2.0.6 release](https://github.com/magicblock-labs/magicblock-validator/releases/tag/v2.0.6).
-For a fresh V1 cutover, build **adb-migrator 1.11.0** from its release tag with
-[`cargo build --release --locked`](https://github.com/magicblock-labs/adb-migrator/blob/1.11.0/README.md#2-build-and-configure).
+For a fresh V1 cutover, build **adb-migrator 1.12.0** from its release tag with
+[`cargo build --release --locked`](https://github.com/magicblock-labs/adb-migrator/blob/1.12.0/README.md#2-build-and-configure).
 If V2 has already started on the migrated AccountsDB and needs a fix, see
 [Repair an already-migrated node](#repair-an-already-migrated-node)
 instead of rerunning the migration.
@@ -290,7 +290,7 @@ databases, and their WAL/SHM files from the same stop.
 Substitute deployment paths and the base-chain RPC URL:
 
 ```sh
-MIGRATOR=/opt/adb-migrator/1.11.0/adb-migrator
+MIGRATOR=/opt/adb-migrator/1.12.0/adb-migrator
 SOURCE=/srv/magicblock-v1-copy/ledger
 DESTINATION=/srv/magicblock-v2/accountsdb/migrated
 BASE_RPC_URL=https://your-base-chain-rpc.example
@@ -314,9 +314,13 @@ confirmed state with up to 16 concurrent requests.
 One invocation checks the inputs, writes and verifies a staging database, and
 publishes it only after verification. There is no `--dry-run`; rehearse with a
 disposable copy and a fresh destination. Unresolved settlement work blocks
-publication. Review the [migration report and rules](https://github.com/magicblock-labs/adb-migrator/blob/1.11.0/README.md#3-migrate-and-verify),
+publication. Review the [migration report and rules](https://github.com/magicblock-labs/adb-migrator/blob/1.12.0/README.md#3-migrate-and-verify),
 especially omitted accounts or committor rows and stale staged commits. The
 migrator reports stale staged commits without clearing them on the base chain.
+If `Noncanonical ATA images omitted` is nonzero, check the retained ATA,
+omitted ATA, and settlement key in `migration.log`. The migrator uses confirmed
+base state to select the ATA for the mint's owning token program. Unresolved
+collisions stop publication. Keep the cold source intact when investigating.
 
 Require exit status `0`, `Outcome: ✅ Passed`, and matching `Migration digest`
 and `Verified digest` in the same report before starting V2.
@@ -331,7 +335,7 @@ Magic accounts. No separate scheduler migration is needed. Recovery rules:
 - Future task delays are preserved, with at least two destination slots before
   execution and no offline catch-up.
 
-See the [migrator's recovery rules](https://github.com/magicblock-labs/adb-migrator/blob/1.11.0/README.md#recovery-behavior)
+See the [migrator's recovery rules](https://github.com/magicblock-labs/adb-migrator/blob/1.12.0/README.md#recovery-behavior)
 for reconciliation and sequence handling.
 
 ### 3. Link the legacy ledger and start V2
@@ -501,7 +505,7 @@ the verifier cutover.
 
 ## References
 
-- [Fresh migration: adb-migrator 1.11.0](https://github.com/magicblock-labs/adb-migrator/blob/1.11.0/README.md) · [Repair only: adb-migrator 2.2.0](https://github.com/magicblock-labs/adb-migrator/blob/2.2.0/README.md)
+- [Fresh migration: adb-migrator 1.12.0](https://github.com/magicblock-labs/adb-migrator/blob/1.12.0/README.md) · [Repair only: adb-migrator 2.2.0](https://github.com/magicblock-labs/adb-migrator/blob/2.2.0/README.md)
 - [Hydra cranker deployment](https://github.com/magicblock-labs/magicblock-validator/issues/1815)
 - [Yellowstone MBV 2.0 source](https://github.com/magicblock-labs/yellowstone-grpc/tree/6637fa5c88051f835776f04bd9a7fde49bfdf833) · [Plugin guide](https://github.com/magicblock-labs/yellowstone-grpc/blob/6637fa5c88051f835776f04bd9a7fde49bfdf833/yellowstone-grpc-geyser/README.md) · [Sample config](https://github.com/magicblock-labs/yellowstone-grpc/blob/6637fa5c88051f835776f04bd9a7fde49bfdf833/yellowstone-grpc-geyser/config.json)
 - [v42 calculator](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.4/programs/v42-calculator-program/README.md) · [Runtime program persistence](../runtime/README.md)

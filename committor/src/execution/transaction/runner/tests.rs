@@ -122,7 +122,8 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
             let slot = ctx.engine.blocks().current_slot();
             let (blocks, receiver) = mpsc::channel(1);
             let mut slots = pin!(ctx.track_slots(receiver));
-            let mut execution = pin!(runner.execute(slot + 2));
+            let mut permit = executor_slot();
+            let mut execution = pin!(runner.execute(&mut permit, slot + 2));
             for completed in slot..=slot + 1 {
                 assert!(poll!(execution.as_mut()).is_pending());
                 assert!(ctx.actions_callback_executor.0.lock().unwrap().is_empty());
@@ -135,7 +136,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
             assert!(
                 matches!(
                     callbacks.as_slice(),
-                    [(None, Err(ActionError::TimeoutError), _)]
+                    [(None, Err(error), _)] if error == &ActionError::TimeoutError.to_string()
                 ),
                 "{phase}, pending={has_pending_transaction}"
             );
@@ -192,7 +193,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
         commit_signature,
         strategy(vec![]),
     )
-    .execute(u64::MAX)
+    .execute(&mut executor_slot(), u64::MAX)
     .await;
     assert!(result.is_ok());
     assert!(ctx.transaction_preparator.prepared.lock().unwrap().is_empty());
@@ -220,7 +221,7 @@ async fn timeout_keeps_attempts_already_spent_on_current_transaction() {
         &[ACCOUNT],
         strategy(vec![commit(), action()]).into(),
     );
-    runner.current_attempt = 8;
+    runner.current_attempt = 9;
     let slot = ctx.engine.blocks().current_slot();
     let (blocks, receiver) = mpsc::channel(1);
     drop(blocks);
@@ -230,9 +231,10 @@ async fn timeout_keeps_attempts_already_spent_on_current_transaction() {
         executor.test_engine.advance(1).await;
     };
     tokio::join!(advance, async {
+        let mut permit = executor_slot();
         tokio::select! {
             result = ctx.track_slots(receiver) => panic!("slot tracker stopped: {result:?}"),
-            result = runner.execute_with_timeout(slot + 1) => result.unwrap().unwrap(),
+            result = runner.execute_with_timeout(&mut permit, slot + 1) => result.unwrap().unwrap(),
         }
     });
     assert_eq!(*ctx.current_slot.borrow(), slot + 1);
@@ -262,7 +264,7 @@ async fn recovery_preserves_progress_and_resources() {
             &[ACCOUNT],
             split(vec![undelegate(), action()]),
         )
-        .execute(u64::MAX)
+        .execute(&mut executor_slot(), u64::MAX)
         .await;
         if error.is_some() {
             assert!(
@@ -322,30 +324,31 @@ async fn recovery_preserves_progress_and_resources() {
         );
     }
 
-    // Rejected actions and undelegations can leave commits or follow-up work.
+    // Rejected actions can leave commits or follow-up work. A rejected
+    // undelegation splits a combined transaction and otherwise stays outstanding.
     // Action-only intents must fail without sending a replacement transaction.
     let failed = &[(0, false)][..];
     for (tasks, confirmed, failed_task, succeeds, remaining, expected_callbacks) in [
-        (vec![commit(), action()], false, 1, true, Some(1), failed),
-        (vec![action()], false, 0, false, None, failed),
-        (vec![undelegate(), action()], true, 1, true, Some(1), failed),
-        (vec![action()], true, 0, true, None, failed),
+        (vec![commit(), action()], false, 1, true, &[1][..], failed),
+        (vec![action()], false, 0, false, &[], failed),
+        (vec![undelegate(), action()], true, 1, true, &[1], failed),
+        (vec![action()], true, 0, true, &[], failed),
         (
             vec![commit(), undelegate(), action()],
             false,
             1,
             true,
-            Some(1),
-            failed,
+            &[2, 1],
+            &[(0, true)],
         ),
-        (vec![undelegate(), action()], true, 0, false, None, failed),
+        (vec![undelegate(), action()], true, 0, false, &[], failed),
         (
-            vec![commit(), action(), undelegate(), action()],
-            false,
-            2,
+            vec![action(), undelegate(), action()],
             true,
-            Some(2),
-            &[(1, false), (0, true)],
+            1,
+            false,
+            &[],
+            &[(0, false), (1, false)],
         ),
     ] {
         let callback_destinations: Vec<_> = tasks
@@ -357,7 +360,6 @@ async fn recovery_preserves_progress_and_resources() {
                 _ => None,
             })
             .collect();
-        let undelegation_failed = matches!(tasks[failed_task], Task::Undelegate(_));
         let instruction = TransactionUtils::COMPUTE_BUDGET_INSTRUCTION_COUNT as usize + failed_task;
         let error = format!(r#"{{"InstructionError":[{instruction},{{"Custom":1}}]}}"#);
         let mut ctx = executor(vec![], Some(&error)).await;
@@ -382,46 +384,42 @@ async fn recovery_preserves_progress_and_resources() {
                 strategy.into(),
             )
         };
-        let result = runner.execute(u64::MAX).await;
+        let result = runner.execute(&mut executor_slot(), u64::MAX).await;
+        report.update_outbox(42, &ctx, None).await.unwrap();
         assert_eq!(
             result.is_ok(),
             succeeds,
             "confirmed={confirmed}, task={failed_task}: {result:?}"
         );
-        assert_eq!(
-            report.progress.confirmed_commit,
-            confirmed.then_some(earlier_commit)
-        );
+        if confirmed {
+            assert_eq!(report.progress.confirmed_commit, Some(earlier_commit));
+        } else {
+            assert_eq!(
+                report.progress.confirmed_commit.is_some(),
+                remaining.len() > 1
+            );
+        }
         {
             let callbacks = ctx.actions_callback_executor.0.lock().unwrap();
             assert_eq!(callbacks.len(), expected_callbacks.len());
-            for ((signature, result, destination), &(index, succeeds)) in
+            for ((_, result, destination), &(index, succeeds)) in
                 callbacks.iter().zip(expected_callbacks)
             {
                 assert_eq!(*destination, callback_destinations[index]);
                 assert_eq!(result.is_ok(), succeeds);
-                if undelegation_failed && !succeeds {
-                    assert!(matches!(result, Err(ActionError::IntentFailedError(_))));
-                    assert_eq!(
-                        *signature,
-                        Some(
-                            ctx.outbox_client.stages.lock().unwrap()[0]
-                                .pending_transaction()
-                                .signature
-                        )
-                    );
-                }
             }
         }
         {
             let prepared = ctx.transaction_preparator.prepared.lock().unwrap();
-            assert_eq!(prepared.len(), 1 + usize::from(remaining.is_some()));
-            if let Some(remaining) = remaining {
-                assert_eq!(prepared[1].len(), remaining);
+            assert_eq!(prepared.len(), 1 + remaining.len());
+            for (tasks, &remaining) in prepared[1..].iter().zip(remaining) {
+                assert_eq!(tasks.len(), remaining);
+            }
+            if let Some(tasks) = prepared.get(1) {
                 if confirmed {
-                    assert!(matches!(prepared[1][0], Task::Undelegate(_)));
+                    assert!(matches!(tasks[0], Task::Undelegate(_)));
                 } else {
-                    assert!(matches!(prepared[1][0], Task::CommitFinalize(_)));
+                    assert!(matches!(tasks[0], Task::CommitFinalize(_)));
                 }
             }
             assert_eq!(report.cleanup.len(), prepared.len());

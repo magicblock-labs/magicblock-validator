@@ -1,26 +1,36 @@
-use std::fmt;
+use std::{fmt, future::Future, pin::Pin};
 
+use magic_program_api::outbox::CallbackBatch;
+use serde::{Deserialize, Serialize};
 use solana_signature::Signature;
 use solana_transaction_error::TransactionError;
+use wincode::{SchemaRead, SchemaWrite};
 
 use crate::intent::BaseActionCallback;
 
-/// Interface for service handling callback execution/scheduling
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+pub struct RecordedCallbacks {
+    pub batch: CallbackBatch,
+    pub callbacks: Vec<BaseActionCallback>,
+}
+
+pub type CallbackSubmission<'a> =
+    Pin<Box<dyn Future<Output = Vec<Result<Signature, CallbackScheduleError>>> + Send + 'a>>;
+
 pub trait ActionsCallbackScheduler: Send + Sync + 'static {
-    /// Schedules callback txs.
-    /// Returns signature or construction error per callback.
-    fn schedule(
-        &self,
-        callbacks: Vec<BaseActionCallback>,
-        signature: Option<Signature>,
-        result: ActionResult,
-    ) -> Vec<Result<Signature, CallbackScheduleError>>;
+    fn submit<'a>(
+        &'a self,
+        intent_id: u64,
+        callbacks: &'a [RecordedCallbacks],
+        recovering: bool,
+    ) -> CallbackSubmission<'a>;
 }
 
 #[derive(Debug)]
 pub enum CallbackScheduleError {
     SerializationError(wincode::WriteError),
     SigningError(String),
+    Submission(Signature, String),
 }
 
 impl fmt::Display for CallbackScheduleError {
@@ -28,6 +38,9 @@ impl fmt::Display for CallbackScheduleError {
         match self {
             Self::SerializationError(err) => {
                 write!(f, "Callback serialization failed: {err}")
+            }
+            Self::Submission(signature, err) => {
+                write!(f, "Callback {signature} submission failed: {err}")
             }
             Self::SigningError(msg) => {
                 write!(f, "Callback signing failed: {msg}")
@@ -40,7 +53,7 @@ impl std::error::Error for CallbackScheduleError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::SerializationError(err) => Some(err),
-            Self::SigningError(_) => None,
+            Self::SigningError(_) | Self::Submission(..) => None,
         }
     }
 }

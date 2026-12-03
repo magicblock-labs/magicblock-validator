@@ -14,16 +14,6 @@ pub(crate) mod progress;
 
 #[async_trait]
 pub(crate) trait OutboxClient: Send + Sync + 'static {
-    /// Sets execution stage for outbox intent
-    /// Note: intent has to be accepted prior
-    /// Calling with invalid state transitions will lead to `TransactionError`
-    async fn set_intent_execution_stage(
-        &self,
-        intent_id: u64,
-        stage: ExecutionStage,
-        recovery_commit_nonces: Vec<(Pubkey, u64)>,
-    ) -> Result<(), InternalOutboxClientError>;
-
     /// Submits the recorded settlement result and closes its outbox on the ER.
     async fn notify_commit_sent(
         &self,
@@ -35,10 +25,11 @@ pub(crate) trait OutboxClient: Send + Sync + 'static {
         intent_id: u64,
     ) -> Result<Option<OutboxIntentBundle>, InternalOutboxClientError>;
 
-    async fn remove_action_callbacks(
+    async fn update_outbox_intent(
         &self,
         intent_id: u64,
-        action_ids: Vec<u64>,
+        stage: Option<(ExecutionStage, Vec<(Pubkey, u64)>)>,
+        changes: program::outbox::OutboxChanges,
     ) -> Result<(), InternalOutboxClientError>;
 }
 
