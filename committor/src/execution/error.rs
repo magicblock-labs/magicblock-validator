@@ -73,10 +73,8 @@ pub enum IntentExecutorError {
     GetPendingSignatureStatusError(#[source] MagicBlockRpcClientError),
     #[error("Failed to resolve pending signature: {0}")]
     PendingSignatureResolutionError(Signature),
-    #[error(
-        "Legacy split transaction {0} has ambiguous outstanding work and requires manual recovery"
-    )]
-    LegacySplitPlanUnavailable(Signature),
+    #[error("Split transaction {0} has no recorded action list and requires manual recovery")]
+    MissingStageActions(Signature),
     #[error("TaskBuilderError: {0}")]
     TaskBuilderError(#[from] TaskBuilderError),
     #[error("Transaction execution failed: {0}")]

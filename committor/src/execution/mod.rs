@@ -2,7 +2,6 @@ pub(crate) mod cleanup;
 pub(crate) mod client;
 pub(crate) mod error;
 pub(crate) mod intent;
-mod legacy_split;
 pub(crate) mod progress;
 pub(crate) mod transaction;
 pub(crate) mod utils;
@@ -90,7 +89,7 @@ pub(crate) struct IntentExecutionResult {
 impl IntentExecutionResult {
     pub(crate) fn is_retriable(&self, has_dedup_guard: bool) -> bool {
         let Err(err) = &self.inner else { return false };
-        if matches!(err, IntentExecutorError::LegacySplitPlanUnavailable(_)) {
+        if matches!(err, IntentExecutorError::MissingStageActions(_)) {
             return false;
         }
         if self.progress.confirmed_commit.is_some() {

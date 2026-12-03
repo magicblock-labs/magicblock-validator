@@ -43,10 +43,18 @@ impl ExecutionContext {
         slot: &mut ExecutorSlot,
     ) -> IntentExecutorResult<ExecutionOutput> {
         let mut rejected_follow_up = None;
-        let mut selected_actions = history.stage_actions.as_deref();
+        let selected_actions = history.stage_actions.as_deref();
         let pending = PendingExecution::from_status(status);
         if let Some(pending) = pending {
             report.progress.confirmed_commit = pending.confirmed_commit;
+            if selected_actions.is_none()
+                && (pending.has_follow_up || pending.confirmed_commit.is_some())
+                && intent.intent_bundle.actions().next().is_some()
+            {
+                return Err(IntentExecutorError::MissingStageActions(
+                    pending.transaction.signature,
+                ));
+            }
             if resolve_outbox_transaction(
                 &self.intent_client,
                 &pending,
@@ -69,28 +77,16 @@ impl ExecutionContext {
                     Some(pending.transaction.signature),
                     Ok(()),
                 );
-                if pending.has_follow_up {
-                    report.progress = ExecutionProgress {
-                        confirmed_commit: Some(pending.transaction.signature),
-                        ..Default::default()
-                    };
-                } else if let Some(commit) = pending.confirmed_commit
-                    && selected_actions.is_none()
-                    && self
-                        .legacy_undelegations_outstanding(
-                            intent,
-                            commit,
-                            pending.transaction.signature,
-                        )
-                        .await?
-                {
-                    selected_actions = Some(&[]);
-                } else {
+                if !pending.has_follow_up {
                     return Ok(ExecutionOutput {
                         confirmed_commit: pending.confirmed_commit,
                         signature: pending.transaction.signature,
                     });
                 }
+                report.progress = ExecutionProgress {
+                    confirmed_commit: Some(pending.transaction.signature),
+                    ..Default::default()
+                };
             } else if pending.confirmed_commit.is_some() {
                 rejected_follow_up = Some(pending.transaction);
             }
@@ -100,9 +96,6 @@ impl ExecutionContext {
 
         let committed_pubkeys = intent.get_all_committed_pubkeys();
         let mut executor = if let Some(commit_signature) = report.progress.confirmed_commit {
-            if selected_actions.is_none() {
-                self.check_legacy_commit_actions(intent, commit_signature).await?;
-            }
             let follow_up_actions =
                 selected_actions.filter(|_| pending.is_some_and(|p| !p.has_follow_up));
             let strategy = self.build_follow_up(intent, follow_up_actions).await?;
