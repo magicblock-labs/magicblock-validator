@@ -2,8 +2,10 @@ use program::{
     magic_scheduled_base_intent::ScheduledIntentBundle,
     outbox_intent_bundles::{OutboxIntentBundleStatus, OutboxRecovery},
 };
+use solana_instruction::error::InstructionError;
 use solana_pubkey::Pubkey;
 use solana_signer::Signer;
+use solana_transaction_error::TransactionError;
 
 use crate::{
     execution::{
@@ -37,82 +39,109 @@ impl ExecutionContext {
         history: &OutboxRecovery,
         slot: &mut ExecutorSlot,
     ) -> IntentExecutorResult<ExecutionOutput> {
-        let mut rejected_follow_up = None;
-        let mut selected_actions = history.stage_actions.as_deref();
+        use crate::execution::transaction::error::TransactionExecutionError;
+
+        let committed_pubkeys = intent.get_all_committed_pubkeys();
+        let mut failed_transaction = None;
+        let selected_actions = history.stage_actions.as_deref();
         let pending = PendingExecution::from_status(status);
         if let Some(pending) = pending {
             report.progress.confirmed_commit = pending.confirmed_commit;
-            if resolve_outbox_transaction(
+            if selected_actions.is_none()
+                && (pending.has_follow_up || pending.confirmed_commit.is_some())
+                && intent.intent_bundle.actions().next().is_some()
+            {
+                return Err(IntentExecutorError::MissingStageActions(
+                    pending.transaction.signature,
+                ));
+            }
+            // Resolve the old transaction before building replacement work. It may still land.
+            match resolve_outbox_transaction(
                 &self.intent_client,
-                &pending,
+                &pending.transaction,
                 &mut report.progress.transaction,
                 slot,
             )
             .await?
             {
-                let callbacks = intent
-                    .intent_bundle
-                    .actions()
-                    .filter(|action| selected_actions.is_some_and(|ids| ids.contains(&action.id)))
-                    .filter_map(|action| {
-                        action.validated_callback().map(|cb| (action.id, cb.clone()))
-                    })
-                    .collect();
-                report.record_callbacks(
-                    self,
-                    callbacks,
-                    Some(pending.transaction.signature),
-                    Ok(()),
-                );
-                if pending.has_follow_up {
+                Some(Ok(())) => {
+                    let callbacks = intent
+                        .intent_bundle
+                        .actions()
+                        .filter(|action| {
+                            selected_actions.is_some_and(|ids| ids.contains(&action.id))
+                        })
+                        .filter_map(|action| {
+                            action.validated_callback().map(|cb| (action.id, cb.clone()))
+                        })
+                        .collect();
+                    report.record_callbacks(
+                        self,
+                        callbacks,
+                        Some(pending.transaction.signature),
+                        Ok(()),
+                    );
+                    if !pending.has_follow_up {
+                        return Ok(ExecutionOutput {
+                            confirmed_commit: pending.confirmed_commit,
+                            signature: pending.transaction.signature,
+                        });
+                    }
                     report.progress = ExecutionProgress {
                         confirmed_commit: Some(pending.transaction.signature),
                         ..Default::default()
                     };
-                } else if let Some(commit) = pending.confirmed_commit
-                    && selected_actions.is_none()
-                    && self
-                        .legacy_undelegations_outstanding(
-                            intent,
-                            commit,
-                            pending.transaction.signature,
-                        )
-                        .await?
-                {
-                    selected_actions = Some(&[]);
-                } else {
-                    return Ok(ExecutionOutput {
-                        confirmed_commit: pending.confirmed_commit,
-                        signature: pending.transaction.signature,
-                    });
                 }
-            } else if pending.confirmed_commit.is_some() {
-                rejected_follow_up = Some(pending.transaction);
+                Some(Err(err)) => {
+                    let needs_plan = match err {
+                        TransactionError::InstructionError(
+                            _,
+                            InstructionError::MaxInstructionTraceLengthExceeded,
+                        )
+                        | TransactionError::MaxLoadedAccountsDataSizeExceeded => {
+                            !pending.has_follow_up && !committed_pubkeys.is_empty()
+                        }
+                        TransactionError::InstructionError(..) => {
+                            pending.confirmed_commit.is_some() || !committed_pubkeys.is_empty()
+                        }
+                        _ => false,
+                    };
+                    if needs_plan {
+                        failed_transaction = Some((pending.transaction, err));
+                    } else if pending.confirmed_commit.is_none() {
+                        return Err(TransactionExecutionError::landed(
+                            err,
+                            pending.transaction.signature,
+                            None,
+                        )
+                        .into());
+                    }
+                }
+                None => {}
             }
         } else if intent.is_empty() {
             return Err(IntentExecutorError::EmptyIntentError);
         }
 
-        let committed_pubkeys = intent.get_all_committed_pubkeys();
-        let mut executor = if let Some(commit_signature) = report.progress.confirmed_commit {
-            if selected_actions.is_none() {
-                self.check_legacy_commit_actions(intent, commit_signature).await?;
-            }
+        let plan = if report.progress.confirmed_commit.is_some() {
             let follow_up_actions =
                 selected_actions.filter(|_| pending.is_some_and(|p| !p.has_follow_up));
-            let strategy = self.build_follow_up(intent, follow_up_actions).await?;
-            TransactionExecutor::resume_follow_up(
-                self,
-                report,
-                intent.intent_id,
-                commit_signature,
-                strategy,
-            )
+            self.build_follow_up(intent, follow_up_actions).await.map(Into::into)
         } else {
-            let strategy = self.build_strategy(pending, intent, &committed_pubkeys).await?;
-            TransactionExecutor::new(self, report, intent.intent_id, &committed_pubkeys, strategy)
+            self.build_strategy(pending, intent, &committed_pubkeys).await
         };
-        executor.rejected_follow_up = rejected_follow_up;
+        let plan = plan.map_err(|build_err| {
+            failed_transaction.take().map_or(build_err, |(pending, err)| {
+                IntentExecutorError::UnverifiedOutboxFailure(pending.signature, err)
+            })
+        })?;
+        let mut executor =
+            TransactionExecutor::new(self, report, intent.intent_id, &committed_pubkeys, plan);
+        executor.rejected_follow_up =
+            pending.filter(|p| p.confirmed_commit.is_some()).map(|p| p.transaction);
+        if let Some((pending, err)) = failed_transaction {
+            executor.recover_outbox_failure(pending, err, slot).await?;
+        }
         executor
             .execute(slot, intent.slot.saturating_add(self.actions_timeout_slots))
             .await

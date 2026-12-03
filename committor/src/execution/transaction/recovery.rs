@@ -1,17 +1,63 @@
 use std::ops::ControlFlow;
 
 use mbv_core::traits::ActionError;
+use program::outbox::PendingTransaction;
+use solana_transaction_error::TransactionError;
 use tracing::error;
 
 use crate::{
     execution::{
         error::{IntentExecutorError, IntentExecutorResult},
         transaction::{error::TransactionExecutionError, utils::handle_actions_result},
+        worker::ExecutorSlot,
     },
     shared::tasks::Task,
 };
 
 impl super::runner::TransactionExecutor<'_> {
+    pub(in crate::execution) async fn recover_outbox_failure(
+        &mut self,
+        pending: PendingTransaction,
+        err: TransactionError,
+        slot: &ExecutorSlot,
+    ) -> IntentExecutorResult<()> {
+        let mapped =
+            TransactionExecutionError::landed(err.clone(), pending.signature, Some(&self.current));
+        let split = self.can_split(&mapped);
+        let action = matches!(mapped, TransactionExecutionError::ActionsError(..));
+        let follow_up = self.report.progress.confirmed_commit.is_some();
+        if follow_up {
+            if !matches!(err, TransactionError::InstructionError(..)) {
+                return Ok(());
+            }
+        } else if !(split || (action && !self.committed_pubkeys.is_empty())) {
+            return Err(TransactionExecutionError::landed(err, pending.signature, None).into());
+        }
+        if !slot
+            .stop
+            .run_until_cancelled(self.ctx.intent_client.matches_pending_strategy(
+                self.ctx.signer(),
+                &pending,
+                &self.current,
+            ))
+            .await
+            .ok_or(IntentExecutorError::Shutdown)?
+        {
+            return Err(IntentExecutorError::UnverifiedOutboxFailure(
+                pending.signature,
+                err,
+            ));
+        }
+        if split {
+            self.split(mapped);
+        } else if action && self.recover(&mapped).await?.is_continue() {
+            self.report.add_patched_error(mapped);
+        } else if !follow_up {
+            return Err(mapped.into());
+        }
+        Ok(())
+    }
+
     /// Repairs rejected work; preparation records already own its cleanup resources.
     /// Follow-ups cannot repair commits, and standalone actions cannot be replayed.
     pub(in crate::execution) async fn recover(

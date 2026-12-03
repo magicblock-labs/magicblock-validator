@@ -2,6 +2,7 @@ use std::{ops::ControlFlow, time::Duration};
 
 use delegation_program_api::pda::commit_record_pda_from_delegated_account;
 use metrics::metrics;
+use program::outbox::PendingTransaction;
 use rpc_client::{
     MagicBlockRpcClientError, MagicBlockRpcClientResult, MagicBlockSendTransactionConfig,
     MagicblockRpcClient,
@@ -13,13 +14,15 @@ use rpc_client::{
 use solana_commitment_config::CommitmentConfig;
 use solana_hash::Hash;
 use solana_keypair::Keypair;
-use solana_message::VersionedMessage;
+use solana_message::{AddressLookupTableAccount, VersionedMessage};
 use solana_pubkey::Pubkey;
-use solana_rpc_client_api::config::RpcTransactionConfig;
+use solana_rpc_client_api::{
+    config::RpcTransactionConfig, request::RpcRequest, response::Response,
+};
 use solana_signature::Signature;
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
-use solana_transaction_status_client_types::TransactionStatus;
+use solana_transaction_status_client_types::{TransactionStatus, UiTransactionEncoding};
 use tracing::warn;
 
 use crate::{
@@ -29,7 +32,7 @@ use crate::{
         preparation::error::TransactionPreparatorError,
         transaction::error::{IntentTransactionErrorMapper, TransactionExecutionError},
     },
-    shared::tasks::{Task, utils::TransactionUtils},
+    shared::tasks::{Task, task_strategist::TransactionStrategy, utils::TransactionUtils},
 };
 
 #[derive(Clone)]
@@ -99,34 +102,6 @@ impl IntentExecutionClient {
         Ok(())
     }
 
-    pub(super) async fn confirmed_transaction(
-        &self,
-        signature: Signature,
-        authority: &Pubkey,
-    ) -> IntentExecutorResult<VersionedTransaction> {
-        use solana_transaction_status_client_types::UiTransactionEncoding;
-        let config = RpcTransactionConfig {
-            encoding: Some(UiTransactionEncoding::Base64),
-            commitment: Some(self.commitment()),
-            max_supported_transaction_version: Some(1),
-        };
-        let response = self
-            .rpc_client
-            .get_transaction(&signature, Some(config))
-            .await
-            .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
-        response
-            .transaction
-            .transaction
-            .decode()
-            .filter(|tx| {
-                tx.signatures.first() == Some(&signature)
-                    && tx.message.static_account_keys().first() == Some(authority)
-                    && signature.verify(authority.as_ref(), &tx.message.serialize())
-            })
-            .ok_or(IntentExecutorError::LegacySplitPlanUnavailable(signature))
-    }
-
     pub(in crate::execution) async fn new_blockhash_after(
         &self,
         previous: &Hash,
@@ -177,28 +152,78 @@ impl IntentExecutionClient {
     }
 
     /// Queries the full transaction history for the given signatures.
-    /// Each entry is `None` if the signature was never included in a block.
-    /// A found status is not final until it reaches the client's
-    /// `commitment()`, since a merely-processed transaction can still be
-    /// dropped by a fork.
+    /// An entry is `None` when the node has no record of that signature.
+    /// Callers must check a found status against the client's commitment
+    /// before acting on it. A fork can still drop a processed transaction.
     /// Use this for restart recovery where txs may be older than the RPC
     /// node's recent signature cache.
     pub(in crate::execution) async fn get_signature_statuses_with_history(
         &self,
         signatures: &[Signature],
-    ) -> MagicBlockRpcClientResult<Vec<Option<TransactionStatus>>> {
+    ) -> MagicBlockRpcClientResult<Response<Vec<Option<TransactionStatus>>>> {
         let _timer = metrics::start_rpc_client_signature_history_timer();
-        let response = self
-            .rpc_client
+        self.rpc_client
             .get_inner()
             .get_signature_statuses_with_history(signatures)
             .await
-            .map_err(MagicBlockRpcClientError::from)?;
-        Ok(response.value)
+            .map_err(MagicBlockRpcClientError::from)
     }
 
     pub(in crate::execution) fn commitment(&self) -> CommitmentConfig {
         self.rpc_client.commitment()
+    }
+
+    pub(in crate::execution) async fn matches_pending_strategy(
+        &self,
+        authority: &Keypair,
+        pending: &PendingTransaction,
+        strategy: &TransactionStrategy,
+    ) -> bool {
+        let candidate = if strategy.uses_alts() {
+            let config = RpcTransactionConfig {
+                encoding: Some(UiTransactionEncoding::Base64),
+                commitment: Some(self.commitment()),
+                max_supported_transaction_version: Some(1),
+            };
+            let Ok(record) =
+                self.rpc_client.get_transaction(&pending.signature, Some(config)).await
+            else {
+                return false;
+            };
+            let Some(tx) = record.transaction.transaction.decode() else { return false };
+            if tx.signatures.as_slice() != [pending.signature]
+                || !pending.signature.verify(authority.pubkey().as_ref(), &tx.message.serialize())
+            {
+                return false;
+            }
+            let Some(lookups) = tx.message.address_table_lookups() else { return false };
+            let mut tables = Vec::with_capacity(lookups.len());
+            for lookup in lookups {
+                let key = lookup.account_key;
+                let Ok(Some(addresses)) = self.rpc_client.get_lookup_table_addresses(&key).await
+                else {
+                    return false;
+                };
+                tables.push(AddressLookupTableAccount { key, addresses });
+            }
+            TransactionUtils::assemble_tasks_tx_with_uniqueness_nonce(
+                authority,
+                &strategy.tasks,
+                self.compute_unit_price,
+                &tables,
+                strategy.uniqueness_nonce,
+            )
+        } else {
+            TransactionUtils::assemble_tasks_v1_tx_with_uniqueness_nonce(
+                authority,
+                &strategy.tasks,
+                self.compute_unit_price,
+                strategy.uniqueness_nonce,
+            )
+        };
+        let Ok(mut tx) = candidate else { return false };
+        tx.message.set_recent_blockhash(pending.blockhash);
+        pending.signature.verify(authority.pubkey().as_ref(), &tx.message.serialize())
     }
 
     /// Returns whether `blockhash` is still within its valid window, i.e.
@@ -208,10 +233,13 @@ impl IntentExecutionClient {
     pub(in crate::execution) async fn is_blockhash_valid(
         &self,
         blockhash: &Hash,
-    ) -> MagicBlockRpcClientResult<bool> {
+    ) -> MagicBlockRpcClientResult<Response<bool>> {
         self.rpc_client
             .get_inner()
-            .is_blockhash_valid(blockhash, self.rpc_client.commitment())
+            .send(
+                RpcRequest::IsBlockhashValid,
+                json::json!([blockhash.to_string(), self.commitment()]),
+            )
             .await
             .map_err(MagicBlockRpcClientError::from)
     }
