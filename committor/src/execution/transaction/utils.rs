@@ -251,10 +251,7 @@ pub(in crate::execution) fn handle_actions_result(
 ) {
     let callbacks = strategy.take_callbacks_with_ids();
     if matches!(result, Err(ActionError::ActionsError(..))) {
-        report
-            .changes
-            .removed_actions
-            .extend(strategy.tasks.iter().filter_map(Task::action_id));
+        report.removed_actions.extend(strategy.tasks.iter().filter_map(Task::action_id));
         strategy.tasks.retain(|task| !matches!(task, Task::BaseAction(_)));
         strategy.refresh_lookup_table_keys(&ctx.engine.authority());
     }
