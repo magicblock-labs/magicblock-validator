@@ -88,6 +88,8 @@ pub enum Error {
     Record(&'static str),
     #[error("invalid delegation actions: {0}")]
     Actions(#[from] borsh::io::Error),
+    #[error("post-delegation dependency depth exceeded")]
+    DependencyDepthExceeded,
     #[error("delegation action decryption failed: {0}")]
     Decrypt(#[from] delegation_program_api::decrypt::DecryptError),
     #[error("delegation signer assessment failed: {0}")]
@@ -214,7 +216,7 @@ impl ChainSync {
         I::Item: Borrow<ChainSyncAccount>,
     {
         let accounts = requests.into_iter().map(|account| *account.borrow()).collect();
-        self.sync(self.missing(accounts).await?, None).await
+        self.sync_leased(self.lease_missing(accounts).await?, None).await
     }
 
     /// Synchronizes selected targets, whether absent or eligible resident state.
@@ -229,7 +231,7 @@ impl ChainSync {
     /// `min_context_slot` is a response freshness floor, never a replacement eligibility rule.
     /// Returns fetched HTTP entries, including companions, nulls, and dependency waves.
     /// Errors may leave earlier targets materialized; they do not roll back the batch.
-    async fn sync(
+    async fn sync_leased(
         &self,
         targets: Vec<SyncTarget<'_>>,
         min_context_slot: Option<u64>,
@@ -238,7 +240,10 @@ impl ChainSync {
     }
 
     /// Selects only accounts still missing after Engine's ordered lease acquisition.
-    async fn missing(&self, mut requests: Vec<ChainSyncAccount>) -> Result<Vec<SyncTarget<'_>>> {
+    async fn lease_missing(
+        &self,
+        mut requests: Vec<ChainSyncAccount>,
+    ) -> Result<Vec<SyncTarget<'_>>> {
         requests.sort_unstable_by_key(|request| request.pubkey);
         requests.dedup_by_key(|request| request.pubkey);
         let keys: Vec<_> = requests.iter().map(|request| request.pubkey).collect();

@@ -3,10 +3,7 @@
 mod plan;
 mod resolve;
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    mem::take,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future;
 use solana_account::AccountBuilder;
@@ -17,10 +14,12 @@ use self::{
     resolve::{BatchOutcome, PendingDelegation, prepare_programs},
 };
 use crate::{
-    AccountSubscription, ChainSync, ChainSyncAccount, Result, SyncTarget,
+    AccountSubscription, ChainSync, ChainSyncAccount, Error, Result, SyncTarget,
     metrics::{self, Op},
     websocket::{Reference, Retention},
 };
+
+const MAX_DEPENDENCY_DEPTH: usize = 2;
 
 /// State shared by primary fetches, companion fetches, and action dependencies.
 pub(super) struct Acquisition<'engine> {
@@ -33,8 +32,6 @@ pub(super) struct Acquisition<'engine> {
     floor: Option<u64>,
     /// HTTP entries fetched, including companions, nulls, and repeated primary fetches.
     count: u64,
-    /// Readonly raw companions installed only after all target leases have been released.
-    raw: BTreeMap<Pubkey, AccountBuilder>,
 }
 
 impl<'engine> Acquisition<'engine> {
@@ -45,35 +42,41 @@ impl<'engine> Acquisition<'engine> {
             pending: BTreeSet::new(),
             floor,
             count: 0,
-            raw: BTreeMap::new(),
         }
     }
 
     /// Releases unfinished references on failure without retiring completed mirrors.
     pub(super) async fn run(mut self, targets: Vec<SyncTarget<'engine>>) -> Result<u64> {
         let _timer = metrics::time(Op::ChainSync);
-        let result = self.waves(targets).await;
+        let result = self.acquire_waves(targets).await;
         self.sync.unsubscribe(self.pending).await;
         result.map(|()| self.count)
     }
 
-    /// Resolves a whole wave before selecting action dependencies under new leases.
-    async fn waves(&mut self, mut targets: Vec<SyncTarget<'engine>>) -> Result<()> {
+    /// Acquires dependency waves in discovery order, then finalizes delegations deepest first.
+    async fn acquire_waves(&mut self, mut targets: Vec<SyncTarget<'engine>>) -> Result<()> {
         let mut deferred = Vec::new();
         while !targets.is_empty() {
-            let pending = self.wave(targets).await?;
+            // The initial request is depth zero; companion retries don't add a level.
+            if deferred.len() > MAX_DEPENDENCY_DEPTH {
+                return Err(Error::DependencyDepthExceeded);
+            }
+            let pending = self.resolve_wave(targets).await?;
             let mut next = BTreeMap::new();
             let mut ready = Vec::with_capacity(pending.len());
             for PendingDelegation { delegation, unsubscribe } in pending {
-                let prepared = self.sync.prepare_delegation(delegation, &mut next)?;
+                let prepared = self.sync.prepare_delegation(delegation, &mut next).await?;
                 ready.push((prepared, unsubscribe));
             }
             deferred.push(ready);
+            if next.is_empty() {
+                break;
+            }
             let requests = next
                 .into_iter()
                 .map(|(pubkey, property)| ChainSyncAccount { pubkey, property })
                 .collect();
-            targets = self.sync.missing(requests).await?;
+            targets = self.sync.lease_missing(requests).await?;
             for target in &mut targets {
                 // A dependency may revisit a delegation already deferred by this acquisition.
                 target.subscribed = self.pending.contains(&target.accessor.pubkey());
@@ -82,28 +85,28 @@ impl<'engine> Acquisition<'engine> {
         // Children must activate before the actions that requested their dependencies.
         for (prepared, unsubscribe) in deferred.into_iter().rev().flatten() {
             let pubkey = prepared.pubkey;
-            self.sync.materialize_delegation(prepared).await?;
+            self.sync.finalize_delegation(prepared).await?;
             if unsubscribe {
-                self.sync.unsubscribe([pubkey]).await;
-                self.pending.remove(&pubkey);
+                self.release_references(&[pubkey]).await;
             }
         }
         Ok(())
     }
 
-    /// Companion retries retain their selected leases; no account is reselected by pubkey.
-    async fn wave(
+    /// Resolves a single wave, keeping leases across companion retries but not across waves.
+    async fn resolve_wave(
         &mut self,
         mut targets: Vec<SyncTarget<'engine>>,
     ) -> Result<Vec<PendingDelegation>> {
         let mut pending = Vec::new();
+        let mut raw_companions = BTreeMap::new();
         while !targets.is_empty() {
             let mut inputs = targets.into_iter().peekable();
             let mut next = Vec::new();
             let mut min_context_slot = None;
             while inputs.peek().is_some() {
                 let plan = FetchPlan::next(&mut inputs);
-                let outcome = self.batch(plan).await?;
+                let outcome = self.fetch_batch(plan, &mut raw_companions).await?;
                 next.extend(outcome.refetches);
                 pending.extend(outcome.delegations);
                 min_context_slot = min_context_slot.max(outcome.min_context_slot);
@@ -113,33 +116,41 @@ impl<'engine> Acquisition<'engine> {
         }
         // A raw companion may also be a leased primary in this wave. Acquire it
         // only now, before dependencies or actions can observe the projection.
-        for (pubkey, account) in take(&mut self.raw) {
+        for (pubkey, account) in raw_companions {
             self.sync.engine.account(pubkey).await?.materialize(account, None).await?;
-            self.sync.unsubscribe([pubkey]).await;
-            self.pending.remove(&pubkey);
+            self.release_references(&[pubkey]).await;
         }
         Ok(pending)
     }
 
-    /// Subscribes before fetching and installs only fully resolved account images.
-    async fn batch(&mut self, plan: FetchPlan<'engine>) -> Result<BatchOutcome<'engine>> {
+    /// Subscribes before fetching and resolves one batch, staging raw companions for the wave.
+    async fn fetch_batch(
+        &mut self,
+        plan: FetchPlan<'engine>,
+        raw_companions: &mut BTreeMap<Pubkey, AccountBuilder>,
+    ) -> Result<BatchOutcome<'engine>> {
         let sync = self.sync;
         self.pending.extend(sync.subscribe(&plan.subscriptions).await?);
         let mut fetched = sync.fetcher.fetch(&plan.keys, self.floor).await?;
         self.count += plan.keys.len() as u64;
         let prune = prepare_programs(&plan, &mut fetched, &sync.engine.rent())?;
-        let projected = self.fetch_ata_companions(&plan, &fetched).await?;
+        let projected = self.fetch_ata_companions(&plan, &fetched, raw_companions).await?;
         // Retire unused program subscriptions before transferring completed mirrors
         // out of cleanup ownership, including when a later target fails materialization.
-        sync.unsubscribe(prune.iter().copied()).await;
-        for pubkey in prune {
-            self.pending.remove(&pubkey);
-        }
+        self.release_references(&prune).await;
         self.materialize_batch(plan.accounts, &mut fetched, projected).await
     }
 
-    /// Relinquishes cleanup ownership once a target has installed or retired its subscriptions.
-    fn complete(&mut self, pubkey: Pubkey) {
+    /// Releases remote references and removes them from failure cleanup.
+    async fn release_references(&mut self, keys: &[Pubkey]) {
+        self.sync.unsubscribe(keys.iter().copied()).await;
+        for key in keys {
+            self.pending.remove(key);
+        }
+    }
+
+    /// Relinquishes failure cleanup for a completed target without sending transport commands.
+    fn finish_target(&mut self, pubkey: Pubkey) {
         for sub in AccountSubscription::for_account(pubkey) {
             self.pending.remove(&sub.pubkey);
         }

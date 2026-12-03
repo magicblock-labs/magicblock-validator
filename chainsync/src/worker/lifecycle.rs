@@ -7,7 +7,7 @@ use solana_account::{AccountBuilder, AccountMode, AccountSharedData, ReadableAcc
 use solana_pubkey::Pubkey;
 use tracing::warn;
 
-use super::Operations;
+use super::{Eviction, Operations};
 use crate::{
     AccountProperty, ChainSyncAccount, Error, Result, SyncTarget, ata,
     delegation::{self, Delegation},
@@ -17,33 +17,48 @@ use crate::{
 };
 
 impl<'a> Operations<'a> {
-    /// Routes canonical eATAs through projection; other delegations activate directly.
-    pub(super) async fn delegated(&self, delegation: Delegation) -> Result<()> {
+    /// Routes a confirmed event to the local target, projecting canonical eATAs onto an ATA.
+    pub(super) async fn on_delegation(&self, delegation: Delegation) -> Result<()> {
         let image = delegation.account.read();
         if let Some(backing) = ata::raw_data(delegation.pubkey, image.owner(), image.data()) {
-            return self.activate_ata_projection(delegation, backing).await;
+            return self.project_delegated_eata(delegation, backing).await;
         }
-        self.activate_delegation(delegation).await
+        self.activate_streamed(delegation).await
     }
 
-    async fn activate_delegation(&self, delegation: Delegation) -> Result<()> {
+    /// Retires mirror coverage for the resolved target; evicts only a stale, uncovered mirror on failure.
+    async fn activate_streamed(&self, delegation: Delegation) -> Result<()> {
+        let pubkey = delegation.pubkey;
         let image = delegation.account.read();
-        let accessor = self.sync.engine.account(delegation.pubkey).await?;
+        let slot = image.slot();
+        let accessor = self.sync.engine.account(pubkey).await?;
         // An older or duplicate observation must not retire current coverage.
-        if accessor.skipped(image.mode(), image.slot()).is_some() {
+        if accessor.skipped(image.mode(), slot).is_some() {
             return Ok(());
         }
-        self.unsubscribe_account(delegation.pubkey).await?;
-        if image.is(AccountMode::Magic) {
+        self.retire_tracking(pubkey).await?;
+        let result = if image.is(AccountMode::Magic) {
             // Confined accounts have no commit authority: no actions, dependencies, or rescue.
-            accessor.materialize(delegation.account, None).await?;
-            return Ok(());
+            accessor.materialize(delegation.account, None).await.map_err(Into::into)
+        } else {
+            // A nested dependency can need this address. Reacquire the lease
+            // and recheck the live account only once dependencies are ready.
+            drop(accessor);
+            self.acquire_and_activate(delegation).await
+        };
+        // Leaving a retired mirror resident would make normal acquisition skip it.
+        if result.is_err()
+            && let Err(error) = self.evict(pubkey, Eviction::ActivationFailed(slot)).await
+        {
+            warn!(%pubkey, %error, "Failed to evict mirror after delegation failure");
         }
-        // A nested dependency can need this address. Activation reacquires the
-        // lease after dependencies are ready and rechecks the live account.
-        drop(accessor);
+        result
+    }
+
+    /// Runs preparation and dependency acquisition before finalization. The initial lease is gone.
+    async fn acquire_and_activate(&self, delegation: Delegation) -> Result<()> {
         let mut dependencies = BTreeMap::new();
-        let prepared = self.sync.prepare_delegation(delegation, &mut dependencies)?;
+        let prepared = self.sync.prepare_delegation(delegation, &mut dependencies).await?;
         self.sync
             .ensure(
                 dependencies
@@ -51,11 +66,11 @@ impl<'a> Operations<'a> {
                     .map(|(pubkey, property)| ChainSyncAccount { pubkey, property }),
             )
             .await?;
-        self.sync.materialize_delegation(prepared).await
+        self.sync.finalize_delegation(prepared).await
     }
 
     /// Uses a resident ATA layout when possible; otherwise acquires it from confirmed state.
-    async fn activate_ata_projection(
+    async fn project_delegated_eata(
         &self,
         delegation: Delegation,
         backing: EphemeralAta,
@@ -72,6 +87,7 @@ impl<'a> Operations<'a> {
         let mut base_layout_keys = Vec::new();
         for ata in ata::candidate_addresses(&backing.owner, &backing.mint) {
             let accessor = self.sync.engine.account(ata).await?;
+            let superseded = accessor.skipped(AccountMode::Delegated, slot).is_some();
             let Some(base) = self
                 .read_account(ata, |account| match account.mode() {
                     // Magic ATA balances and approvals are merged separately at takeover.
@@ -81,7 +97,7 @@ impl<'a> Operations<'a> {
                 })?
                 .flatten()
             else {
-                if accessor.skipped(AccountMode::Delegated, slot).is_none() {
+                if !superseded {
                     base_layout_keys.push(ata);
                 }
                 continue;
@@ -91,33 +107,32 @@ impl<'a> Operations<'a> {
             else {
                 continue;
             };
-            if accessor.skipped(AccountMode::Delegated, slot).is_some() {
+            if superseded {
                 // A delayed event cannot retire coverage or reacquire the other candidate.
                 return Ok(());
             }
             drop(accessor);
-            // A newer raw image might reflect release or just a later HTTP read
-            // of this delegation. Revalidate rather than trusting the old event.
-            if !self.retain_raw_eata(eata, delegation.account, true).await? {
-                return self.fetch_and_activate_projection(eata, slot, &[ata]).await;
+            let raw = delegation.account;
+            let projection = Delegation {
+                pubkey: ata,
+                account,
+                ..delegation
+            };
+            if self.apply_ata_projection(eata, raw, Some(projection)).await? {
+                return Ok(());
             }
-            return self
-                .activate_delegation(Delegation {
-                    pubkey: ata,
-                    account,
-                    ..delegation
-                })
-                .await;
+            // A newer raw image may be a release or just a later read of this delegation.
+            return self.revalidate_ata_projection(eata, slot, &[ata]).await;
         }
         if base_layout_keys.is_empty() {
-            self.retain_raw_eata(eata, delegation.account, false).await?;
+            self.apply_ata_projection(eata, delegation.account, None).await?;
             return Ok(());
         }
-        self.fetch_and_activate_projection(eata, slot, &base_layout_keys).await
+        self.revalidate_ata_projection(eata, slot, &base_layout_keys).await
     }
 
-    /// Fetches the projection without acquiring mirror coverage for either candidate.
-    async fn fetch_and_activate_projection(
+    /// Reads the backing and candidate layouts together, then applies only if the event still matches.
+    async fn revalidate_ata_projection(
         &self,
         eata: Pubkey,
         slot: u64,
@@ -156,33 +171,34 @@ impl<'a> Operations<'a> {
                 source_program: EATA_PROGRAM_ID,
             })
         });
-        if self.retain_raw_eata(eata, raw, projection.is_some()).await?
-            && let Some(projection) = projection
-        {
-            self.activate_delegation(projection).await?;
-        }
+        self.apply_ata_projection(eata, raw, projection).await?;
         Ok(())
     }
 
-    /// Installs the readonly backing before actions run. Without a projection,
-    /// only an existing raw mirror needs updating. Call without an ATA lease.
-    /// Returns false when the snapshot has been superseded locally.
-    async fn retain_raw_eata(
+    /// Installs the readonly backing before activating an ATA, without holding both leases.
+    /// With no projection, only an existing raw mirror is updated. A newer raw image rejects
+    /// the snapshot (`Ok(false)`) before either image is changed.
+    async fn apply_ata_projection(
         &self,
         eata: Pubkey,
         raw: AccountBuilder,
-        has_projection: bool,
+        projection: Option<Delegation>,
     ) -> Result<bool> {
-        let accessor = self.sync.engine.account(eata).await?;
-        let slot = raw.read().slot();
-        if accessor.observed().is_some_and(|(_, observed)| observed > slot) {
-            return Ok(false);
-        }
-        if (has_projection || accessor.exists())
-            && accessor.skipped(AccountMode::Mirrored, slot).is_none()
         {
-            self.unsubscribe_account(eata).await?;
-            accessor.materialize(ata::normalize_raw(raw), None).await?;
+            let accessor = self.sync.engine.account(eata).await?;
+            let slot = raw.read().slot();
+            if accessor.observed().is_some_and(|(_, observed)| observed > slot) {
+                return Ok(false);
+            }
+            if (projection.is_some() || accessor.exists())
+                && accessor.skipped(AccountMode::Mirrored, slot).is_none()
+            {
+                self.retire_tracking(eata).await?;
+                accessor.materialize(ata::normalize_raw(raw), None).await?;
+            }
+        }
+        if let Some(projection) = projection {
+            self.activate_streamed(projection).await?;
         }
         Ok(true)
     }
@@ -245,23 +261,34 @@ impl<'a> Operations<'a> {
     /// Schedules current local state only for a request at or after its delegation slot.
     /// The serialized worker and resulting Transient mode suppress repeated observations;
     /// confirmed undelegation, not scheduling success, permits eventual cleanup.
-    pub(super) async fn undelegation_requested(&self, pubkey: Pubkey, slot: u64) -> Result<()> {
+    pub(super) async fn on_undelegation_request(&self, pubkey: Pubkey, slot: u64) -> Result<()> {
         let accessor = self.sync.engine.account(pubkey).await?;
-        if let Some(candidates) = self.lookup_ata_candidates(pubkey, slot).await? {
-            drop(accessor);
-            for ata in candidates {
-                if let Some(accessor) = self.lease_projected_ata(ata, pubkey).await? {
-                    self.request_undelegation(accessor, slot).await?;
-                }
+        let Some(candidates) = self.lookup_ata_candidates(pubkey, slot).await? else {
+            return self.schedule_undelegation(accessor, slot).await;
+        };
+        let raw_is_newer = accessor.observed().is_some_and(|(_, observed)| observed > slot);
+        drop(accessor);
+        let mut found_projection = false;
+        for ata in candidates {
+            if let Some(accessor) = self.lease_projected_ata(ata, pubkey).await? {
+                found_projection = true;
+                self.schedule_undelegation(accessor, slot).await?;
             }
-            return Ok(());
         }
-        self.request_undelegation(accessor, slot).await
+        if !found_projection && !raw_is_newer {
+            warn!(%pubkey, slot, "Undelegation request has no ATA projection");
+        }
+        Ok(())
     }
 
-    /// Uses only the live delegated image; readonly raw eATAs are never scheduled.
-    async fn request_undelegation(&self, accessor: AccountAccessor<'_>, slot: u64) -> Result<()> {
-        let Some((AccountMode::Delegated, delegated_at)) = accessor.observed() else {
+    /// Schedules one leased delegated target; this does not refresh or remove its image.
+    async fn schedule_undelegation(&self, accessor: AccountAccessor<'_>, slot: u64) -> Result<()> {
+        let local = accessor.observed();
+        let Some((AccountMode::Delegated, delegated_at)) = local else {
+            if local.is_none_or(|(mode, observed)| mode == AccountMode::Missing && observed <= slot)
+            {
+                warn!(pubkey = %accessor.pubkey(), slot, "Undelegation target is missing locally");
+            }
             return Ok(());
         };
         if slot < delegated_at {
@@ -281,7 +308,11 @@ impl<'a> Operations<'a> {
     }
 
     /// Refreshes an eligible local account or its projected ATAs after confirmed undelegation.
-    pub(super) async fn undelegated(&self, target: UndelegatedAccount, slot: u64) -> Result<()> {
+    pub(super) async fn on_undelegation_confirmed(
+        &self,
+        target: UndelegatedAccount,
+        slot: u64,
+    ) -> Result<()> {
         let _timer = metrics::time(Op::Undelegate);
         let UndelegatedAccount { pubkey, eata_seeds } = target;
         let accessor = self.sync.engine.account(pubkey).await?;
@@ -290,14 +321,14 @@ impl<'a> Operations<'a> {
             Some([wallet, mint]) => Some(ata::candidate_addresses(&wallet, &mint)),
             None => self.lookup_ata_candidates(pubkey, slot).await?,
         };
-        let mut result = self.refresh_undelegated(accessor, slot).await;
+        let mut result = self.restore_base_image(accessor, slot).await;
         // Each refresh consumes its own lease. A failed raw refresh must not
         // prevent reconciliation of the independently protected projection.
         for ata in candidates.into_iter().flatten() {
             let Some(accessor) = self.lease_projected_ata(ata, pubkey).await? else {
                 continue;
             };
-            let refreshed = self.refresh_undelegated(accessor, slot).await;
+            let refreshed = self.restore_base_image(accessor, slot).await;
             result = result.and(refreshed);
         }
         result
@@ -305,13 +336,13 @@ impl<'a> Operations<'a> {
 
     /// Retains the current image until Readonly acquisition resolves a fresh account image.
     /// Fetch or subscription failures fall back to deletion after rechecking under a new lease.
-    async fn refresh_undelegated(&self, accessor: AccountAccessor<'_>, slot: u64) -> Result<()> {
+    async fn restore_base_image(&self, accessor: AccountAccessor<'_>, slot: u64) -> Result<()> {
         if !can_apply_undelegation(&accessor, slot) {
             return Ok(());
         }
         let pubkey = accessor.pubkey();
         let target = SyncTarget::new(accessor, AccountProperty::Readonly);
-        let result = self.sync.sync(vec![target], Some(slot)).await;
+        let result = self.sync.sync_leased(vec![target], Some(slot)).await;
         let Err(error @ (Error::Fetch(_) | Error::Subscribe(_))) = &result else {
             return result.map(|_| ());
         };
@@ -320,7 +351,7 @@ impl<'a> Operations<'a> {
         // observation before fallback deletion, not the pre-fetch state.
         let accessor = self.sync.engine.account(pubkey).await?;
         if can_apply_undelegation(&accessor, slot) {
-            self.unsubscribe_account(pubkey).await?;
+            self.retire_tracking(pubkey).await?;
             accessor.delete().await?;
         }
         result.map(|_| ())

@@ -22,9 +22,9 @@ pub(crate) enum Op {
     HttpFetch,
     /// Applying an update from an active subscription, including time waiting for its Engine lease.
     Apply,
-    /// Non-confined delegation materialization, including assessment and rescue.
+    /// Non-confined delegation finalization after assessment and dependency acquisition.
     Delegate,
-    /// Handling one undelegation event, including any projected ATA lookup.
+    /// Handling one undelegation confirmation, including any projected ATA lookup.
     Undelegate,
     /// One provider request, including response decoding.
     HttpAttempt,

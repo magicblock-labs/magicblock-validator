@@ -1,6 +1,6 @@
 //! Resolves HTTP fetches and ATA companions, then materializes complete account images.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use delegation_program_api::pda::delegation_record_pda_from_delegated_account;
 use mbv_core::token_programs::EATA_PROGRAM_ID;
@@ -31,6 +31,7 @@ impl<'engine> Acquisition<'engine> {
         &mut self,
         plan: &FetchPlan<'_>,
         fetched: &FetchedAccounts,
+        raw_companions: &mut BTreeMap<Pubkey, AccountBuilder>,
     ) -> Result<Vec<Delegation>> {
         let mut atas = Vec::new();
         for pending in &plan.accounts {
@@ -63,8 +64,9 @@ impl<'engine> Acquisition<'engine> {
                 let Some(account) = ata::project(pubkey, base.clone(), &backing, slot) else {
                     continue;
                 };
-                let raw =
-                    self.raw.entry(eata).or_insert_with(|| ata::normalize_raw(delegated.clone()));
+                let raw = raw_companions
+                    .entry(eata)
+                    .or_insert_with(|| ata::normalize_raw(delegated.clone()));
                 if delegated.read().slot() > raw.read().slot() {
                     *raw = ata::normalize_raw(delegated.clone());
                 }
@@ -156,7 +158,7 @@ impl<'engine> Acquisition<'engine> {
         if unsubscribe {
             self.sync.unsubscribe([pubkey]).await;
         }
-        self.complete(pubkey);
+        self.finish_target(pubkey);
         Ok(())
     }
 }

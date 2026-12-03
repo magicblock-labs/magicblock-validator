@@ -165,7 +165,9 @@ stream changes slots. HTTP acquisition validates fetched account and record imag
 instead and can restore an existing delegation without observing its creation.
 
 On a matched delegation, ChainSync retires ordinary mirror coverage before
-activation. A local delegation restores ownership, acquires action dependencies,
+activation. If activation fails, it evicts the retired local mirror if it is
+still uncovered and no newer than the delegation, so a later request can retry.
+A local delegation restores ownership, acquires action dependencies,
 then materializes the account and executes its actions in one Engine transaction.
 A confined account is materialized directly, without dependencies, actions, or
 rescue. An eATA delegated to this validator projects onto a matching ATA,
@@ -179,12 +181,13 @@ the live ER token balance, and it can be evicted independently of the projection
 Explicit raw acquisition uses the same policy; undelegated raw accounts are
 ordinary subscribed mirrors.
 
-Optional AML assessment checks distinct post-delegation action signers. Rejected
-signers, invalid actions, and activation failures enter rescue undelegation unless
-local state already supersedes that delegation. Assessment service failures and
-dependency-acquisition failures propagate without rescue. Successful rescue
-scheduling can let acquisition succeed, but does not mean the intended actions
-ran or on-chain undelegation completed.
+Optional AML assessment checks distinct post-delegation action signers before
+acquiring their action dependencies. Rejected signers, invalid actions, and
+activation failures enter rescue undelegation unless local state already
+supersedes that delegation. Assessment service failures and dependency-acquisition
+failures propagate without rescue. Successful rescue scheduling can let
+acquisition succeed, but does not mean the intended actions ran or on-chain
+undelegation completed.
 
 **Undelegation has two separate signals:**
 
@@ -208,8 +211,9 @@ ChainSync refreshes resident raw images and eligible projections independently.
 Transaction-based detection
 accepts ordinary `Undelegate` instructions only when their validator matches this
 Engine's authority; timeout rollback detection remains authority-unfiltered.
-Both paths resolve static message keys only; accounts referenced through address
-lookup tables are unsupported.
+Both paths resolve static keys and any address lookup table keys already provided
+by the confirmed transaction metadata. Transactions with incomplete lookup
+metadata are skipped.
 
 ## Freshness and recovery
 

@@ -4,6 +4,7 @@ use delegation_program_api::{
 use engine::testkit::TestEngine;
 use hyper::StatusCode;
 use keeper::testkit::{V42_ID, store_v42, v42_builder};
+use nucleus::testkit::v42_sum;
 use solana_account::{AccountMode, AccountSharedData, ReadableAccount};
 use solana_program_pack::Pack;
 use spl_token::state::Account as TokenAccount;
@@ -27,24 +28,33 @@ const LOCAL_BALANCE: i64 = 9;
 const NEWER_SLOT: u64 = 20;
 const BUFFERED_SLOT: u64 = 100;
 
-/// Ordinary, confined, and projected gRPC delegations retire tracking and reject buffered updates and confirmations.
+/// gRPC activation retires tracking and rejects buffered updates, including on dependency failure.
 #[tokio::test]
 async fn grpc_delegation_retires_tracking_and_rejects_buffered_mirror_updates() {
     let mut engine = TestEngine::new().await;
     let chain_sync = start_handler_sync(&mut engine, None);
     let mut cases = Vec::new();
-    for mode in [AccountMode::Delegated, AccountMode::Magic] {
+    for (mode, dependency_fails) in [
+        (AccountMode::Delegated, false),
+        (AccountMode::Magic, false),
+        (AccountMode::Delegated, true),
+    ] {
         let key = Pubkey::new_unique();
+        let local_mode =
+            if dependency_fails { AccountMode::Mirrored } else { AccountMode::Missing };
         engine
             .accounts()
             .store(&[(
                 key,
-                v42_builder(LOCAL_BALANCE, AccountMode::Missing).slot(CONTEXT_SLOT).build(),
+                v42_builder(LOCAL_BALANCE, local_mode).slot(CONTEXT_SLOT).build(),
             )])
             .unwrap();
         let authority =
             if mode == AccountMode::Magic { Pubkey::default() } else { engine.authority() };
-        let (_, record) = delegation_images(key, V42_ID, authority, DELEGATION_SLOT, &[]);
+        // Missing readonly dependencies require WebSocket, which this fixture omits.
+        let action = dependency_fails.then(|| v42_sum(key, &[Pubkey::new_unique()]));
+        let (_, record) =
+            delegation_images(key, V42_ID, authority, DELEGATION_SLOT, action.as_slice());
         let mut account = v42_builder(V42_INITIAL, mode).slot(DELEGATION_SLOT);
         if mode == AccountMode::Magic {
             account = account.lamports(0);
@@ -57,6 +67,7 @@ async fn grpc_delegation_retires_tracking_and_rejects_buffered_mirror_updates() 
                 source_program: V42_ID,
                 record: record.data,
             },
+            dependency_fails,
         ));
     }
     let Ata {
@@ -77,8 +88,9 @@ async fn grpc_delegation_retires_tracking_and_rejects_buffered_mirror_updates() 
             account,
             record,
         },
+        false,
     ));
-    for (key, delegation) in cases {
+    for (key, delegation, dependency_fails) in cases {
         let mode = delegation.account.read().mode();
         let slot = delegation.account.read().slot();
         let sub = AccountSubscription { pubkey: key, program: None };
@@ -89,10 +101,21 @@ async fn grpc_delegation_retires_tracking_and_rejects_buffered_mirror_updates() 
             // Delegation must also retire tracking when only its gRPC copy remains.
             worker.coverage.lost(Source::WebSocket, key);
         }
-        within(worker.handle_grpc(grpc::Event::Delegated(delegation))).await.unwrap();
-        let accepted = engine.get_account(key).unwrap();
-        assert_eq!(accepted.mode(), mode);
-        assert_eq!(accepted.slot(), slot);
+        if dependency_fails {
+            let completion = within(worker.execute(Work::Delegated(delegation))).await;
+            assert!(matches!(
+                completion.result,
+                Err(Error::Subscribe(WebSocketError::Capacity))
+            ));
+        } else {
+            within(worker.handle_grpc(grpc::Event::Delegated(delegation))).await.unwrap();
+        }
+        let accepted = engine.get_account(key);
+        // Failed activation must leave the address absent so a later request can reacquire it.
+        assert_eq!(
+            accepted.as_ref().map(|account| (account.mode(), account.slot())),
+            (!dependency_fails).then_some((mode, slot))
+        );
         // An old filter acknowledgement cannot re-enable coverage after delegation.
         worker.coverage.confirmed(0, key, generation);
         assert!(!worker.coverage.ws_contains(sub));
@@ -112,7 +135,7 @@ async fn grpc_delegation_retires_tracking_and_rejects_buffered_mirror_updates() 
             })
             .await
             .unwrap();
-        assert_eq!(engine.get_account(key).unwrap(), accepted);
+        assert_eq!(engine.get_account(key), accepted);
     }
     assert_eq!(
         engine.get_account(eata).unwrap().mode(),
@@ -690,7 +713,6 @@ impl Worker<'_> {
 #[tokio::test]
 async fn event_loop_drains_while_acquisition_or_leases_are_pending() {
     use crate::{AccountProperty, ChainSyncAccount, http::Fetcher, websocket::Pool};
-    use nucleus::testkit::v42_sum;
 
     for lifecycle in [false, true] {
         let mut engine = TestEngine::new().await;
@@ -877,7 +899,14 @@ async fn scheduler_ordering_and_deferred_coverage_checks() {
         LOCAL_BALANCE.to_le_bytes()
     );
     // A last-source eviction can already be queued when a fresh subscription restores coverage.
-    worker.execute(Work::Evict { pubkey: a, cached: false }).await.result.unwrap();
+    worker
+        .execute(Work::Evict {
+            pubkey: a,
+            reason: Eviction::CoverageLost,
+        })
+        .await
+        .result
+        .unwrap();
     assert!(engine.get_account(a).is_some());
     drop(worker);
     drop(sync);

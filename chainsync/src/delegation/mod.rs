@@ -1,8 +1,6 @@
 //! Restored delegation state, record validation, and activation policy.
 
 mod activation;
-#[cfg(test)]
-use activation::PreparedDelegation;
 
 use delegation_program_api::state::DelegationRecord;
 use magic_program_api::{

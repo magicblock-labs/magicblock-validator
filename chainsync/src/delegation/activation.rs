@@ -19,8 +19,8 @@ use crate::{
 };
 
 impl ChainSync {
-    /// Decrypts actions and adds their dependencies to the current wave without taking leases.
-    pub(crate) fn prepare_delegation(
+    /// Decrypts and assesses actions before adding their dependencies. Call without account leases.
+    pub(crate) async fn prepare_delegation(
         &self,
         delegation: Delegation,
         dependencies: &mut BTreeMap<Pubkey, AccountProperty>,
@@ -32,11 +32,17 @@ impl ChainSync {
             source_program,
         } = delegation;
         let appended = appended(&record).ok_or(Error::Record("record too short"))?;
-        // Retain decoding errors with the validated delegation so materialization
-        // can schedule rescue instead of trying to fetch unusable action dependencies.
-        let actions = self.decode_actions(appended);
-        if let Ok(Some(actions)) = &actions {
-            collect_dependencies(dependencies, pubkey, actions);
+        // Retain invalid actions and definitive rejections for activation rescue.
+        let mut actions = self.decode_actions(appended);
+        if let (Some(aml), Ok(Some(instructions))) = (&self.aml, &actions) {
+            // An unavailable service is not a rejection: propagate the error without rescue.
+            let rejected = aml::check(aml, instructions).await?;
+            if !rejected.is_empty() {
+                actions = Err(aml::Error::Rejected(rejected).into());
+            }
+        }
+        if let Ok(Some(instructions)) = &actions {
+            collect_dependencies(dependencies, pubkey, instructions);
         }
         Ok(PreparedDelegation {
             pubkey,
@@ -55,29 +61,22 @@ impl ChainSync {
         Ok(Some(actions.decrypt_with_keypair(self.engine.signer())?))
     }
 
-    /// Activates a delegation whose action dependencies have already been acquired.
-    /// Invalid actions, rejected signers, and materialization failures enter rescue;
-    /// an unavailable assessment service returns an error without rescue.
-    pub(crate) async fn materialize_delegation(&self, prepared: PreparedDelegation) -> Result<()> {
+    /// Completes a prepared delegation after its dependencies are acquired. This is shared by
+    /// streamed and fetched delegations and may schedule rescue instead of running actions.
+    pub(crate) async fn finalize_delegation(&self, prepared: PreparedDelegation) -> Result<()> {
         let _timer = metrics::time(Op::Delegate);
         let PreparedDelegation {
             pubkey,
             account,
-            mut actions,
+            actions,
             source_program,
         } = prepared;
-        // An unavailable AML service is not a rejection: return without scheduling rescue.
-        if let (Some(aml), Ok(Some(instructions))) = (&self.aml, &actions) {
-            let rejected = aml::check(aml, instructions).await?;
-            if !rejected.is_empty() {
-                actions = Err(aml::Error::Rejected(rejected).into());
-            }
-        }
         let result = match actions {
             Ok(actions) => {
                 let actions = actions.map(|actions| PostFinalize { source_program, actions });
                 let accessor = self.engine.account(pubkey).await?;
-                self.activate(accessor, account.clone(), source_program, actions).await
+                self.write_delegated_image(accessor, account.clone(), source_program, actions)
+                    .await
             }
             Err(error) => Err(error),
         };
@@ -122,13 +121,14 @@ impl ChainSync {
             source_program,
             actions: vec![action],
         };
-        self.activate(accessor, account, source_program, Some(rescue)).await?;
+        self.write_delegated_image(accessor, account, source_program, Some(rescue))
+            .await?;
         metrics::rescue("scheduled");
         Ok(())
     }
 
-    /// Activation and rescue share the same conditional Magic ATA takeover policy.
-    async fn activate(
+    /// Writes an image and its actions in one Engine transaction, preserving conditional ATA takeover.
+    async fn write_delegated_image(
         &self,
         accessor: AccountAccessor<'_>,
         account: AccountBuilder,
@@ -168,13 +168,13 @@ fn collect_dependencies(
     }
 }
 
-/// Delegated account and action-decoding result held while action dependencies are fetched.
+/// Delegated account and assessed actions held while action dependencies are fetched.
 pub(crate) struct PreparedDelegation {
     pub(crate) pubkey: Pubkey,
-    pub(super) account: AccountBuilder,
-    /// Decrypted actions, or a decoding/decryption error that requires rescue undelegation.
+    account: AccountBuilder,
+    /// Actions that passed preparation, or an error requiring rescue undelegation.
     pub(super) actions: Result<Option<Vec<Instruction>>>,
     /// Original owning program from the validated delegation record.
     /// For an eATA projection, this is the eATA program, not the ATA's token program.
-    pub(super) source_program: Pubkey,
+    source_program: Pubkey,
 }

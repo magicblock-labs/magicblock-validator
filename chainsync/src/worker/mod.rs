@@ -5,7 +5,7 @@ mod scheduler;
 
 use self::{
     coverage::{Coverage, Source, Ticket, UpdateSource},
-    operations::{Completion, Operations, Update, Work},
+    operations::{Completion, Eviction, Operations, Update, Work},
     scheduler::{Scheduler, WORK_LIMIT},
 };
 use crate::{
@@ -131,7 +131,7 @@ impl<'a> Worker<'a> {
                 Some(completion) = running.next(), if !running.is_empty() => self.complete(completion)?,
                 pubkey = evictions.recv() => {
                     let Some(pubkey) = pubkey else { return Ok(()) };
-                    self.scheduler.admit(Work::Evict { pubkey, cached: true })?;
+                    self.scheduler.admit(Work::Evict { pubkey, reason: Eviction::CachePressure })?;
                 }
             }
         }
@@ -148,7 +148,7 @@ impl<'a> Worker<'a> {
     fn control(&mut self, control: Control) {
         match control {
             Control::Retire { pubkey, reply } => {
-                let _ = reply.send(self.unsubscribe_account(pubkey));
+                let _ = reply.send(self.retire_account_routes(pubkey));
             }
             Control::SubscriptionCurrent { ticket, reply } => {
                 let _ = reply.send(Ok(self.coverage.is_current(ticket)));
@@ -160,7 +160,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Revoke coverage before acknowledging retirement to an operation holding an Engine lease.
-    fn unsubscribe_account(&mut self, pubkey: Pubkey) -> Result<()> {
+    fn retire_account_routes(&mut self, pubkey: Pubkey) -> Result<()> {
         for sub in AccountSubscription::for_account(pubkey) {
             if self.coverage.remove(sub) {
                 self.grpc_client(sub.pubkey).command(Command::Remove(sub.pubkey));
@@ -214,7 +214,10 @@ impl<'a> Worker<'a> {
         let Some(local) = self.coverage.lost(source, pubkey) else { return Ok(()) };
         self.grpc_client(pubkey).command(Command::Remove(pubkey));
         if !self.coverage.covers(local) {
-            self.scheduler.admit(Work::Evict { pubkey: local, cached: false })?;
+            self.scheduler.admit(Work::Evict {
+                pubkey: local,
+                reason: Eviction::CoverageLost,
+            })?;
         }
         Ok(())
     }

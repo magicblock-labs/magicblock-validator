@@ -37,8 +37,17 @@ pub(super) enum Work {
     },
     Evict {
         pubkey: Pubkey,
-        cached: bool,
+        reason: Eviction,
     },
+}
+
+pub(super) enum Eviction {
+    /// Honor a cache eviction only while the image is still outside the recency cache.
+    CachePressure,
+    /// Delete a mirror only if no other source still tracks it.
+    CoverageLost,
+    /// Like coverage loss, but preserve images newer than the failed activation.
+    ActivationFailed(u64),
 }
 
 /// Ordinary images stay in their account lane; raw eATA observations require multi-account acquisition.
@@ -103,26 +112,26 @@ impl Operations<'_> {
                     pubkey,
                     "delegation failed",
                     None,
-                    self.delegated(delegation).await,
+                    self.on_delegation(delegation).await,
                 )
             }
             Work::UndelegationRequested { pubkey, slot } => (
                 pubkey,
                 "undelegation scheduling failed",
                 None,
-                self.undelegation_requested(pubkey, slot).await,
+                self.on_undelegation_request(pubkey, slot).await,
             ),
             Work::Undelegated { target, slot } => (
                 target.pubkey,
                 "undelegation failed",
                 None,
-                self.undelegated(target, slot).await,
+                self.on_undelegation_confirmed(target, slot).await,
             ),
-            Work::Evict { pubkey, cached } => (
+            Work::Evict { pubkey, reason } => (
                 pubkey,
                 "eviction failed",
                 None,
-                self.evict(pubkey, cached).await,
+                self.evict(pubkey, reason).await,
             ),
         };
         if let Err(error) = &result {
@@ -140,20 +149,27 @@ impl Operations<'_> {
         result.await.map_err(|_| EngineError::ShuttingDown)?
     }
 
-    /// Retirement is acknowledged only after coverage is revoked and transport removal is queued.
-    pub(super) async fn unsubscribe_account(&self, pubkey: Pubkey) -> Result<()> {
+    /// Asks the worker to revoke all routes to a local account and queue transport removal.
+    pub(super) async fn retire_tracking(&self, pubkey: Pubkey) -> Result<()> {
         self.control(|reply| Control::Retire { pubkey, reply }).await
     }
 
-    /// Recheck eligibility under the Engine lease, including coverage restored while waiting for it.
-    async fn evict(&self, pubkey: Pubkey, cached: bool) -> Result<()> {
+    /// Checks the reason-specific cache, freshness and coverage guards under the lease before deletion.
+    pub(super) async fn evict(&self, pubkey: Pubkey, reason: Eviction) -> Result<()> {
         let accessor = self.sync.engine.account(pubkey).await?;
-        let accessor =
-            if cached { accessor.into_cached_eviction() } else { accessor.into_eviction() };
+        let accessor = match reason {
+            Eviction::CachePressure => accessor.into_cached_eviction(),
+            Eviction::ActivationFailed(slot)
+                if accessor.observed().is_some_and(|(_, observed)| observed > slot) =>
+            {
+                return Ok(());
+            }
+            Eviction::CoverageLost | Eviction::ActivationFailed(_) => accessor.into_eviction(),
+        };
         let Some(accessor) = accessor else { return Ok(()) };
-        if cached {
+        if matches!(reason, Eviction::CachePressure) {
             // Keep the lease until removal is queued, before another caller can reacquire.
-            self.unsubscribe_account(pubkey).await?;
+            self.retire_tracking(pubkey).await?;
         } else if self.control(|reply| Control::Covered { pubkey, reply }).await? {
             return Ok(());
         }
@@ -173,7 +189,7 @@ impl Operations<'_> {
             Update::Mirror(account) => account,
             Update::Refresh(slot) => {
                 let target = SyncTarget::new(accessor, AccountProperty::Readonly);
-                self.sync.sync(vec![target], Some(slot)).await?;
+                self.sync.sync_leased(vec![target], Some(slot)).await?;
                 return Ok(());
             }
         };

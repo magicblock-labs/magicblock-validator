@@ -6,7 +6,7 @@ use solana_account::{AccountMode, ReadableAccount};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 
-use super::{Delegation, PreparedDelegation};
+use super::Delegation;
 use crate::support::{
     DELEGATION_SLOT, SERVICE_ERROR, UNAVAILABLE, V42_INITIAL, config,
     delegation as delegation_images,
@@ -18,7 +18,7 @@ use crate::{AmlConfig, Error, aml};
 
 const LOCAL_BALANCE: i64 = 9;
 
-/// AML failures do not rescue; distinct rejected signers and invalid actions each schedule one rescue.
+/// Unavailable AML leaves activation pending; rejected or invalid actions skip dependencies and rescue.
 #[tokio::test]
 async fn aml_errors_skip_rescue_but_rejected_signers_and_invalid_actions_schedule_it() {
     let mut engine = magic::engine().await;
@@ -29,28 +29,40 @@ async fn aml_errors_skip_rescue_but_rejected_signers_and_invalid_actions_schedul
         timeout: Duration::from_secs(5),
     });
     let chain_sync = start(&mut engine, config);
+    let authority = engine.authority();
+    let make_delegation = |key, actions: &[Instruction]| {
+        let (_, record) = delegation_images(key, V42_ID, authority, DELEGATION_SLOT, actions);
+        Delegation {
+            pubkey: key,
+            account: v42_builder(V42_INITIAL, AccountMode::Delegated).slot(DELEGATION_SLOT),
+            source_program: V42_ID,
+            record: record.data,
+        }
+    };
+    let mut dependencies = BTreeMap::new();
     for (status, body) in
         [(StatusCode::SERVICE_UNAVAILABLE, SERVICE_ERROR), (StatusCode::OK, "invalid")]
     {
         let key = Pubkey::new_unique();
-        let prepared = PreparedDelegation {
-            pubkey: key,
-            account: v42_builder(V42_INITIAL, AccountMode::Delegated).slot(DELEGATION_SLOT),
-            source_program: V42_ID,
-            actions: Ok(Some(vec![Instruction::new_with_bytes(
-                V42_ID,
-                &[],
-                vec![AccountMeta::new(key, true)],
-            )])),
-        };
+        let action = Instruction::new_with_bytes(
+            V42_ID,
+            &[],
+            vec![AccountMeta::new(key, true), AccountMeta::new(Pubkey::new_unique(), false)],
+        );
+        let delegation = make_delegation(key, &[action]);
         let script = async {
             http.next().await.respond(status, body);
         };
-        let result = scripted(chain_sync.materialize_delegation(prepared), script).await;
+        let result = scripted(
+            chain_sync.prepare_delegation(delegation, &mut dependencies),
+            script,
+        )
+        .await;
         assert!(matches!(
             result,
             Err(Error::Aml(aml::Error::Status(_) | aml::Error::Json(_)))
         ));
+        assert!(dependencies.is_empty());
         assert!(engine.get_account(key).is_none());
         assert_eq!(intents(&engine), 0);
     }
@@ -67,13 +79,8 @@ async fn aml_errors_skip_rescue_but_rejected_signers_and_invalid_actions_schedul
             AccountMeta::new(Pubkey::new_unique(), false),
         ],
     );
-    let prepared = PreparedDelegation {
-        pubkey: key,
-        account: v42_builder(V42_INITIAL, AccountMode::Delegated).slot(DELEGATION_SLOT),
-        source_program: V42_ID,
-        // Duplicates within and across actions must still assess each signer once.
-        actions: Ok(Some(vec![action.clone(), action])),
-    };
+    // Duplicates within and across actions must still assess each signer once.
+    let delegation = make_delegation(key, &[action.clone(), action]);
     let script = async {
         let mut assessed = Vec::new();
         for _ in 0..2 {
@@ -88,7 +95,14 @@ async fn aml_errors_skip_rescue_but_rejected_signers_and_invalid_actions_schedul
         expected.sort_unstable();
         assert_eq!(assessed, expected);
     };
-    scripted(chain_sync.materialize_delegation(prepared), script).await.unwrap();
+    let prepared = scripted(
+        chain_sync.prepare_delegation(delegation, &mut dependencies),
+        script,
+    )
+    .await
+    .unwrap();
+    assert!(dependencies.is_empty());
+    within(chain_sync.finalize_delegation(prepared)).await.unwrap();
     assert!(!http.pending());
     assert_eq!(
         engine.get_account(key).unwrap().mode(),
@@ -96,20 +110,12 @@ async fn aml_errors_skip_rescue_but_rejected_signers_and_invalid_actions_schedul
     );
     assert_eq!(intents(&engine), 1);
     let invalid = Pubkey::new_unique();
-    let (_, mut record) =
-        delegation_images(invalid, V42_ID, engine.authority(), DELEGATION_SLOT, &[]);
-    record.data.push(255);
-    let delegation = Delegation {
-        pubkey: invalid,
-        account: v42_builder(V42_INITIAL, AccountMode::Delegated).slot(DELEGATION_SLOT),
-        source_program: V42_ID,
-        record: record.data,
-    };
-    let mut dependencies = BTreeMap::new();
-    let prepared = chain_sync.prepare_delegation(delegation, &mut dependencies).unwrap();
+    let mut delegation = make_delegation(invalid, &[]);
+    delegation.record.push(255);
+    let prepared = chain_sync.prepare_delegation(delegation, &mut dependencies).await.unwrap();
     assert!(dependencies.is_empty());
     assert!(matches!(&prepared.actions, Err(Error::Actions(_))));
-    within(chain_sync.materialize_delegation(prepared)).await.unwrap();
+    within(chain_sync.finalize_delegation(prepared)).await.unwrap();
     assert_eq!(
         engine.get_account(invalid).unwrap().mode(),
         AccountMode::Undelegating
