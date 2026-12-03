@@ -128,6 +128,19 @@ pub(in crate::execution) async fn resolve_pending_signature(
     pending: &PendingTransaction,
     slot: &mut ExecutorSlot,
 ) -> IntentExecutorResult<Option<TransactionResult<()>>> {
+    let stop = slot.stop.clone();
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => Err(IntentExecutorError::Shutdown),
+        result = poll_pending_signature(client, pending, slot) => result,
+    }
+}
+
+async fn poll_pending_signature(
+    client: &IntentExecutionClient,
+    pending: &PendingTransaction,
+    slot: &mut ExecutorSlot,
+) -> IntentExecutorResult<Option<TransactionResult<()>>> {
     const MAX_CONSECUTIVE_ANOMALIES: u8 = 5;
 
     let mut consecutive_anomalies = 0u8;
