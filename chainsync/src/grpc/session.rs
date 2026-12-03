@@ -228,9 +228,9 @@ impl Session {
         self.refresh(sink).await
     }
 
-    /// Forwards DLP releases from the stream's successful-transaction filter, including CPI.
-    /// Ordinary releases must name this Engine's authority; timeout rollbacks are unfiltered.
-    /// Account indices use static message keys; lookup-table keys are unsupported.
+    /// Forwards confirmed DLP undelegations from successful transactions, including CPI.
+    /// Ordinary undelegations must name this Engine's authority; timeout rollbacks are unfiltered.
+    /// Account indices use static keys and any resolved lookup-table keys from the event metadata.
     async fn transaction(&mut self, update: SubscribeUpdateTransaction) -> Result<()> {
         self.matcher.set_slot(update.slot);
         let transaction = update.transaction.ok_or(Error::Protocol("missing transaction"))?;

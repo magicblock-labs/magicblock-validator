@@ -6,33 +6,72 @@ use delegation_program_api::{
 use mbv_core::token_programs::{EATA_PROGRAM_ID, try_derive_eata_address_and_bump};
 use smallvec::SmallVec;
 use solana_pubkey::Pubkey;
-use yellowstone_grpc_proto::prelude::SubscribeUpdateTransactionInfo;
+use yellowstone_grpc_proto::prelude::{
+    Message, SubscribeUpdateTransactionInfo, TransactionStatusMeta,
+};
+
+type UndelegatedAccounts = SmallVec<[UndelegatedAccount; 1]>;
 
 /// Finds distinct undelegated accounts in a successful transaction and its CPIs.
-/// Ordinary releases must name this authority; timeout rollbacks remain authority-unfiltered.
+/// Ordinary undelegations must name this authority; timeout rollbacks remain authority-unfiltered.
 /// Reference lookup failures abort decoding rather than return a partial target list.
 pub(super) fn undelegated_accounts(
     tx: &SubscribeUpdateTransactionInfo,
     authority: Pubkey,
-) -> Result<SmallVec<[UndelegatedAccount; 1]>> {
+) -> Result<UndelegatedAccounts> {
     let meta = tx.meta.as_ref().ok_or(Error::Protocol("missing transaction metadata"))?;
-    let transaction =
-        tx.transaction.as_ref().ok_or(Error::Protocol("missing transaction message"))?;
-    let message = transaction
-        .message
+    let message = tx
+        .transaction
         .as_ref()
+        .and_then(|transaction| transaction.message.as_ref())
         .ok_or(Error::Protocol("missing transaction message"))?;
-    // Lookup-table transactions are outside the supported contract. Ignore
-    // them without attempting partial lifecycle decoding or stopping the feed.
     if !message.address_table_lookups.is_empty() {
-        return Ok(SmallVec::new());
+        return decode_alt_undelegations(message, meta, authority);
     }
-    let key = |index: usize| {
-        let bytes = message
-            .account_keys
-            .get(index)
-            .ok_or(Error::Protocol("invalid account index"))?;
-        pubkey(bytes)
+    decode_undelegations(message, meta, authority, &[message.account_keys.as_slice()])
+}
+
+/// Temporary compatibility with the committor's v0 ALT fallback. Remove this path
+/// when that fallback is retired.
+fn decode_alt_undelegations(
+    message: &Message,
+    meta: &TransactionStatusMeta,
+    authority: Pubkey,
+) -> Result<UndelegatedAccounts> {
+    let (mut writable, mut readonly) = (0, 0);
+    for lookup in &message.address_table_lookups {
+        writable += lookup.writable_indexes.len();
+        readonly += lookup.readonly_indexes.len();
+    }
+    // Incomplete metadata can shift indices. Do not decode partial results.
+    if writable != meta.loaded_writable_addresses.len()
+        || readonly != meta.loaded_readonly_addresses.len()
+    {
+        return Ok(UndelegatedAccounts::new());
+    }
+    let segments = [
+        message.account_keys.as_slice(),
+        meta.loaded_writable_addresses.as_slice(),
+        meta.loaded_readonly_addresses.as_slice(),
+    ];
+    decode_undelegations(message, meta, authority, &segments)
+}
+
+/// Decodes undelegations and attaches projection identity using execution-order key segments.
+fn decode_undelegations(
+    message: &Message,
+    meta: &TransactionStatusMeta,
+    authority: Pubkey,
+    key_segments: &[&[Vec<u8>]],
+) -> Result<UndelegatedAccounts> {
+    let key = |mut index: usize| {
+        for keys in key_segments {
+            if let Some(bytes) = keys.get(index) {
+                return pubkey(bytes);
+            }
+            index -= keys.len();
+        }
+        Err(Error::Protocol("invalid account index"))
     };
     let dlp = delegation_program_api::id();
     let outer = message
@@ -40,7 +79,7 @@ pub(super) fn undelegated_accounts(
         .iter()
         .map(|ix| (ix.program_id_index, &ix.accounts, &ix.data));
     let inner = meta.inner_instructions.iter().flat_map(|group| &group.instructions);
-    let mut accounts = SmallVec::<[UndelegatedAccount; 1]>::new();
+    let mut accounts = UndelegatedAccounts::new();
     for (program_index, account_indices, data) in
         outer.chain(inner.clone().map(|ix| (ix.program_id_index, &ix.accounts, &ix.data)))
     {
@@ -50,7 +89,6 @@ pub(super) fn undelegated_accounts(
         // DLP dispatches on the first discriminator byte and ignores the remaining bytes.
         let Some(&tag) = data.first() else { continue };
         let Ok(discriminator) = DlpDiscriminator::try_from(tag) else { continue };
-        // Resolve instruction-account positions through the transaction's static key indices.
         let account = |position, missing| {
             let index = *account_indices.get(position).ok_or(Error::Protocol(missing))?;
             key(usize::from(index))
@@ -70,13 +108,13 @@ pub(super) fn undelegated_accounts(
         let pubkey = account(position, "missing undelegated account")?;
         accounts.push(UndelegatedAccount { pubkey, eata_seeds: None });
     }
-    accounts.sort_unstable_by_key(|account| account.pubkey);
-    accounts.dedup_by_key(|account| account.pubkey);
     if accounts.is_empty() {
         return Ok(accounts);
     }
+    accounts.sort_unstable_by_key(|account| account.pubkey);
+    accounts.dedup_by_key(|account| account.pubkey);
 
-    // A callback can supply identity only for a release already accepted above.
+    // A callback can supply identity only for an undelegation already accepted above.
     // Its seeds must derive that exact PDA, so no instruction nesting match is needed.
     for ix in inner {
         let Some(seeds) = ix.data.strip_prefix(&EXTERNAL_UNDELEGATE_DISCRIMINATOR) else {

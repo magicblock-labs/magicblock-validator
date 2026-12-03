@@ -18,7 +18,7 @@ use engine::{Engine, testkit::TestEngine};
 use futures::StreamExt;
 use mbv_core::token_programs::{EATA_PROGRAM_ID, derive_eata};
 use solana_account::AccountMode;
-use solana_sdk_ids::sysvar::clock;
+use solana_sdk_ids::{system_program, sysvar::clock};
 use tokio::{
     sync::mpsc,
     time::{self, Instant},
@@ -27,9 +27,9 @@ use yellowstone_grpc_client::GeyserGrpcClient;
 use yellowstone_grpc_proto::{
     geyser::subscribe_update::UpdateOneof,
     prelude::{
-        CompiledInstruction, InnerInstruction, InnerInstructions, Message, SubscribeUpdateAccount,
-        SubscribeUpdateAccountInfo, SubscribeUpdateTransactionInfo, Transaction,
-        TransactionStatusMeta,
+        CompiledInstruction, InnerInstruction, InnerInstructions, Message,
+        MessageAddressTableLookup, SubscribeUpdateAccount, SubscribeUpdateAccountInfo,
+        SubscribeUpdateTransactionInfo, Transaction, TransactionStatusMeta,
     },
 };
 
@@ -409,8 +409,8 @@ async fn plugin_applies_account_and_dlp_filters_and_preserves_clock_after_rebuil
     engine.close().await;
 }
 
-/// Outer/CPI releases require local authority, except timeout rollback; targets deduplicate
-/// and malformed CPI cannot return partial results. Only matching callback seeds route a projection.
+/// Static and loaded keys resolve the same undelegations and matching callback seeds. Targets
+/// deduplicate, rollback bypasses the authority filter, and malformed data yields no partial results.
 #[test]
 fn undelegation_decoder_validates_targets_and_callback_seeds() {
     let wallet = Pubkey::new_unique();
@@ -420,16 +420,16 @@ fn undelegation_decoder_validates_targets_and_callback_seeds() {
     let callback = |wallet: Pubkey| {
         let seeds = vec![wallet.to_bytes().to_vec(), mint.to_bytes().to_vec()];
         InnerInstruction {
-            program_id_index: 3,
-            accounts: vec![1],
+            program_id_index: 4,
+            accounts: vec![3],
             data: [EXTERNAL_UNDELEGATE_DISCRIMINATOR.as_slice(), &borsh::to_vec(&seeds).unwrap()]
                 .concat(),
             ..Default::default()
         }
     };
     let outer = CompiledInstruction {
-        program_id_index: 0,
-        accounts: vec![2, 1],
+        program_id_index: 1,
+        accounts: vec![0, 3],
         data: DlpDiscriminator::Undelegate.to_vec(),
     };
     // The CPI repeats the same release so decoding must collapse it to one target.
@@ -443,9 +443,10 @@ fn undelegation_decoder_validates_targets_and_callback_seeds() {
         transaction: Some(Transaction {
             message: Some(Message {
                 account_keys: vec![
-                    delegation_program_api::id().to_bytes().to_vec(),
-                    target.to_bytes().to_vec(),
                     authority.to_bytes().to_vec(),
+                    delegation_program_api::id().to_bytes().to_vec(),
+                    system_program::ID.to_bytes().to_vec(),
+                    target.to_bytes().to_vec(),
                     EATA_PROGRAM_ID.to_bytes().to_vec(),
                 ],
                 instructions: vec![
@@ -469,15 +470,31 @@ fn undelegation_decoder_validates_targets_and_callback_seeds() {
         }),
         ..Default::default()
     };
-    assert_eq!(
-        undelegated_accounts(&tx, authority).unwrap().as_slice(),
-        &[UndelegatedAccount {
-            pubkey: target,
-            eata_seeds: Some([wallet, mint])
-        }]
-    );
     let foreign = Pubkey::new_unique();
-    assert!(undelegated_accounts(&tx, foreign).unwrap().is_empty());
+    // Keep the instruction indices unchanged: static keys precede loaded writable and readonly keys.
+    let mut with_lookup = tx.clone();
+    let message = with_lookup.transaction.as_mut().unwrap().message.as_mut().unwrap();
+    message.versioned = true;
+    message.address_table_lookups.push(MessageAddressTableLookup {
+        account_key: Pubkey::new_unique().to_bytes().to_vec(),
+        writable_indexes: vec![0],
+        readonly_indexes: vec![1],
+    });
+    let meta = with_lookup.meta.as_mut().unwrap();
+    meta.loaded_readonly_addresses.push(message.account_keys.pop().unwrap());
+    meta.loaded_writable_addresses.push(message.account_keys.pop().unwrap());
+    for transaction in [&tx, &with_lookup] {
+        assert_eq!(
+            undelegated_accounts(transaction, authority).unwrap().as_slice(),
+            &[UndelegatedAccount {
+                pubkey: target,
+                eata_seeds: Some([wallet, mint])
+            }]
+        );
+        assert!(undelegated_accounts(transaction, foreign).unwrap().is_empty());
+    }
+    with_lookup.meta.as_mut().unwrap().loaded_writable_addresses.clear();
+    assert!(undelegated_accounts(&with_lookup, authority).unwrap().is_empty());
 
     // Mismatched seeds cannot redirect an authentic release to a different ATA.
     tx.meta.as_mut().unwrap().inner_instructions[0].instructions[1] = callback(foreign);
@@ -490,7 +507,7 @@ fn undelegation_decoder_validates_targets_and_callback_seeds() {
 
     // A timeout rollback has no validator account and must survive the authority filter.
     let inner = &mut tx.meta.as_mut().unwrap().inner_instructions[0].instructions[0];
-    inner.accounts = vec![1];
+    inner.accounts = vec![3];
     inner.data = DlpDiscriminator::UndelegateWithRollbackAfterTimeout.to_vec();
     assert_eq!(
         undelegated_accounts(&tx, foreign).unwrap().as_slice(),
