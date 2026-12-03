@@ -228,6 +228,11 @@ Both paths resolve static keys and any address lookup table keys already provide
 by the confirmed transaction metadata. Transactions with incomplete lookup
 metadata are skipped.
 
+`engine_chainsync_alt_undelegation_transactions` counts confirmed gRPC
+transaction observations that use lookup tables and yield at least one
+undelegation. Replays and redundant streams can count the same transaction more
+than once.
+
 ## Freshness and recovery
 
 An HTTP response's `context_slot` identifies the confirmed bank used for the read,

@@ -3,9 +3,9 @@
 use std::{sync::OnceLock, time::Duration};
 
 use nucleus::metrics::{
-    Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, MetricOperation,
-    MetricSpec, OperationCounters, OperationTimer, counter_vec, gauge_value, gauge_vec,
-    histogram_vec, with_metrics,
+    Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec,
+    MetricOperation, MetricSpec, OperationCounters, OperationTimer, counter, counter_vec,
+    gauge_value, gauge_vec, histogram_vec, with_metrics,
 };
 
 use crate::http::{BatchKind, Error as HttpError, Outcome};
@@ -87,6 +87,8 @@ struct Metrics {
     coverage_losses: IntCounterVec,
     /// Failures caught before activation and outcomes of rescue.
     activation_failures: IntCounterVec,
+    /// Confirmed ALT transaction observations that decoded at least one undelegation.
+    alt_undelegation_transactions: IntCounter,
     /// Completed HTTP attempts grouped by result category.
     http_attempts: IntCounterVec,
     /// WS attempt and gRPC outer-session failures grouped by transport.
@@ -142,6 +144,13 @@ pub(crate) fn init() {
                     "AML assessment errors, dependency depth exhaustion, and completed rescue attempts by outcome",
                 ),
                 &["outcome"],
+            ),
+            alt_undelegation_transactions: counter(
+                spec(
+                    "chainsync_alt_undelegation_transactions",
+                    "Confirmed gRPC transaction observations using address lookups that yielded an undelegation",
+                ),
+                0,
             ),
             http_attempts: counter_vec(
                 spec("chainsync_http_attempts", "HTTP attempt results"),
@@ -248,6 +257,13 @@ pub(crate) fn coverage_lost(source: Transport) {
 pub(crate) fn activation_failed(outcome: &'static str) {
     with_metrics(&METRICS, |metrics| {
         metrics.activation_failures.with_label_values(&[outcome]).inc()
+    });
+}
+
+/// Counts each decoded transaction observation, not each release or unique signature.
+pub(crate) fn alt_undelegation_transaction() {
+    with_metrics(&METRICS, |metrics| {
+        metrics.alt_undelegation_transactions.inc()
     });
 }
 
