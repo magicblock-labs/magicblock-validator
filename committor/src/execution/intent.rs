@@ -43,6 +43,7 @@ impl ExecutionContext {
     ) -> IntentExecutorResult<ExecutionOutput> {
         if let Some(pending) = PendingExecution::from_status(status) {
             report.progress.confirmed_commit = pending.confirmed_commit;
+            // Resolve the old transaction before building replacement work. It may still land.
             if resolve_outbox_transaction(
                 &self.intent_client,
                 &pending.transaction,

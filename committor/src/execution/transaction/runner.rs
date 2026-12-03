@@ -189,6 +189,7 @@ impl<'a> TransactionExecutor<'a> {
         if self.pending_transaction.is_none() && self.recovered_transaction.is_none() {
             self.recovered_transaction = self.recover_pending_from_outbox().await?;
         }
+        // Resolve a previously sent transaction before skipping an empty follow-up.
         if let Some(pending) = self.recovered_transaction {
             let confirmed = resolve_outbox_transaction(
                 &ctx.intent_client,
@@ -251,6 +252,7 @@ impl<'a> TransactionExecutor<'a> {
                 self.report.progress.transaction = TransactionProgress::Rejected(*signature);
             }
             let stop = !expired && self.recover(&execution_err).await?.is_break();
+            // Keep the signature if the callback deadline interrupts recovery.
             self.pending_transaction = None;
             if stop {
                 return Ok(Err(execution_err));
@@ -281,6 +283,7 @@ impl<'a> TransactionExecutor<'a> {
         &mut self,
     ) -> IntentExecutorResult<(PendingTransaction, Result<(), TransactionExecutionError>)> {
         let ctx = self.ctx;
+        // Keep this attempt's resources outside the cancellable preparation future.
         let cleanup = self.report.cleanup.push_mut(CleanupResources::default());
         let tx = prepare_transaction(
             &ctx.intent_client,
@@ -297,6 +300,7 @@ impl<'a> TransactionExecutor<'a> {
             blockhash: *tx.get_recent_blockhash(),
         };
         self.report.progress.transaction = TransactionProgress::Prepared(pending.signature);
+        // Record the signature and blockhash before sending so they survive a restart.
         ctx.outbox_client
             .set_intent_execution_stage(
                 self.intent_id,
@@ -310,6 +314,7 @@ impl<'a> TransactionExecutor<'a> {
             )
             .await?;
 
+        // Keep the same signature in memory if the callback deadline interrupts the send.
         self.pending_transaction = Some(pending);
         self.report.progress.transaction = TransactionProgress::Submitted(pending.signature);
         self.current_attempt += 1;
