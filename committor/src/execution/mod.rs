@@ -20,7 +20,6 @@ use metrics::metrics;
 use program::outbox::{CallbackBatch, ExecutionStage, MAX_RECORDED_REPAIRS, OutboxChanges};
 use progress::{ExecutionProgress, TransactionProgress};
 use solana_keypair::Keypair;
-use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use transaction::error::TransactionExecutionError;
 use worker::ExecutorSlot;
@@ -31,7 +30,7 @@ use crate::{
         error::{IntentExecutorError, IntentExecutorResult},
         preparation::cleanup_resources::CleanupResources,
     },
-    shared::account_state::TaskInfoProvider,
+    shared::{account_state::TaskInfoProvider, tasks::Task},
 };
 
 pub(crate) struct ExecutionContext {
@@ -114,17 +113,18 @@ pub(crate) struct IntentExecutionReport {
     patched_errors: Vec<String>,
     callback_results: Vec<Result<Signature, CallbackScheduleError>>,
     pending_callbacks: Vec<RecordedCallbacks>,
-    changes: OutboxChanges,
+    removed_actions: Vec<u64>,
+    pending_errors: Vec<String>,
 }
 
 impl IntentExecutionReport {
     pub(crate) fn add_patched_error(&mut self, value: TransactionExecutionError) {
         let message = value.to_string();
-        if self.patched_errors.len() + self.changes.patched_errors.len() < MAX_RECORDED_REPAIRS
+        if self.patched_errors.len() + self.pending_errors.len() < MAX_RECORDED_REPAIRS
             && !self.patched_errors.contains(&message)
-            && !self.changes.patched_errors.contains(&message)
+            && !self.pending_errors.contains(&message)
         {
-            self.changes.patched_errors.push(message);
+            self.pending_errors.push(message);
         }
     }
 
@@ -152,24 +152,33 @@ impl IntentExecutionReport {
         &mut self,
         intent_id: u64,
         ctx: &ExecutionContext,
-        stage: Option<(ExecutionStage, Vec<(Pubkey, u64)>)>,
+        replacement: Option<(ExecutionStage, &[Task])>,
     ) -> IntentExecutorResult<()> {
-        self.changes.callbacks =
-            self.pending_callbacks.iter().map(|record| record.batch.clone()).collect();
-        if self.changes.is_empty() && stage.is_none() {
+        let mut changes = OutboxChanges {
+            callbacks: self.pending_callbacks.iter().map(|record| record.batch.clone()).collect(),
+            patched_errors: self.pending_errors.clone(),
+            ..Default::default()
+        };
+        let stage = replacement.map(|(stage, tasks)| {
+            changes.stage_actions = tasks.iter().filter_map(Task::action_id).collect();
+            changes.removed_actions.clone_from(&self.removed_actions);
+            (stage, transaction::utils::recovery_commit_nonces(tasks))
+        });
+        if stage.is_none() && changes.is_empty() {
             return Ok(());
         }
-        ctx.outbox_client
-            .update_outbox_intent(intent_id, stage, self.changes.clone())
-            .await?;
+        let replacing = stage.is_some();
+        ctx.outbox_client.update_outbox_intent(intent_id, stage, changes).await?;
+        if replacing {
+            self.removed_actions.clear();
+        }
         let results = ctx
             .actions_callback_executor
             .submit(intent_id, &self.pending_callbacks, false)
             .await;
         self.callback_results.extend(results);
         self.pending_callbacks.clear();
-        self.patched_errors.append(&mut self.changes.patched_errors);
-        self.changes = OutboxChanges::default();
+        self.patched_errors.append(&mut self.pending_errors);
         Ok(())
     }
 }

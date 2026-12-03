@@ -50,6 +50,8 @@ pub(crate) fn process_update_outbox_intent(
     if let Some(changes) = changes {
         if stage.is_some() {
             bundle.recovery.stage_actions = Some(changes.stage_actions);
+        } else if !changes.stage_actions.is_empty() || !changes.removed_actions.is_empty() {
+            return Err(InstructionError::InvalidArgument);
         }
         let intent = &mut bundle.inner.intent_bundle;
         for batch in changes.callbacks {

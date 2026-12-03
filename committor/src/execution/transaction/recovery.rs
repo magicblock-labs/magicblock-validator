@@ -42,6 +42,7 @@ impl super::runner::TransactionExecutor<'_> {
             ))
             .await
             .ok_or(IntentExecutorError::Shutdown)?
+            .unwrap_or(false)
         {
             return Err(IntentExecutorError::UnverifiedOutboxFailure(
                 pending.signature,

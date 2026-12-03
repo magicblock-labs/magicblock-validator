@@ -13,8 +13,8 @@ use tracing::{error, info, warn};
 use super::{
     error::TransactionExecutionError,
     utils::{
-        handle_actions_result, prepare_transaction, recovery_commit_nonces,
-        resolve_outbox_transaction, resolve_pending_signature, split_for_follow_up,
+        handle_actions_result, prepare_transaction, resolve_outbox_transaction,
+        resolve_pending_signature, split_for_follow_up,
     },
 };
 use crate::{
@@ -323,14 +323,8 @@ impl<'a> TransactionExecutor<'a> {
             has_follow_up: self.follow_up.is_some(),
         }
         .into_stage();
-        self.report.changes.stage_actions =
-            self.current.tasks.iter().filter_map(Task::action_id).collect();
         self.report
-            .update_outbox(
-                self.intent_id,
-                ctx,
-                Some((stage, recovery_commit_nonces(&self.current.tasks))),
-            )
+            .update_outbox(self.intent_id, ctx, Some((stage, &self.current.tasks)))
             .await?;
 
         // Keep the same signature in memory if the callback deadline interrupts the send.
