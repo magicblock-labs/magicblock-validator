@@ -1,17 +1,47 @@
 use std::ops::ControlFlow;
 
 use mbv_core::traits::ActionError;
+use program::outbox::PendingTransaction;
+use solana_transaction_error::TransactionError;
 use tracing::error;
 
 use crate::{
     execution::{
         error::{IntentExecutorError, IntentExecutorResult},
         transaction::{error::TransactionExecutionError, utils::handle_actions_result},
+        worker::ExecutorSlot,
     },
     shared::tasks::Task,
 };
 
 impl super::runner::TransactionExecutor<'_> {
+    pub(in crate::execution) async fn recover_outbox_action(
+        &mut self,
+        pending: PendingTransaction,
+        err: TransactionError,
+        slot: &ExecutorSlot,
+    ) -> IntentExecutorResult<()> {
+        let mapped =
+            TransactionExecutionError::landed(err.clone(), pending.signature, Some(&self.current));
+        if !self.committed_pubkeys.is_empty()
+            && matches!(mapped, TransactionExecutionError::ActionsError(..))
+            && slot
+                .stop
+                .run_until_cancelled(self.ctx.intent_client.matches_pending_strategy(
+                    self.ctx.signer(),
+                    &pending,
+                    &self.current,
+                ))
+                .await
+                .ok_or(IntentExecutorError::Shutdown)?
+            && self.recover(&mapped).await?.is_continue()
+        {
+            self.report.add_patched_error(mapped);
+            return Ok(());
+        }
+        Err(TransactionExecutionError::landed(err, pending.signature, None).into())
+    }
+
     /// Repairs rejected work; preparation records already own its cleanup resources.
     /// Follow-ups cannot repair commits, and standalone actions cannot be replayed.
     pub(in crate::execution) async fn recover(

@@ -50,6 +50,7 @@ pub(in crate::execution) struct TransactionExecutor<'a> {
     follow_up: Option<TransactionStrategy>,
     follow_up_actions: Vec<u64>,
     pending_transaction: Option<PendingTransaction>,
+    recovered_transaction: Option<PendingTransaction>,
     pub(in crate::execution) rejected_follow_up: Option<PendingTransaction>,
     current_attempt: u8,
 }
@@ -76,6 +77,7 @@ impl<'a> TransactionExecutor<'a> {
             follow_up,
             follow_up_actions,
             pending_transaction: None,
+            recovered_transaction: None,
             rejected_follow_up: None,
             current_attempt: 0,
         }
@@ -204,10 +206,12 @@ impl<'a> TransactionExecutor<'a> {
     ) -> IntentExecutorResult<Result<Signature, TransactionExecutionError>> {
         let ctx = self.ctx;
         let confirmed_commit = self.report.progress.confirmed_commit;
-        if self.pending_transaction.is_none()
-            && let Some(pending) = self.recover_pending_from_outbox().await?
-        {
-            if resolve_outbox_transaction(
+        if self.pending_transaction.is_none() && self.recovered_transaction.is_none() {
+            self.recovered_transaction = self.recover_pending_from_outbox().await?;
+        }
+        // Resolve a previously sent transaction before skipping an empty follow-up.
+        if let Some(pending) = self.recovered_transaction {
+            match resolve_outbox_transaction(
                 &ctx.intent_client,
                 &pending,
                 &mut self.report.progress.transaction,
@@ -215,11 +219,15 @@ impl<'a> TransactionExecutor<'a> {
             )
             .await?
             {
-                return Ok(Ok(pending.transaction.signature));
+                Some(Ok(())) => {
+                    self.recovered_transaction = None;
+                    return Ok(Ok(pending.signature));
+                }
+                _ if confirmed_commit.is_some() => self.rejected_follow_up = Some(pending),
+                Some(Err(err)) => self.recover_outbox_action(pending, err, slot).await?,
+                None => {}
             }
-            if confirmed_commit.is_some() {
-                self.rejected_follow_up = Some(pending.transaction);
-            }
+            self.recovered_transaction = None;
         }
 
         if let Some(commit_signature) = confirmed_commit
@@ -271,6 +279,7 @@ impl<'a> TransactionExecutor<'a> {
                 self.report.progress.transaction = TransactionProgress::Rejected(*signature);
             }
             let stop = !expired && self.recover(&execution_err).await?.is_break();
+            // Keep the signature if the callback deadline interrupts recovery.
             self.pending_transaction = None;
             if stop {
                 return Ok(Err(execution_err));
@@ -300,6 +309,7 @@ impl<'a> TransactionExecutor<'a> {
         &mut self,
     ) -> IntentExecutorResult<(PendingTransaction, Result<(), TransactionExecutionError>)> {
         let ctx = self.ctx;
+        // Keep this attempt's resources outside the cancellable preparation future.
         let cleanup = self.report.cleanup.push_mut(CleanupResources::default());
         let tx = prepare_transaction(
             &ctx.intent_client,
@@ -317,6 +327,7 @@ impl<'a> TransactionExecutor<'a> {
             blockhash: *tx.get_recent_blockhash(),
         };
         self.report.progress.transaction = TransactionProgress::Prepared(pending.signature);
+        // Record the signature and blockhash before sending so they survive a restart.
         let stage = PendingExecution {
             transaction: pending,
             confirmed_commit: self.report.progress.confirmed_commit,
@@ -333,6 +344,7 @@ impl<'a> TransactionExecutor<'a> {
             )
             .await?;
 
+        // Keep the same signature in memory if the callback deadline interrupts the send.
         self.pending_transaction = Some(pending);
         self.report.progress.transaction = TransactionProgress::Submitted(pending.signature);
         self.current_attempt += 1;
@@ -340,26 +352,25 @@ impl<'a> TransactionExecutor<'a> {
         Ok((pending, result))
     }
 
-    async fn recover_pending_from_outbox(&self) -> IntentExecutorResult<Option<PendingExecution>> {
+    async fn recover_pending_from_outbox(
+        &self,
+    ) -> IntentExecutorResult<Option<PendingTransaction>> {
         let bundle = self.ctx.outbox_client.fetch_outbox_intent(self.intent_id).await?;
-        Ok(
-            bundle.and_then(|bundle| PendingExecution::from_status(bundle.status())).filter(
-                |pending| {
-                    pending.has_follow_up == self.follow_up.is_some()
-                        && pending.confirmed_commit == self.report.progress.confirmed_commit
-                        && match self.report.progress.transaction {
-                            TransactionProgress::Prepared(sig) => {
-                                sig == pending.transaction.signature
-                            }
-                            TransactionProgress::Confirmed(sig)
-                            | TransactionProgress::Rejected(sig) => {
-                                sig != pending.transaction.signature
-                            }
-                            _ => true,
+        Ok(bundle
+            .and_then(|bundle| PendingExecution::from_status(bundle.status()))
+            .filter(|pending| {
+                pending.has_follow_up == self.follow_up.is_some()
+                    && pending.confirmed_commit == self.report.progress.confirmed_commit
+                    && match self.report.progress.transaction {
+                        TransactionProgress::Prepared(sig) => sig == pending.transaction.signature,
+                        TransactionProgress::Confirmed(sig)
+                        | TransactionProgress::Rejected(sig) => {
+                            sig != pending.transaction.signature
                         }
-                },
-            ),
-        )
+                        _ => true,
+                    }
+            })
+            .map(|pending| pending.transaction))
     }
 
     fn execute_callbacks(&mut self, signature: Option<Signature>, result: Result<(), ActionError>) {
