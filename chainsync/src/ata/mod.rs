@@ -1,4 +1,5 @@
 mod materialize;
+use delegation_program_api::state::DelegationRecord;
 pub(crate) use materialize::materialize;
 use mbv_core::token_programs::{
     EATA_PROGRAM_ID, EphemeralAta, derive_ata_with_token_program, try_derive_eata_address_and_bump,
@@ -14,7 +15,7 @@ use crate::delegation;
 /// Recognizes valid eATA data at its derived address, including while DLP-owned.
 pub(crate) fn is_raw_eata(pubkey: Pubkey, account: &AccountBuilder) -> bool {
     let image = account.read();
-    eata_data(pubkey, image.owner(), image.data()).is_some()
+    raw_data(pubkey, image.owner(), image.data()).is_some()
 }
 
 /// Restores eSPL ownership and makes a validated raw eATA readonly, never locally authoritative.
@@ -32,10 +33,7 @@ pub(crate) fn companion(pubkey: Pubkey, account: &AccountBuilder) -> Option<Pubk
 /// Checks whether this delegated or transient ATA is a projection of the given eATA.
 /// Projections have the default pubkey as close authority, preventing local closure.
 pub(crate) fn is_projection_of(ata: Pubkey, eata: Pubkey, account: &AccountSharedData) -> bool {
-    if !matches!(
-        account.mode(),
-        AccountMode::Delegated | AccountMode::Undelegating
-    ) {
+    if !account.is_any([AccountMode::Delegated, AccountMode::Undelegating]) {
         return false;
     }
     let Some(token) = token_account(ata, *account.owner(), account.mode(), account.data()) else {
@@ -48,34 +46,53 @@ pub(crate) fn is_projection_of(ata: Pubkey, eata: Pubkey, account: &AccountShare
 
 /// Returns legacy-token and Token-2022 ATA addresses for a validated eATA image, including DLP ownership.
 /// Both are needed because eATA data does not identify the token program.
-pub(crate) fn candidates(pubkey: Pubkey, owner: Pubkey, data: &[u8]) -> Option<[Pubkey; 2]> {
-    let eata = eata_data(pubkey, owner, data)?;
-    Some(
-        [spl_token_2022::id(), spl_token::id()]
-            .map(|program| derive_ata_with_token_program(&eata.owner, &eata.mint, &program)),
-    )
+pub(crate) fn candidates_from_raw(
+    eata: Pubkey,
+    program: Pubkey,
+    data: &[u8],
+) -> Option<[Pubkey; 2]> {
+    let raw = raw_data(eata, program, data)?;
+    Some(candidate_addresses(&raw.owner, &raw.mint))
 }
 
-/// Projects an eATA's balance and delegation slot onto a canonical ATA.
+/// The two token-program addresses for a canonical eATA's wallet and mint.
+pub(crate) fn candidate_addresses(wallet: &Pubkey, mint: &Pubkey) -> [Pubkey; 2] {
+    [spl_token_2022::id(), spl_token::id()]
+        .map(|program| derive_ata_with_token_program(wallet, mint, &program))
+}
+
+/// A projection needs an eSPL record delegated to this validator, not confinement.
+pub(crate) fn projection_slot(record: &DelegationRecord, authority: Pubkey) -> Option<u64> {
+    (record.owner == EATA_PROGRAM_ID && record.authority == authority)
+        .then_some(record.delegation_slot)
+}
+
+/// Validates a fetched backing and returns its decoded state, delegation slot, and full record.
+pub(crate) fn accepted_backing<'a>(
+    eata: Pubkey,
+    raw: &AccountBuilder,
+    record_account: Option<&'a AccountBuilder>,
+    authority: Pubkey,
+) -> Option<(EphemeralAta, u64, &'a [u8])> {
+    let (metadata, record) = delegation::accepted_record(raw, record_account, authority)?;
+    let slot = projection_slot(metadata, authority)?;
+    let image = raw.read();
+    let backing = raw_data(eata, image.owner(), image.data())?;
+    Some((backing, slot, record))
+}
+
+/// Projects validated backing data and its delegation slot onto a canonical ATA.
 /// Preserves the base ATA's token program and extensions; native-token ATAs retain only rent lamports.
 pub(crate) fn project(
     ata: Pubkey,
     base: AccountBuilder,
-    eata: Pubkey,
-    delegated: &AccountBuilder,
-    record: &[u8],
-    authority: Pubkey,
+    backing: &EphemeralAta,
+    slot: u64,
 ) -> Option<AccountBuilder> {
-    let metadata = delegation::record(record)?;
-    if metadata.owner != EATA_PROGRAM_ID || metadata.authority != authority {
-        return None;
-    }
-    let image = delegated.read();
-    let eata_state = eata_data(eata, image.owner(), image.data())?;
     let image = base.read();
     token_account(ata, image.owner(), image.mode(), image.data())?;
-    let projected = eata_state.project_into_ata_account(base)?;
-    Some(projected.slot(metadata.delegation_slot).mode(AccountMode::Delegated))
+    let projected = backing.project_into_ata_account(base)?;
+    Some(projected.slot(slot).mode(AccountMode::Delegated))
 }
 
 /// Recognizes an initialized token account at its canonical ATA address.
@@ -105,7 +122,7 @@ fn token_account(
 }
 
 /// An eATA is trusted only when its owner and derived address agree with its data.
-fn eata_data(pubkey: Pubkey, owner: Pubkey, data: &[u8]) -> Option<EphemeralAta> {
+pub(crate) fn raw_data(pubkey: Pubkey, owner: Pubkey, data: &[u8]) -> Option<EphemeralAta> {
     if owner != EATA_PROGRAM_ID && owner != delegation_program_api::id() {
         return None;
     }

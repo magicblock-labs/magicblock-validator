@@ -55,14 +55,12 @@ impl<'engine> Acquisition<'engine> {
                 let Some(delegated) = pair[0].as_ref() else {
                     continue;
                 };
-                let Some((metadata, record)) =
-                    delegation::accepted_record(delegated, pair[1].as_ref(), authority)
+                let Some((backing, slot, record)) =
+                    ata::accepted_backing(eata, delegated, pair[1].as_ref(), authority)
                 else {
                     continue;
                 };
-                let Some(account) =
-                    ata::project(pubkey, base.clone(), eata, delegated, record, authority)
-                else {
+                let Some(account) = ata::project(pubkey, base.clone(), &backing, slot) else {
                     continue;
                 };
                 let raw =
@@ -73,7 +71,7 @@ impl<'engine> Acquisition<'engine> {
                 projected.push(Delegation {
                     pubkey,
                     account,
-                    source_program: metadata.owner,
+                    source_program: EATA_PROGRAM_ID,
                     record: record.to_vec(),
                 });
             }

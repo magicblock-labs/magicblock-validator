@@ -365,7 +365,9 @@ async fn raw_eata_undelegation_refreshes_only_eligible_ata_projection() {
         delegated,
         record,
     } = Ata::new(spl_token::id(), false, authority, PROJECTION_SLOT);
-    let projected = ata::project(key, base.clone(), eata, &delegated, &record, authority)
+    let raw = delegated.read();
+    let backing = ata::raw_data(eata, raw.owner(), raw.data()).unwrap();
+    let projected = ata::project(key, base.clone(), &backing, PROJECTION_SLOT)
         .unwrap()
         .mode(AccountMode::Undelegating);
     engine
@@ -462,15 +464,10 @@ async fn raw_eata_requests_and_closure_preserve_the_projection_lifecycle() {
     ws.wait_for_connection().await;
     let mut fixture = Ata::new(spl_token::id(), false, engine.authority(), PROJECTION_SLOT);
     fixture.base = fixture.base.lamports(engine.rent().minimum_balance(TokenAccount::LEN));
-    let projected = ata::project(
-        fixture.ata,
-        fixture.base.clone(),
-        fixture.eata,
-        &fixture.delegated,
-        &fixture.record,
-        engine.authority(),
-    )
-    .unwrap();
+    let raw = fixture.delegated.read();
+    let backing = ata::raw_data(fixture.eata, raw.owner(), raw.data()).unwrap();
+    let projected =
+        ata::project(fixture.ata, fixture.base.clone(), &backing, PROJECTION_SLOT).unwrap();
     let raw: AccountSharedData = ata::normalize_raw(fixture.delegated.clone()).build();
     engine
         .accounts()
@@ -680,7 +677,8 @@ impl Worker<'_> {
     }
 
     async fn undelegated(&mut self, pubkey: Pubkey, slot: u64) -> Result<()> {
-        self.execute(Work::Undelegated { pubkey, slot }).await.result
+        let target = grpc::UndelegatedAccount { pubkey, eata_seeds: None };
+        self.execute(Work::Undelegated { target, slot }).await.result
     }
 
     async fn undelegation_requested(&mut self, pubkey: Pubkey, slot: u64) -> Result<()> {

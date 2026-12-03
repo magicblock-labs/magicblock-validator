@@ -1,5 +1,3 @@
-use delegation_program_api::state::DelegationRecord;
-
 use super::*;
 use crate::support::{
     Ata, DELEGATED_TOKEN_BALANCE, NATIVE_RESERVE, PROJECTION_SLOT, TOKEN_LAMPORTS,
@@ -23,12 +21,15 @@ fn canonical_projection_preserves_extensions_and_native_reserve_for_both_token_p
             } = Ata::new(program, native, authority, PROJECTION_SLOT);
             assert_eq!(companion(ata, &base), Some(eata));
             assert!(
-                candidates(eata, delegated.read().owner(), delegated.read().data())
+                candidates_from_raw(eata, delegated.read().owner(), delegated.read().data())
                     .unwrap()
                     .contains(&ata)
             );
             let extensions = base.read().data()[TokenAccount::LEN..].to_vec();
-            let result = project(ata, base, eata, &delegated, &record, authority).unwrap();
+            let raw = delegated.read();
+            let backing = raw_data(eata, raw.owner(), raw.data()).unwrap();
+            let slot = projection_slot(delegation::record(&record).unwrap(), authority).unwrap();
+            let result = project(ata, base, &backing, slot).unwrap();
             let image = result.read();
             let token = token_account(ata, image.owner(), image.mode(), image.data()).unwrap();
             assert_eq!(token.amount, DELEGATED_TOKEN_BALANCE);
@@ -59,28 +60,21 @@ fn canonical_projection_preserves_extensions_and_native_reserve_for_both_token_p
 fn projection_rejects_noncanonical_identities_wrong_authority_and_confinement() {
     let authority = Pubkey::new_unique();
     let Ata {
-        ata,
-        base,
-        eata,
-        delegated,
-        record,
+        base, eata, delegated, record, ..
     } = Ata::new(spl_token::id(), false, authority, PROJECTION_SLOT);
-    assert!(companion(Pubkey::new_unique(), &base).is_none());
-    for (key, companion, authority) in [
-        (Pubkey::new_unique(), eata, authority),
-        (ata, eata, Pubkey::new_unique()),
-        (ata, Pubkey::new_unique(), authority),
-    ] {
-        let projection = project(key, base.clone(), companion, &delegated, &record, authority);
-        assert!(projection.is_none());
-    }
-    let mut invalid = delegated.read().data().to_vec();
-    invalid[BUMP_OFFSET] = invalid[BUMP_OFFSET].wrapping_add(1);
-    assert!(!is_raw_eata(eata, &delegated.clone().data(invalid)));
+    let raw = delegated.read();
+    let backing = raw_data(eata, raw.owner(), raw.data()).unwrap();
     let mut metadata = *delegation::record(&record).unwrap();
+    let slot = projection_slot(&metadata, authority).unwrap();
+    let noncanonical = Pubkey::new_unique();
+    assert!(companion(noncanonical, &base).is_none());
+    assert!(project(noncanonical, base, &backing, slot).is_none());
+    assert!(raw_data(noncanonical, raw.owner(), raw.data()).is_none());
+    assert!(projection_slot(&metadata, Pubkey::new_unique()).is_none());
+
+    let mut invalid = raw.data().to_vec();
+    invalid[BUMP_OFFSET] = invalid[BUMP_OFFSET].wrapping_add(1);
+    assert!(!is_raw_eata(eata, &delegated.data(invalid)));
     metadata.authority = Pubkey::default();
-    let mut confined_record = vec![0; DelegationRecord::size_with_discriminator()];
-    metadata.to_bytes_with_discriminator(&mut confined_record).unwrap();
-    let confined = delegation::account(delegated, &metadata);
-    assert!(project(ata, base, eata, &confined, &confined_record, authority).is_none());
+    assert!(projection_slot(&metadata, authority).is_none());
 }

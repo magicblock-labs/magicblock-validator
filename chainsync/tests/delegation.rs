@@ -118,7 +118,7 @@ async fn grpc_undelegation_requests_and_confirmations_apply_once_across_streams(
         );
         assert_eq!(magic::intents(&engine), 1);
     }
-    providers[0].undelegated(RELEASE_SLOT, key, engine.authority());
+    providers[0].undelegated(RELEASE_SLOT, key, engine.authority(), None);
     let mut image = Account::new(key);
     image.owner = V42_ID;
     image.data = V42_INITIAL.to_le_bytes().to_vec();
@@ -150,7 +150,7 @@ async fn grpc_undelegation_requests_and_confirmations_apply_once_across_streams(
     assert_eq!(updated.data(), &LOCAL_TRANSFER.to_le_bytes());
     assert_eq!(updated.mode(), AccountMode::Mirrored);
 
-    providers[1].undelegated(DUPLICATE_RELEASE_SLOT, key, engine.authority());
+    providers[1].undelegated(DUPLICATE_RELEASE_SLOT, key, engine.authority(), None);
     let (account, record) =
         delegation(key, V42_ID, engine.authority(), DUPLICATE_RELEASE_SLOT, &[]);
     let script = async {

@@ -168,10 +168,12 @@ On a matched delegation, ChainSync retires ordinary mirror coverage before
 activation. A local delegation restores ownership, acquires action dependencies,
 then materializes the account and executes its actions in one Engine transaction.
 A confined account is materialized directly, without dependencies, actions, or
-rescue. An ordinary eATA delegation activates only through a matching resident
-ATA. An eATA with post-delegation actions also acquires its matching ATA through
-the normal HTTP projection flow, so shuttle actions do not depend on an earlier
-RPC request. Each projection retains a readonly raw eATA with eSPL ownership
+rescue. An eATA delegated to this validator projects onto a matching ATA,
+with or without actions. If ChainSync needs the base ATA layout or has a raw
+eATA image newer than the event, it reads the candidate ATAs, raw eATA, and
+delegation record in one confirmed HTTP batch at or after the event slot.
+The lookup requires no WebSocket subscription.
+Each projection retains a readonly raw eATA with eSPL ownership
 restored, no actions, and no ordinary mirror subscriptions. Its balance is not
 the live ER token balance, and it can be evicted independently of the projection.
 Explicit raw acquisition uses the same policy; undelegated raw accounts are
@@ -197,11 +199,13 @@ exhaust the HTTP client's retry budget first; malformed responses fail immediate
 Subscription and activation failures do not trigger this deletion fallback.
 
 Raw-eATA requests schedule the matching delegated projection, never the readonly
-raw eATA. On release, ChainSync identifies projections from the resident raw image
-before refreshing it, so closure of the remote eATA does not hide that identity.
-It refreshes raw and eligible projections independently through the same acquisition
-flow. When raw is absent locally, its base-chain image is fetched at or after the
-event slot; a missing image cannot identify those projections. Transaction-based detection
+raw eATA. On release, ChainSync uses the wallet and mint from the eSPL
+undelegation callback to find the projection, after verifying that those seeds
+derive the released PDA. When the callback is absent, ChainSync falls back to
+the resident raw image or a confirmed fetch at or after the event slot. If the
+raw image is gone from both places, that fallback cannot identify the projection.
+ChainSync refreshes resident raw images and eligible projections independently.
+Transaction-based detection
 accepts ordinary `Undelegate` instructions only when their validator matches this
 Engine's authority; timeout rollback detection remains authority-unfiltered.
 Both paths resolve static message keys only; accounts referenced through address

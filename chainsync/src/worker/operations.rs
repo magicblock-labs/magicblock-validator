@@ -14,6 +14,7 @@ use crate::{
     AccountProperty, ChainSync, Result, SyncTarget,
     account::mirror,
     delegation::Delegation,
+    grpc::UndelegatedAccount,
     metrics::{self, Op},
     program,
 };
@@ -31,7 +32,7 @@ pub(super) enum Work {
         slot: u64,
     },
     Undelegated {
-        pubkey: Pubkey,
+        target: UndelegatedAccount,
         slot: u64,
     },
     Evict {
@@ -111,11 +112,11 @@ impl Operations<'_> {
                 None,
                 self.undelegation_requested(pubkey, slot).await,
             ),
-            Work::Undelegated { pubkey, slot } => (
-                pubkey,
+            Work::Undelegated { target, slot } => (
+                target.pubkey,
                 "undelegation failed",
                 None,
-                self.undelegated(pubkey, slot).await,
+                self.undelegated(target, slot).await,
             ),
             Work::Evict { pubkey, cached } => (
                 pubkey,

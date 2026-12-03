@@ -238,9 +238,9 @@ impl<'a> Worker<'a> {
             grpc::Event::UndelegationRequested { pubkey, slot } => {
                 self.scheduler.admit(Work::UndelegationRequested { pubkey, slot })?;
             }
-            grpc::Event::Undelegated { pubkeys, slot } => {
-                for pubkey in pubkeys {
-                    self.scheduler.admit(Work::Undelegated { pubkey, slot })?;
+            grpc::Event::Undelegated { accounts, slot } => {
+                for target in accounts {
+                    self.scheduler.admit(Work::Undelegated { target, slot })?;
                 }
             }
         }

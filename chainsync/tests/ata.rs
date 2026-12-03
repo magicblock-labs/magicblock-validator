@@ -19,9 +19,9 @@ use support::{
     TOKEN_BALANCE, acquire, http, scripted, start_chain_sync, websocket, within, yellowstone,
 };
 
-/// HTTP and gRPC actions read the retained raw eATA before release subscribes and refreshes both images.
+/// Actions can read and reacquire the raw snapshot; release also finds the ATA after raw eviction.
 #[tokio::test]
-async fn http_and_grpc_delegations_retain_raw_eata_and_refresh_both_images() {
+async fn ata_projection_lifecycle_survives_raw_eata_eviction() {
     let mut engine = TestEngine::new().await;
     let mut http = http::Server::new().await;
     let mut ws = websocket::Server::new().await;
@@ -113,15 +113,18 @@ async fn http_and_grpc_delegations_retain_raw_eata_and_refresh_both_images() {
         TokenAccount::pack(token, &mut data).unwrap();
         let projected: AccountSharedData = AccountBuilder::from(projected).data(data).build();
         engine.accounts().store(&[(fixture.ata, projected.clone())]).unwrap();
-        engine
-            .account(fixture.eata)
-            .await
-            .unwrap()
-            .into_eviction()
-            .unwrap()
-            .delete()
-            .await
-            .unwrap();
+        let evict_raw = || async {
+            engine
+                .account(fixture.eata)
+                .await
+                .unwrap()
+                .into_eviction()
+                .unwrap()
+                .delete()
+                .await
+                .unwrap();
+        };
+        evict_raw().await;
         let raw_request = ChainSyncAccount {
             pubkey: fixture.eata,
             property: AccountProperty::Writable,
@@ -145,23 +148,40 @@ async fn http_and_grpc_delegations_retain_raw_eata_and_refresh_both_images() {
         // and seed the eligible local boundary before testing the streamed release.
         let transient = AccountBuilder::from(projected).mode(AccountMode::Undelegating).build();
         engine.accounts().store(&[(fixture.ata, transient)]).unwrap();
-        grpc.undelegated(release_slot, fixture.eata, engine.authority());
+        let callback_seeds = if via_grpc {
+            evict_raw().await;
+            let base = TokenAccount::unpack(fixture.base.read().data()).unwrap();
+            Some([base.owner, base.mint])
+        } else {
+            None
+        };
+        grpc.undelegated(
+            release_slot,
+            fixture.eata,
+            engine.authority(),
+            callback_seeds,
+        );
         let script = async {
-            let call = ws.next().await;
-            assert_eq!(call.pubkey, fixture.eata);
-            call.ack(subscription + 1);
-            let call = http.next().await;
-            assert_eq!(call.keys().collect::<Vec<_>>(), [fixture.eata]);
-            assert_eq!(call.min_context_slot(), Some(release_slot));
-            let raw = Account::from_builder(
-                fixture.eata,
-                &fixture.delegated.clone().owner(EATA_PROGRAM_ID),
-            );
-            call.respond_accounts(release_slot, &[Some(raw)]);
+            if !via_grpc {
+                let call = ws.next().await;
+                assert_eq!(call.pubkey, fixture.eata);
+                call.ack(subscription + 1);
+                let call = http.next().await;
+                assert_eq!(call.keys().collect::<Vec<_>>(), [fixture.eata]);
+                assert_eq!(call.min_context_slot(), Some(release_slot));
+                let raw = Account::from_builder(
+                    fixture.eata,
+                    &fixture.delegated.clone().owner(EATA_PROGRAM_ID),
+                );
+                call.respond_accounts(release_slot, &[Some(raw)]);
+            }
             let call = ws.next().await;
             assert_eq!(call.pubkey, fixture.ata);
             call.ack(subscription + 2);
-            http.next().await.respond_accounts(
+            let call = http.next().await;
+            // A closed backing must not be fetched to discover the ATA address.
+            assert_eq!(call.keys().collect::<Vec<_>>(), [fixture.ata]);
+            call.respond_accounts(
                 release_slot,
                 &[Some(Account::from_builder(fixture.ata, &fixture.base))],
             );
@@ -175,6 +195,14 @@ async fn http_and_grpc_delegations_retain_raw_eata_and_refresh_both_images() {
             TokenAccount::unpack(restored.data()).unwrap().amount,
             TOKEN_BALANCE
         );
+        assert!(
+            !http.pending(),
+            "outer/CPI duplicates must produce only one refresh"
+        );
+        if via_grpc {
+            assert!(engine.get_account(fixture.eata).is_none());
+            continue;
+        }
         let raw = engine.get_account(fixture.eata).unwrap();
         assert_eq!(raw.mode(), AccountMode::Mirrored);
         assert_eq!(raw.slot(), release_slot);
@@ -195,10 +223,6 @@ async fn http_and_grpc_delegations_retain_raw_eata_and_refresh_both_images() {
         })
         .await;
         assert_eq!(engine.get_account(fixture.ata).unwrap(), restored);
-        assert!(
-            !http.pending(),
-            "outer/CPI duplicates must produce only one lookup"
-        );
     }
     drop(chain_sync);
     engine.close().await;
