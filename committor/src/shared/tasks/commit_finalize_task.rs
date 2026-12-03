@@ -276,7 +276,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v2_preparation_leaves_one_growth_step_for_finalization() {
+    fn v2_preparation_funds_rent_for_any_growth() {
         let mut task = CommitFinalizeTask {
             version: DelegationVersion::V2 { cluster: Pubkey::new_unique() },
             commit_id: 1,
@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(task.preparation_tasks().unwrap().len(), 2);
 
         task.current_data_len = Some(10_241);
-        assert!(task.preparation_tasks().unwrap().is_empty());
+        assert_eq!(task.preparation_tasks().unwrap().len(), 1);
 
         task.current_data_len = Some(30_000);
         assert!(task.preparation_tasks().unwrap().is_empty());

@@ -143,11 +143,9 @@ async fn resolves_mixed_dlp_records_across_rpc_batch_boundary() {
                 rent_payer: ctx.validator_pubkey,
                 delegation_slot: SLOT,
                 lamports,
+                rent_reserve_lamports: lamports,
                 last_commit_seq: i as u32,
                 undelegation_requester: 0,
-                delegated_account_bump: 0,
-                seed_count: 0,
-                encoded_seeds: vec![],
             };
             ctx.rpc_client.add_account(
                 state_key,
