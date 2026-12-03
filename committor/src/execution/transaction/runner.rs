@@ -83,7 +83,8 @@ impl<'a> TransactionExecutor<'a> {
         }
     }
 
-    pub(in crate::execution) fn resume_follow_up(
+    #[cfg(test)]
+    fn resume_follow_up(
         ctx: &'a ExecutionContext,
         report: &'a mut IntentExecutionReport,
         intent_id: u64,
@@ -104,22 +105,8 @@ impl<'a> TransactionExecutor<'a> {
             let result = self.execute_with_timeout(slot, time_left()).await;
             let result = match result {
                 Err(err @ IntentExecutorError::Shutdown) => return Err(err),
-                Ok(Err(err))
-                    if self.is_combined()
-                        && !self.committed_pubkeys.is_empty()
-                        && self.has_follow_up_tasks()
-                        && err.is_recoverable_by_splitting() =>
-                {
-                    let (current, follow_up) = split_for_follow_up(
-                        &self.ctx.signer().pubkey(),
-                        mem::take(&mut self.current),
-                        |task| self.is_follow_up(task),
-                    );
-                    self.current = current;
-                    self.follow_up = Some(follow_up);
-                    self.current_attempt = 0;
-                    self.rejected_follow_up = None;
-                    self.report.add_patched_error(err);
+                Ok(Err(err)) if self.can_split(&err) => {
+                    self.split(err);
                     continue;
                 }
                 result => result,
@@ -223,9 +210,11 @@ impl<'a> TransactionExecutor<'a> {
                     self.recovered_transaction = None;
                     return Ok(Ok(pending.signature));
                 }
-                _ if confirmed_commit.is_some() => self.rejected_follow_up = Some(pending),
-                Some(Err(err)) => self.recover_outbox_action(pending, err, slot).await?,
+                Some(Err(err)) => self.recover_outbox_failure(pending, err, slot).await?,
                 None => {}
+            }
+            if confirmed_commit.is_some() {
+                self.rejected_follow_up = Some(pending);
             }
             self.recovered_transaction = None;
         }
@@ -390,8 +379,24 @@ impl<'a> TransactionExecutor<'a> {
         self.follow_up.is_none() && self.report.progress.confirmed_commit.is_none()
     }
 
-    fn has_follow_up_tasks(&self) -> bool {
-        self.current.tasks.iter().any(|task| self.is_follow_up(task))
+    pub(super) fn can_split(&self, err: &TransactionExecutionError) -> bool {
+        err.is_recoverable_by_splitting()
+            && self.is_combined()
+            && !self.committed_pubkeys.is_empty()
+            && self.current.tasks.iter().any(|task| self.is_follow_up(task))
+    }
+
+    pub(super) fn split(&mut self, err: TransactionExecutionError) {
+        let (current, follow_up) = split_for_follow_up(
+            &self.ctx.signer().pubkey(),
+            mem::take(&mut self.current),
+            |task| self.is_follow_up(task),
+        );
+        self.current = current;
+        self.follow_up = Some(follow_up);
+        self.current_attempt = 0;
+        self.rejected_follow_up = None;
+        self.report.add_patched_error(err);
     }
 
     fn is_follow_up(&self, task: &Task) -> bool {

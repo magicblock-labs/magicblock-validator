@@ -4,6 +4,7 @@ use rpc_client::MagicBlockRpcClientError;
 use solana_message::CompileError;
 use solana_signature::Signature;
 use solana_signer::SignerError;
+use solana_transaction_error::TransactionError;
 
 use crate::{
     execution::{
@@ -75,6 +76,8 @@ pub enum IntentExecutorError {
     PendingSignatureResolutionError(Signature),
     #[error("Split transaction {0} has no recorded action list and requires manual recovery")]
     MissingStageActions(Signature),
+    #[error("Could not verify the transaction plan for {0}: {1}")]
+    UnverifiedOutboxFailure(Signature, #[source] TransactionError),
     #[error("TaskBuilderError: {0}")]
     TaskBuilderError(#[from] TaskBuilderError),
     #[error("Transaction execution failed: {0}")]
@@ -103,7 +106,8 @@ impl IntentExecutorError {
             Self::FailedExecution(err) => err.signature(),
             Self::FailedPreparation(err) => err.signature(),
             Self::TaskBuilderError(err) => err.signature(),
-            Self::PendingSignatureResolutionError(signature) => Some(*signature),
+            Self::PendingSignatureResolutionError(signature)
+            | Self::UnverifiedOutboxFailure(signature, _) => Some(*signature),
             _ => None,
         }
     }

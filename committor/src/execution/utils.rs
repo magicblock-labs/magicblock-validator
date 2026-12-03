@@ -46,6 +46,7 @@ fn is_terminal_execution_error(err: &IntentExecutorError) -> bool {
         | IntentExecutorError::GetPendingSignatureStatusError(_)
         | IntentExecutorError::PendingSignatureResolutionError(_)
         | IntentExecutorError::MissingStageActions(_)
+        | IntentExecutorError::UnverifiedOutboxFailure(..)
         | IntentExecutorError::FailedPreparation(_)
         | IntentExecutorError::SchedulerError(_)
         | IntentExecutorError::PoisonedIntentError => false,

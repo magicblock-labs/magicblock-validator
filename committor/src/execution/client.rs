@@ -16,7 +16,9 @@ use solana_hash::Hash;
 use solana_keypair::Keypair;
 use solana_message::{AddressLookupTableAccount, VersionedMessage};
 use solana_pubkey::Pubkey;
-use solana_rpc_client_api::config::RpcTransactionConfig;
+use solana_rpc_client_api::{
+    config::RpcTransactionConfig, request::RpcRequest, response::Response,
+};
 use solana_signature::Signature;
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
@@ -158,15 +160,13 @@ impl IntentExecutionClient {
     pub(in crate::execution) async fn get_signature_statuses_with_history(
         &self,
         signatures: &[Signature],
-    ) -> MagicBlockRpcClientResult<Vec<Option<TransactionStatus>>> {
+    ) -> MagicBlockRpcClientResult<Response<Vec<Option<TransactionStatus>>>> {
         let _timer = metrics::start_rpc_client_signature_history_timer();
-        let response = self
-            .rpc_client
+        self.rpc_client
             .get_inner()
             .get_signature_statuses_with_history(signatures)
             .await
-            .map_err(MagicBlockRpcClientError::from)?;
-        Ok(response.value)
+            .map_err(MagicBlockRpcClientError::from)
     }
 
     pub(in crate::execution) fn commitment(&self) -> CommitmentConfig {
@@ -233,10 +233,13 @@ impl IntentExecutionClient {
     pub(in crate::execution) async fn is_blockhash_valid(
         &self,
         blockhash: &Hash,
-    ) -> MagicBlockRpcClientResult<bool> {
+    ) -> MagicBlockRpcClientResult<Response<bool>> {
         self.rpc_client
             .get_inner()
-            .is_blockhash_valid(blockhash, self.rpc_client.commitment())
+            .send(
+                RpcRequest::IsBlockhashValid,
+                json::json!([blockhash.to_string(), self.commitment()]),
+            )
             .await
             .map_err(MagicBlockRpcClientError::from)
     }

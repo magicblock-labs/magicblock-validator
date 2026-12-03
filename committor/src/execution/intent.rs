@@ -6,6 +6,7 @@ use program::{
     magic_scheduled_base_intent::ScheduledIntentBundle,
     outbox_intent_bundles::{OutboxIntentBundleStatus, OutboxRecovery},
 };
+use solana_instruction::error::InstructionError;
 use solana_pubkey::Pubkey;
 use solana_signer::Signer;
 use solana_transaction_error::TransactionError;
@@ -46,8 +47,7 @@ impl ExecutionContext {
         use crate::execution::transaction::error::TransactionExecutionError;
 
         let committed_pubkeys = intent.get_all_committed_pubkeys();
-        let mut failed_instruction = None;
-        let mut rejected_follow_up = None;
+        let mut failed_transaction = None;
         let selected_actions = history.stage_actions.as_deref();
         let pending = PendingExecution::from_status(status);
         if let Some(pending) = pending {
@@ -97,21 +97,30 @@ impl ExecutionContext {
                         ..Default::default()
                     };
                 }
-                _ if pending.confirmed_commit.is_some() => {
-                    rejected_follow_up = Some(pending.transaction);
-                }
-                Some(Err(err @ TransactionError::InstructionError(..)))
-                    if !committed_pubkeys.is_empty() =>
-                {
-                    failed_instruction = Some((pending.transaction, err));
-                }
                 Some(Err(err)) => {
-                    return Err(TransactionExecutionError::landed(
-                        err,
-                        pending.transaction.signature,
-                        None,
-                    )
-                    .into());
+                    let needs_plan = match err {
+                        TransactionError::InstructionError(
+                            _,
+                            InstructionError::MaxInstructionTraceLengthExceeded,
+                        )
+                        | TransactionError::MaxLoadedAccountsDataSizeExceeded => {
+                            !pending.has_follow_up && !committed_pubkeys.is_empty()
+                        }
+                        TransactionError::InstructionError(..) => {
+                            pending.confirmed_commit.is_some() || !committed_pubkeys.is_empty()
+                        }
+                        _ => false,
+                    };
+                    if needs_plan {
+                        failed_transaction = Some((pending.transaction, err));
+                    } else if pending.confirmed_commit.is_none() {
+                        return Err(TransactionExecutionError::landed(
+                            err,
+                            pending.transaction.signature,
+                            None,
+                        )
+                        .into());
+                    }
                 }
                 None => {}
             }
@@ -119,38 +128,25 @@ impl ExecutionContext {
             return Err(IntentExecutorError::EmptyIntentError);
         }
 
-        let mut executor = if let Some(commit_signature) = report.progress.confirmed_commit {
+        let plan = if report.progress.confirmed_commit.is_some() {
             let follow_up_actions =
                 selected_actions.filter(|_| pending.is_some_and(|p| !p.has_follow_up));
-            let strategy = self.build_follow_up(intent, follow_up_actions).await?;
-            TransactionExecutor::resume_follow_up(
-                self,
-                report,
-                intent.intent_id,
-                commit_signature,
-                strategy,
-            )
+            self.build_follow_up(intent, follow_up_actions).await.map(Into::into)
         } else {
-            let strategy = self.build_strategy(pending, intent, &committed_pubkeys).await.map_err(
-                |build_err| {
-                    failed_instruction.take().map_or(build_err, |(pending, failure)| {
-                        TransactionExecutionError::landed(failure, pending.signature, None).into()
-                    })
-                },
-            )?;
-            let mut executor = TransactionExecutor::new(
-                self,
-                report,
-                intent.intent_id,
-                &committed_pubkeys,
-                strategy,
-            );
-            if let Some((pending, err)) = failed_instruction {
-                executor.recover_outbox_action(pending, err, slot).await?;
-            }
-            executor
+            self.build_strategy(pending, intent, &committed_pubkeys).await
         };
-        executor.rejected_follow_up = rejected_follow_up;
+        let plan = plan.map_err(|build_err| {
+            failed_transaction.take().map_or(build_err, |(pending, err)| {
+                IntentExecutorError::UnverifiedOutboxFailure(pending.signature, err)
+            })
+        })?;
+        let mut executor =
+            TransactionExecutor::new(self, report, intent.intent_id, &committed_pubkeys, plan);
+        executor.rejected_follow_up =
+            pending.filter(|p| p.confirmed_commit.is_some()).map(|p| p.transaction);
+        if let Some((pending, err)) = failed_transaction {
+            executor.recover_outbox_failure(pending, err, slot).await?;
+        }
         executor
             .execute(slot, || {
                 self.actions_timeout.checked_sub(started_at.elapsed())

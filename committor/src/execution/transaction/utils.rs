@@ -97,18 +97,18 @@ async fn check_pending_signature(
     client: &IntentExecutionClient,
     pending: &PendingTransaction,
 ) -> MagicBlockRpcClientResult<PendingSignatureStatus> {
-    let blockhash_still_valid = client.is_blockhash_valid(&pending.blockhash).await?;
+    let validity = client.is_blockhash_valid(&pending.blockhash).await?;
 
     let statuses = client
         .get_signature_statuses_with_history(std::slice::from_ref(&pending.signature))
         .await?;
 
-    match statuses.into_iter().next() {
+    match statuses.value.into_iter().next() {
         Some(Some(status)) if status.satisfies_commitment(client.commitment()) => Ok(
             PendingSignatureStatus::Landed(status.err.map_or(Ok(()), Err)),
         ),
-        // A null entry means the node searched for the signature and did not find it.
-        Some(None) if !blockhash_still_valid => {
+        // A null entry only establishes absence if history has caught up with expiry.
+        Some(None) if !validity.value && statuses.context.slot >= validity.context.slot => {
             info!(pending_signature = ?pending.signature, "Pending transaction's blockhash expired without landing");
             Ok(PendingSignatureStatus::Expired)
         }
