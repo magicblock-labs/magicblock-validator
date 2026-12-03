@@ -1,6 +1,9 @@
 use mbv_core::traits::ActionError;
 use metrics::metrics;
-use rpc_client::{MagicBlockRpcClientError, utils::TransactionErrorMapper};
+use rpc_client::{
+    MagicBlockRpcClientError,
+    utils::{TransactionErrorMapper, decide_rpc_native_flow},
+};
 use solana_instruction::error::InstructionError;
 use solana_signature::Signature;
 use solana_transaction_error::TransactionError;
@@ -79,15 +82,17 @@ impl TransactionExecutionError {
     }
 
     pub fn is_unconfirmed(&self) -> bool {
-        matches!(
-            self,
-            Self::InternalError(InternalError::MagicBlockRpcClientError(err))
-                if matches!(
-                    err.as_ref(),
-                    MagicBlockRpcClientError::CannotGetTransactionSignatureStatus(..)
-                        | MagicBlockRpcClientError::CannotConfirmTransactionSignatureStatus(..)
-                )
-        )
+        let Self::InternalError(InternalError::MagicBlockRpcClientError(err)) = self else {
+            return false;
+        };
+        match err.as_ref() {
+            MagicBlockRpcClientError::CannotGetTransactionSignatureStatus(..)
+            | MagicBlockRpcClientError::CannotConfirmTransactionSignatureStatus(..) => true,
+            MagicBlockRpcClientError::SendTransaction(err) => {
+                decide_rpc_native_flow(err).is_continue()
+            }
+            _ => false,
+        }
     }
 
     pub fn is_recoverable_by_splitting(&self) -> bool {
