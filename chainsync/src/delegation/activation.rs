@@ -36,7 +36,9 @@ impl ChainSync {
         let mut actions = self.decode_actions(appended);
         if let (Some(aml), Ok(Some(instructions))) = (&self.aml, &actions) {
             // An unavailable service is not a rejection: propagate the error without rescue.
-            let rejected = aml::check(aml, instructions).await?;
+            let rejected = aml::check(aml, instructions)
+                .await
+                .inspect_err(|_| metrics::activation_failed("aml_assessment_error"))?;
             if !rejected.is_empty() {
                 actions = Err(aml::Error::Rejected(rejected).into());
             }
@@ -89,10 +91,9 @@ impl ChainSync {
         ) {
             return Err(error);
         }
-        metrics::activation_failed();
         warn!(%pubkey, %error, "activation failed; rescuing");
         if let Err(rescue_error) = self.rescue_delegation(pubkey, account, source_program).await {
-            metrics::rescue("failed");
+            metrics::activation_failed("rescue_failed");
             error!(%pubkey, %error, %rescue_error, "rescue failed");
             return Err(error);
         }
@@ -115,7 +116,7 @@ impl ChainSync {
             _ => accessor.skipped(AccountMode::Delegated, slot).is_some(),
         };
         if superseded {
-            metrics::rescue("superseded");
+            metrics::activation_failed("rescue_superseded");
             return Ok(());
         }
         let action = undelegation_action(self.engine.authority(), pubkey);
@@ -125,7 +126,7 @@ impl ChainSync {
         };
         self.write_delegated_image(accessor, account, source_program, Some(rescue))
             .await?;
-        metrics::rescue("scheduled");
+        metrics::activation_failed("rescue_scheduled");
         Ok(())
     }
 

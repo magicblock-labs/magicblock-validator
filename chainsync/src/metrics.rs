@@ -3,8 +3,8 @@
 use std::sync::OnceLock;
 
 use nucleus::metrics::{
-    IntCounter, IntCounterVec, IntGaugeVec, MetricOperation, MetricSpec, OperationCounters,
-    OperationTimer, counter, counter_vec, gauge_value, gauge_vec, with_metrics,
+    IntCounterVec, IntGaugeVec, MetricOperation, MetricSpec, OperationCounters, OperationTimer,
+    counter_vec, gauge_value, gauge_vec, with_metrics,
 };
 
 use crate::http::Outcome;
@@ -17,7 +17,7 @@ static METRICS: OnceLock<Metrics> = OnceLock::new();
 #[derive(Clone, Copy)]
 pub(crate) enum Op {
     /// All acquisition waves, dependencies, leases, and materialization.
-    ChainSync,
+    Acquisition,
     /// A complete HTTP fetch, including retries and cooldown waits.
     HttpFetch,
     /// Applying an update from an active subscription, including time waiting for its Engine lease.
@@ -33,7 +33,7 @@ pub(crate) enum Op {
 impl MetricOperation for Op {
     fn label(self) -> &'static str {
         match self {
-            Self::ChainSync => "chainsync",
+            Self::Acquisition => "acquisition",
             Self::HttpFetch => "http_fetch",
             Self::Apply => "apply",
             Self::Delegate => "delegate",
@@ -66,15 +66,13 @@ struct Metrics {
     /// Active account subscriptions grouped by WebSocket-only, gRPC-only, or both transports.
     coverage: IntGaugeVec,
     /// Account subscriptions that lost their last active transport unexpectedly.
-    losses: IntCounterVec,
-    /// Failed activations that enter rescue, regardless of its outcome.
-    activation_failures: IntCounter,
-    /// Rescue scheduling results and superseded-image decisions.
-    rescues: IntCounterVec,
+    coverage_losses: IntCounterVec,
+    /// Failures caught before activation and outcomes of rescue.
+    activation_failures: IntCounterVec,
     /// Completed HTTP attempts grouped by result category.
-    http: IntCounterVec,
+    http_attempts: IntCounterVec,
     /// WS attempt and gRPC outer-session failures grouped by transport.
-    transport: IntCounterVec,
+    transport_failures: IntCounterVec,
     ws_subscription_rejections: IntCounterVec,
     grpc_clock_slot: IntGaugeVec,
 }
@@ -90,32 +88,25 @@ pub(crate) fn init() {
             spec("chainsync_coverage", "Logical subscriptions by coverage"),
             &["coverage"],
         ),
-        losses: counter_vec(
+        coverage_losses: counter_vec(
             spec(
                 "chainsync_coverage_losses",
                 "Unexpected final-source losses",
             ),
             &["source"],
         ),
-        activation_failures: counter(
+        activation_failures: counter_vec(
             spec(
                 "chainsync_activation_failures",
-                "Entries into activation rescue",
-            ),
-            0,
-        ),
-        rescues: counter_vec(
-            spec(
-                "chainsync_rescues",
-                "Rescue decisions and scheduling results",
+                "AML assessment errors, dependency depth exhaustion, and completed rescue attempts by outcome",
             ),
             &["outcome"],
         ),
-        http: counter_vec(
+        http_attempts: counter_vec(
             spec("chainsync_http_attempts", "HTTP attempt results"),
             &["outcome"],
         ),
-        transport: counter_vec(
+        transport_failures: counter_vec(
             spec(
                 "chainsync_transport_failures",
                 "WS attempt and gRPC outer-session failures",
@@ -150,7 +141,7 @@ pub(crate) fn time(op: Op) -> OperationTimer<'static> {
 
 /// Updates gauges when a subscription changes between `ws_only`, `grpc_only`, and `both`.
 /// `None` means no confirmed coverage; unchanged states do not update gauges.
-pub(crate) fn coverage(before: Option<&'static str>, after: Option<&'static str>) {
+pub(crate) fn coverage_changed(before: Option<&'static str>, after: Option<&'static str>) {
     if before == after {
         return;
     }
@@ -165,29 +156,24 @@ pub(crate) fn coverage(before: Option<&'static str>, after: Option<&'static str>
 }
 
 /// Counts an unexpected final-source loss, not an intentional removal.
-pub(crate) fn lost(source: Transport) {
+pub(crate) fn coverage_lost(source: Transport) {
     with_metrics(&METRICS, |metrics| {
-        metrics.losses.with_label_values(&[source.label()]).inc()
+        metrics.coverage_losses.with_label_values(&[source.label()]).inc()
     });
 }
 
-pub(crate) fn activation_failed() {
-    with_metrics(&METRICS, |metrics| metrics.activation_failures.inc());
-}
-
-/// Counts a `scheduled`, `superseded`, or `failed` rescue outcome.
-/// Scheduling success means Engine accepted materialization, not on-chain undelegation.
-pub(crate) fn rescue(outcome: &'static str) {
+/// Records rescue at completion, not also on entry. Scheduling does not imply on-chain undelegation.
+pub(crate) fn activation_failed(outcome: &'static str) {
     with_metrics(&METRICS, |metrics| {
-        metrics.rescues.with_label_values(&[outcome]).inc()
+        metrics.activation_failures.with_label_values(&[outcome]).inc()
     });
 }
 
 /// Counts one failed WS attempt or gRPC outer session by transport.
 /// Yellowstone's internal reconnects do not enter this boundary.
-pub(crate) fn transport(transport: Transport) {
+pub(crate) fn transport_failed(transport: Transport) {
     with_metrics(&METRICS, |metrics| {
-        metrics.transport.with_label_values(&[transport.label()]).inc();
+        metrics.transport_failures.with_label_values(&[transport.label()]).inc();
     });
 }
 
@@ -216,6 +202,6 @@ pub(crate) fn grpc_clock_slot(stream: usize, slot: u64) {
 /// Counts a completed HTTP attempt using the retry policy's error categories.
 pub(crate) fn http_attempt(outcome: Outcome) {
     with_metrics(&METRICS, |metrics| {
-        metrics.http.with_label_values(&[outcome.label()]).inc();
+        metrics.http_attempts.with_label_values(&[outcome.label()]).inc();
     });
 }

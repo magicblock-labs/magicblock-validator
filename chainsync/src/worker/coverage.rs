@@ -61,7 +61,7 @@ impl Coverage {
         if let Some(entry) = self.entries.get_mut(&sub.pubkey) {
             let before = entry.coverage();
             entry.ws = true;
-            metrics::coverage(before, entry.coverage());
+            metrics::coverage_changed(before, entry.coverage());
             return entry.generation;
         }
         self.generation = self.generation.wrapping_add(1);
@@ -72,7 +72,7 @@ impl Coverage {
             ws: true,
             grpc: None,
         };
-        metrics::coverage(None, entry.coverage());
+        metrics::coverage_changed(None, entry.coverage());
         self.entries.insert(sub.pubkey, entry);
         generation
     }
@@ -83,7 +83,7 @@ impl Coverage {
         if expected.is_some_and(|sub| entry.get().sub != sub) {
             return false;
         }
-        metrics::coverage(entry.remove().coverage(), None);
+        metrics::coverage_changed(entry.remove().coverage(), None);
         true
     }
 
@@ -104,11 +104,11 @@ impl Coverage {
             Source::Grpc => entry.grpc = None,
         }
         let after = entry.coverage();
-        metrics::coverage(before, after);
+        metrics::coverage_changed(before, after);
         if after.is_some() {
             return None;
         }
-        metrics::lost(source);
+        metrics::coverage_lost(source);
         Some(occupied.remove().sub.local_pubkey())
     }
 
@@ -118,7 +118,7 @@ impl Coverage {
         if entry.generation == generation {
             let before = entry.coverage();
             entry.grpc = Some(stream);
-            metrics::coverage(before, entry.coverage());
+            metrics::coverage_changed(before, entry.coverage());
         }
     }
 
@@ -173,7 +173,7 @@ impl Drop for Coverage {
     /// Removes this worker's surviving subscriptions from process-wide coverage gauges.
     fn drop(&mut self) {
         for entry in self.entries.values() {
-            metrics::coverage(entry.coverage(), None);
+            metrics::coverage_changed(entry.coverage(), None);
         }
     }
 }

@@ -65,7 +65,7 @@ impl<'engine> Acquisition<'engine> {
 
     /// Releases unfinished references on failure without retiring completed mirrors.
     pub(super) async fn run(mut self, targets: Vec<SyncTarget<'engine>>) -> Result<u64> {
-        let _timer = metrics::time(Op::ChainSync);
+        let _timer = metrics::time(Op::Acquisition);
         let result = self.acquire_waves(targets).await;
         self.sync.unsubscribe(self.failure_cleanup).await;
         result.map(|()| self.count)
@@ -77,6 +77,7 @@ impl<'engine> Acquisition<'engine> {
         while !targets.is_empty() {
             // The initial request is depth zero; companion retries don't add a level.
             if deferred.len() > MAX_DEPENDENCY_DEPTH {
+                metrics::activation_failed("dependency_depth_exceeded");
                 return Err(Error::DependencyDepthExceeded);
             }
             let delegations = self.resolve_wave(targets).await?;

@@ -346,7 +346,6 @@ impl<'a> Operations<'a> {
         let Err(error @ (Error::Fetch(_) | Error::Subscribe(_))) = &result else {
             return result.map(|_| ());
         };
-        warn!(%pubkey, slot, %error, "undelegation refresh failed; deleting eligible account");
         // Synchronization consumed the original lease. Recheck the current
         // observation before fallback deletion, not the pre-fetch state.
         let accessor = self.sync.engine.account(pubkey).await?;
@@ -354,6 +353,7 @@ impl<'a> Operations<'a> {
             self.retire_tracking(pubkey).await?;
             accessor.delete().await?;
         }
+        warn!(%pubkey, slot, %error, "undelegation refresh failed");
         result.map(|_| ())
     }
 }
