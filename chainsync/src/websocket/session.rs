@@ -153,6 +153,7 @@ impl Session {
         // read or check deadlines, but their budgets continue to elapse.
         loop {
             tokio::select! {
+                // Subscription commands are sparse and take priority over incoming frames.
                 biased;
                 count = commands.recv_many(&mut batch, RPC_BATCH) => {
                     if count == 0 {
@@ -183,7 +184,6 @@ impl Session {
                     self.writer.write_frame(Frame::text(payload)).await?;
                     self.output.clear();
                 }
-                // Socket reads and deadlines must progress even under command pressure.
                 Some(frame) = frames.next() => {
                     let frame = frame?;
                     match frame.opcode {

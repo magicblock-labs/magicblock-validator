@@ -288,25 +288,21 @@ impl Registry {
         let pubkey = account.pubkey;
         if let Some(&index) = self.routes.get(&pubkey) {
             // Overlapping acquisition waves share an acknowledged subscription.
-            let refs = match self.sockets[index].accounts.get_mut(&pubkey) {
-                Some(Subscription::Active { account: current, refs, .. })
-                    if *current == account =>
-                {
-                    refs
+            let result = if let Some(Subscription::Active { account: current, refs, .. }) =
+                self.sockets[index].accounts.get_mut(&pubkey)
+                && *current == account
+            {
+                match retention {
+                    Retention::Acquire => {
+                        *refs += 1;
+                        Ok(Reference::Acquired)
+                    }
+                    Retention::Reuse => Ok(Reference::Reused),
                 }
-                _ => {
-                    let _ = reply.send(Err(Error::Unavailable));
-                    return;
-                }
+            } else {
+                Err(Error::RouteBusy)
             };
-            let reference = match retention {
-                Retention::Acquire => {
-                    *refs += 1;
-                    Reference::Acquired
-                }
-                Retention::Reuse => Reference::Reused,
-            };
-            let _ = reply.send(Ok(reference));
+            let _ = reply.send(result);
             return;
         }
         let index = match self.admit() {

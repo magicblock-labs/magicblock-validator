@@ -27,6 +27,9 @@ pub enum Error {
     /// Capacity exists, but no ready socket can admit the request.
     #[error("capacity is connecting or unavailable; wait for connection events")]
     Unavailable,
+    /// The address has a pending, retiring, or incompatible subscription.
+    #[error("account already has an incompatible or in-flight subscription")]
+    RouteBusy,
     #[error("pool or event receiver closed")]
     Closed,
     /// The peer closed the socket.
@@ -85,14 +88,15 @@ pub(super) struct ConnectionId {
     generation: u64,
 }
 
-/// Account and connection events, ordered within each connection only.
+/// Account and connection events. Updates can arrive before their acknowledgement;
+/// callers ignore them until coverage is active and fetch the initial image over HTTP.
 pub(super) enum Event {
     /// Server acknowledged a requested account subscription.
     Acknowledged(AccountSubscription),
     /// Explicit release of the last reference, before unsubscribe acknowledgement.
     /// Revokes buffered-update coverage; the caller owns local account cleanup.
     Removed(Pubkey),
-    /// Confirmed account update in `Uninit` mode, before Engine materialization.
+    /// Confirmed account update before Engine classifies and materializes the image.
     Update {
         /// Remote subscription and optional program address to materialize ProgramData ELF under.
         sub: AccountSubscription,
