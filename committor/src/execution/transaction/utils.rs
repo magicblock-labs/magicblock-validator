@@ -1,9 +1,6 @@
 use std::time::Duration;
 
-use mbv_core::{
-    intent::BaseActionCallback,
-    traits::{ActionError, ActionResult, ActionsCallbackScheduler},
-};
+use mbv_core::traits::{ActionError, ActionResult};
 use program::outbox::PendingTransaction;
 use rpc_client::{MagicBlockRpcClientResult, utils::decide_rpc_error_flow};
 use solana_keypair::Keypair;
@@ -15,7 +12,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     execution::{
-        IntentExecutionReport,
+        ExecutionContext, IntentExecutionReport,
         client::IntentExecutionClient,
         error::{IntentExecutorError, IntentExecutorResult},
         preparation::{
@@ -51,6 +48,7 @@ pub(crate) async fn prepare_transaction<T: TransactionPreparator + ?Sized>(
     transaction_preparator: &T,
     transaction_strategy: &TransactionStrategy,
     cleanup: &mut CleanupResources,
+    rejected: Option<PendingTransaction>,
 ) -> Result<VersionedTransaction, TransactionPreparatorError> {
     let mut prepared_message = transaction_preparator
         .prepare_for_strategy(authority, transaction_strategy, cleanup)
@@ -62,11 +60,20 @@ pub(crate) async fn prepare_transaction<T: TransactionPreparator + ?Sized>(
         .await
         .map_err(TransactionPreparatorError::GetLatestBlockhash)?;
     prepared_message.set_recent_blockhash(blockhash);
-
-    // Create and sign transaction(Part of transaction preparation i guess, hence the errors)
-    let transaction = VersionedTransaction::try_new(prepared_message, &[&authority])
+    let mut tx = VersionedTransaction::try_new(prepared_message, &[authority])
         .map_err(TransactionPreparatorError::Signer)?;
-    Ok(transaction)
+    if let Some(rejected) = rejected
+        && tx.signatures.first() == Some(&rejected.signature)
+    {
+        let blockhash = client
+            .new_blockhash_after(&rejected.blockhash)
+            .await
+            .map_err(TransactionPreparatorError::GetLatestBlockhash)?;
+        tx.message.set_recent_blockhash(blockhash);
+        tx = VersionedTransaction::try_new(tx.message, &[authority])
+            .map_err(TransactionPreparatorError::Signer)?;
+    }
+    Ok(tx)
 }
 
 enum PendingSignatureStatus {
@@ -193,22 +200,14 @@ pub(in crate::execution) fn requires_uniqueness_nonce(commit_tasks: &[Task]) -> 
     })
 }
 
-/// Splits a transaction at its last commit, retaining later tasks in the follow-up.
+/// Splits a transaction into its commit and the follow-up tasks selected by `is_follow_up`.
 pub(in crate::execution) fn split_for_follow_up(
     authority: &Pubkey,
     strategy: TransactionStrategy,
+    is_follow_up: impl Fn(&Task) -> bool,
 ) -> (TransactionStrategy, TransactionStrategy) {
-    // Keep tasks through the last commit together; the remaining tasks form the follow-up.
-    let last_commit_ind =
-        strategy.tasks.iter().rposition(|el| matches!(el, Task::CommitFinalize(_)));
-    let (mut commit_tasks, mut follow_up_tasks) = (vec![], vec![]);
-    for (i, el) in strategy.tasks.into_iter().enumerate() {
-        if Some(i) <= last_commit_ind {
-            commit_tasks.push(el);
-        } else {
-            follow_up_tasks.push(el);
-        }
-    }
+    let (follow_up_tasks, commit_tasks): (Vec<_>, Vec<_>) =
+        strategy.tasks.into_iter().partition(is_follow_up);
 
     let commit_alt_pubkeys = if strategy.lookup_tables_keys.is_empty() {
         vec![]
@@ -243,50 +242,18 @@ pub(in crate::execution) fn split_for_follow_up(
     (commit_strategy, follow_up_strategy)
 }
 
-/// Handles undelegation error, stripping away actions
-pub(in crate::execution) fn handle_undelegation_error(
-    authority: &Pubkey,
+pub(in crate::execution) fn handle_actions_result(
+    ctx: &ExecutionContext,
+    report: &mut IntentExecutionReport,
     strategy: &mut TransactionStrategy,
-) -> Vec<BaseActionCallback> {
-    let position = strategy.tasks.iter().position(|el| matches!(el, Task::Undelegate(_)));
-
-    if let Some(position) = position {
-        // Remove everything after undelegation including post undelegation actions
-        let callbacks = strategy
-            .tasks
-            .drain(position..)
-            .filter_map(|task| match task {
-                Task::BaseAction(mut action) => action.extract_callback(),
-                _ => None,
-            })
-            .collect();
-        strategy.refresh_lookup_table_keys(authority);
-        callbacks
-    } else {
-        Vec::new()
-    }
-}
-
-pub(in crate::execution) fn handle_actions_result<A>(
-    authority: &Pubkey,
-    callback_scheduler: &A,
-    execution_report: &mut IntentExecutionReport,
-    transaction_strategy: &mut TransactionStrategy,
     signature: Option<Signature>,
     result: ActionResult,
-) where
-    A: ActionsCallbackScheduler + ?Sized,
-{
-    let callbacks = match result {
-        // TODO(edwin): add in PR description
-        // Timeout may be triggered right after tx was sent
-        // It could also be triggered prior
-        // In order to give simple contract to user we keep actions in both cases
-        Ok(()) | Err(ActionError::TimeoutError) => transaction_strategy.extract_action_callbacks(),
-        _ => transaction_strategy.remove_actions(authority),
-    };
-    if !callbacks.is_empty() {
-        let result = callback_scheduler.schedule(callbacks, signature, result);
-        execution_report.add_callback_report(result);
+) {
+    let callbacks = strategy.take_callbacks_with_ids();
+    if matches!(result, Err(ActionError::ActionsError(..))) {
+        report.removed_actions.extend(strategy.tasks.iter().filter_map(Task::action_id));
+        strategy.tasks.retain(|task| !matches!(task, Task::BaseAction(_)));
+        strategy.refresh_lookup_table_keys(&ctx.engine.authority());
     }
+    report.record_callbacks(ctx, callbacks, signature, result);
 }

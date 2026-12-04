@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use engine::{Engine, testkit::TestEngine};
 use mbv_core::{
     intent::{BaseAction, BaseActionCallback, ProgramArgs},
-    traits::{ActionResult, ActionsCallbackScheduler, CallbackScheduleError},
+    traits::{ActionsCallbackScheduler, CallbackSubmission, RecordedCallbacks},
 };
 use program::{
     SentCommit,
@@ -98,12 +98,13 @@ pub(super) struct RecordingOutbox {
 
 #[async_trait]
 impl OutboxClient for RecordingOutbox {
-    async fn set_intent_execution_stage(
+    async fn update_outbox_intent(
         &self,
         _: u64,
-        stage: ExecutionStage,
-        nonces: Vec<(Pubkey, u64)>,
+        stage: Option<(ExecutionStage, Vec<(Pubkey, u64)>)>,
+        _: program::outbox::OutboxChanges,
     ) -> Result<(), crate::shared::outbox::outbox_client::InternalOutboxClientError> {
+        let Some((stage, nonces)) = stage else { return Ok(()) };
         let mut stages = self.stages.lock().unwrap();
         if let Some(previous) = stages.last() {
             previous.clone().apply_stage_transition(stage.clone()).unwrap();
@@ -219,29 +220,31 @@ impl TransactionPreparator for RecordingPreparator {
     }
 }
 
-type CallbackResults = Vec<(Option<Signature>, ActionResult, Pubkey)>;
+type CallbackResults = Vec<(Option<Signature>, Result<(), String>, Pubkey)>;
 
 #[derive(Clone, Default)]
 pub(super) struct Callbacks(pub Arc<Mutex<CallbackResults>>);
 
 impl ActionsCallbackScheduler for Callbacks {
-    fn schedule(
-        &self,
-        callbacks: Vec<BaseActionCallback>,
-        signature: Option<Signature>,
-        result: ActionResult,
-    ) -> Vec<Result<Signature, CallbackScheduleError>> {
-        callbacks
-            .into_iter()
-            .map(|callback| {
-                self.0.lock().unwrap().push((
-                    signature,
-                    result.clone(),
+    fn submit<'a>(
+        &'a self,
+        _: u64,
+        records: &'a [RecordedCallbacks],
+        _: bool,
+    ) -> CallbackSubmission<'a> {
+        let mut calls = self.0.lock().unwrap();
+        let mut results = Vec::new();
+        for record in records {
+            for callback in &record.callbacks {
+                calls.push((
+                    record.batch.base_signature,
+                    record.batch.error.clone().map_or(Ok(()), Err),
                     callback.destination_program,
                 ));
-                Ok(Signature::new_unique())
-            })
-            .collect()
+                results.push(Ok(Signature::new_unique()));
+            }
+        }
+        Box::pin(std::future::ready(results))
     }
 }
 

@@ -438,6 +438,11 @@ pub enum CallbackInstruction {
     /// | `1` | Callback signer PDA | - |
     /// | `2..n` | Accounts required by the embedded instructions | - |
     ExecuteCallback { instruction: Instruction },
+    ExecuteIntentCallback {
+        intent_id: u64,
+        action_id: u64,
+        instruction: Instruction,
+    },
 }
 
 /// Instructions for the Magic account builtin program: creates,
@@ -484,7 +489,9 @@ pub enum OutboxIntentInstruction {
     /// # Account references
     /// - 0. [SIGNER] Sponsor (validator authority)
     /// - 1. [WRITE]  Outbox intent PDA to create
-    CreateOutboxIntent { data: Vec<u8> },
+    CreateOutboxIntent {
+        data: Vec<u8>,
+    },
 
     /// Closes the outbox intent PDA on successful execution of the intent.
     /// The PDA never held lamports, so this just zeroes and marks it closed
@@ -513,6 +520,17 @@ pub enum OutboxIntentInstruction {
         intent_id: u64,
         stage: ExecutionStage,
         recovery_commit_nonces: Vec<(Pubkey, u64)>,
+    },
+
+    RemoveActionCallbacks {
+        intent_id: u64,
+        action_ids: Vec<u64>,
+    },
+
+    UpdateOutboxIntent {
+        intent_id: u64,
+        stage: Option<(ExecutionStage, Vec<(Pubkey, u64)>)>,
+        changes: crate::outbox::OutboxChanges,
     },
 }
 

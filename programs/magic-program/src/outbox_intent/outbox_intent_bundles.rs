@@ -3,7 +3,7 @@ use std::{fmt, ops::Deref};
 use magic_program_api::outbox::{
     ExecutionStage, PendingTransaction, StageTransitionError, TwoStageProgress,
 };
-use mbv_core::intent::outbox::OUTBOX_INTENT_DISCRIMINATOR;
+use mbv_core::{intent::outbox::OUTBOX_INTENT_DISCRIMINATOR, traits::RecordedCallbacks};
 use serde::{Deserialize, Serialize};
 use solana_hash::Hash;
 use solana_pubkey::Pubkey;
@@ -12,12 +12,23 @@ use wincode::{SchemaRead, SchemaWrite};
 
 use crate::intent_bundles::magic_scheduled_base_intent::ScheduledIntentBundle;
 
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
+pub struct OutboxRecovery {
+    pub stage_actions: Option<Vec<u64>>,
+    pub callbacks: Vec<RecordedCallbacks>,
+    pub patched_errors: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub struct OutboxIntentBundle {
     pub inner: ScheduledIntentBundle,
     status: OutboxIntentBundleStatus,
     recovery_commit_nonces: Vec<(Pubkey, u64)>,
     bump: u8,
+    // Encoded after the original fields so existing padded PDAs remain readable.
+    #[wincode(skip)]
+    #[serde(default)]
+    pub recovery: OutboxRecovery,
 }
 
 impl OutboxIntentBundle {
@@ -27,6 +38,7 @@ impl OutboxIntentBundle {
             status: OutboxIntentBundleStatus::Accepted,
             recovery_commit_nonces: Vec::new(),
             bump,
+            recovery: OutboxRecovery::default(),
         }
     }
 
@@ -88,9 +100,21 @@ impl OutboxIntentBundle {
             ])?
             + wincode::serialized_size(&self.bump)?) as usize;
 
-        let mut out = vec![0u8; DISCRIMINATOR_LEN + max_body_size];
+        // Old writers zero-filled any spare capacity. A nonzero version byte
+        // immediately after the prefix distinguishes the recovery extension.
+        let extension_size = if self.recovery == OutboxRecovery::default() {
+            0
+        } else {
+            1 + wincode::serialized_size(&self.recovery)? as usize
+        };
+        let mut out = vec![0u8; DISCRIMINATOR_LEN + max_body_size + extension_size];
         out[..DISCRIMINATOR_LEN].copy_from_slice(&OUTBOX_INTENT_DISCRIMINATOR);
-        wincode::serialize_into(std::io::Cursor::new(&mut out[DISCRIMINATOR_LEN..]), self)?;
+        let mut cursor = std::io::Cursor::new(&mut out[DISCRIMINATOR_LEN..]);
+        wincode::serialize_into(&mut cursor, self)?;
+        if extension_size != 0 {
+            wincode::serialize_into(&mut cursor, &1u8)?;
+            wincode::serialize_into(cursor, &self.recovery)?;
+        }
         Ok(out)
     }
 
@@ -99,7 +123,18 @@ impl OutboxIntentBundle {
         if data.len() < disc_len || data[..disc_len] != OUTBOX_INTENT_DISCRIMINATOR {
             return Err(wincode::ReadError::Custom("invalid discriminator"));
         }
-        wincode::deserialize(&data[disc_len..])
+        let mut bytes = &data[disc_len..];
+        let mut bundle: Self = wincode::deserialize_from(&mut bytes)?;
+        match bytes.split_first() {
+            None | Some((0, _)) => {}
+            Some((1, extension)) => bundle.recovery = wincode::deserialize(extension)?,
+            _ => {
+                return Err(wincode::ReadError::Custom(
+                    "unknown outbox recovery version",
+                ));
+            }
+        }
+        Ok(bundle)
     }
 }
 

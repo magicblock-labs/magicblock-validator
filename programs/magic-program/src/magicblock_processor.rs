@@ -20,7 +20,9 @@ use crate::{
         process_close_outbox_intent::process_close_outbox_intent,
         process_create_outbox_intent::process_create_outbox_intent,
         process_scheduled_commit_sent::process_scheduled_commit_sent,
-        process_set_intent_execution_stage::process_set_intent_execution_stage,
+        process_set_intent_execution_stage::{
+            process_remove_action_callbacks, process_update_outbox_intent,
+        },
     },
     schedule_task::{process_cancel_task, process_schedule_task},
     schedule_transactions::{
@@ -181,7 +183,8 @@ declare_process_instruction!(
         let signers = instruction_context.get_signers()?;
 
         match instruction {
-            CallbackInstruction::ExecuteCallback { instruction } => {
+            CallbackInstruction::ExecuteCallback { instruction }
+            | CallbackInstruction::ExecuteIntentCallback { instruction, .. } => {
                 process_execute_callback(signers, invoke_context, instruction)
             }
         }
@@ -230,15 +233,27 @@ declare_process_instruction!(
                 intent_id,
                 stage,
                 recovery_commit_nonces,
-            } => process_set_intent_execution_stage(
+            } => process_update_outbox_intent(
                 signers,
                 invoke_context,
                 intent_id,
-                stage,
-                recovery_commit_nonces,
+                Some((stage, recovery_commit_nonces)),
+                None,
             ),
             OutboxIntentInstruction::ScheduledCommitSent(receipt) => {
                 process_scheduled_commit_sent(signers, invoke_context, receipt)
+            }
+            OutboxIntentInstruction::RemoveActionCallbacks { intent_id, action_ids } => {
+                process_remove_action_callbacks(signers, invoke_context, intent_id, action_ids)
+            }
+            OutboxIntentInstruction::UpdateOutboxIntent { intent_id, stage, changes } => {
+                process_update_outbox_intent(
+                    signers,
+                    invoke_context,
+                    intent_id,
+                    stage,
+                    Some(changes),
+                )
             }
         }
     }

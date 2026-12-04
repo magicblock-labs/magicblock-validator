@@ -1,8 +1,11 @@
 use std::{ops::ControlFlow, time::Duration};
 
-use delegation_program_api::pda::commit_record_pda_from_delegated_account;
+use delegation_program_api::{
+    discriminator::DlpDiscriminator, pda::commit_record_pda_from_delegated_account,
+};
+use mbv_core::intent::BaseAction;
 use metrics::metrics;
-use program::outbox::PendingTransaction;
+use program::{magic_scheduled_base_intent::ScheduledIntentBundle, outbox::PendingTransaction};
 use rpc_client::{
     MagicBlockRpcClientError, MagicBlockRpcClientResult, MagicBlockSendTransactionConfig,
     MagicblockRpcClient,
@@ -32,7 +35,11 @@ use crate::{
         preparation::error::TransactionPreparatorError,
         transaction::error::{IntentTransactionErrorMapper, TransactionExecutionError},
     },
-    shared::tasks::{Task, task_strategist::TransactionStrategy, utils::TransactionUtils},
+    shared::tasks::{
+        Task,
+        task_strategist::TransactionStrategy,
+        utils::{TransactionUtils, create_action_tasks},
+    },
 };
 
 #[derive(Clone)]
@@ -102,6 +109,13 @@ impl IntentExecutionClient {
         Ok(())
     }
 
+    pub(in crate::execution) async fn new_blockhash_after(
+        &self,
+        previous: &Hash,
+    ) -> MagicBlockRpcClientResult<Hash> {
+        Ok(self.rpc_client.get_inner().get_new_latest_blockhash(previous).await?)
+    }
+
     pub(in crate::execution) async fn invalidate_cached_blockhash(&self) {
         self.rpc_client.invalidate_cached_blockhash().await;
     }
@@ -166,36 +180,96 @@ impl IntentExecutionClient {
         self.rpc_client.commitment()
     }
 
+    async fn verified_transaction(
+        &self,
+        authority: &Keypair,
+        signature: Signature,
+    ) -> IntentExecutorResult<VersionedTransaction> {
+        let config = RpcTransactionConfig {
+            encoding: Some(UiTransactionEncoding::Base64),
+            commitment: Some(self.commitment()),
+            max_supported_transaction_version: Some(1),
+        };
+        self.rpc_client
+            .get_transaction(&signature, Some(config))
+            .await
+            .map_err(IntentExecutorError::GetPendingSignatureStatusError)?
+            .transaction
+            .transaction
+            .decode()
+            .filter(|tx| {
+                tx.signatures.as_slice() == [signature]
+                    && tx.message.static_account_keys().first() == Some(&authority.pubkey())
+                    && signature.verify(authority.pubkey().as_ref(), &tx.message.serialize())
+            })
+            .ok_or(IntentExecutorError::MissingStageActions(signature))
+    }
+
+    pub(super) async fn verify_legacy_completion(
+        &self,
+        authority: &Keypair,
+        signature: Signature,
+        commit: Signature,
+        intent: &ScheduledIntentBundle,
+        deferred: &[BaseAction],
+    ) -> IntentExecutorResult<()> {
+        let undelegations = intent.get_undelegated_pubkeys().len();
+        if undelegations == 0 && deferred.is_empty() {
+            return Ok(());
+        }
+        let tx = self.verified_transaction(authority, signature).await?;
+        let undelegate = DlpDiscriminator::Undelegate.to_vec();
+        if dlp_instructions(&tx).filter(|data| *data == undelegate).count() != undelegations {
+            return Err(IntentExecutorError::MissingStageActions(signature));
+        }
+        if let Some(first) = deferred.first() {
+            let follow_up_actions =
+                intent.intent_bundle.actions().skip_while(|a| a.id != first.id).count();
+            if dlp_instructions(&tx).count() != follow_up_actions + undelegations {
+                self.verify_commit_actions(authority, commit, deferred).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn verify_commit_actions(
+        &self,
+        authority: &Keypair,
+        commit: Signature,
+        actions: &[BaseAction],
+    ) -> IntentExecutorResult<()> {
+        let tx = self.verified_transaction(authority, commit).await?;
+        let mut tail = dlp_instructions(&tx).rev();
+        for task in create_action_tasks(actions).rev() {
+            let ix = task.instruction(&authority.pubkey());
+            if tail.next() != Some(ix.data.as_slice()) {
+                return Err(IntentExecutorError::MissingStageActions(commit));
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::execution) async fn matches_pending_strategy(
         &self,
         authority: &Keypair,
         pending: &PendingTransaction,
         strategy: &TransactionStrategy,
-    ) -> bool {
+    ) -> IntentExecutorResult<bool> {
         let candidate = if strategy.uses_alts() {
-            let config = RpcTransactionConfig {
-                encoding: Some(UiTransactionEncoding::Base64),
-                commitment: Some(self.commitment()),
-                max_supported_transaction_version: Some(1),
+            let tx = self.verified_transaction(authority, pending.signature).await?;
+            let Some(lookups) = tx.message.address_table_lookups() else {
+                return Ok(false);
             };
-            let Ok(record) =
-                self.rpc_client.get_transaction(&pending.signature, Some(config)).await
-            else {
-                return false;
-            };
-            let Some(tx) = record.transaction.transaction.decode() else { return false };
-            if tx.signatures.as_slice() != [pending.signature]
-                || !pending.signature.verify(authority.pubkey().as_ref(), &tx.message.serialize())
-            {
-                return false;
-            }
-            let Some(lookups) = tx.message.address_table_lookups() else { return false };
             let mut tables = Vec::with_capacity(lookups.len());
             for lookup in lookups {
                 let key = lookup.account_key;
-                let Ok(Some(addresses)) = self.rpc_client.get_lookup_table_addresses(&key).await
+                let Some(addresses) = self
+                    .rpc_client
+                    .get_lookup_table_addresses(&key)
+                    .await
+                    .map_err(IntentExecutorError::GetPendingSignatureStatusError)?
                 else {
-                    return false;
+                    return Ok(false);
                 };
                 tables.push(AddressLookupTableAccount { key, addresses });
             }
@@ -214,9 +288,9 @@ impl IntentExecutionClient {
                 strategy.uniqueness_nonce,
             )
         };
-        let Ok(mut tx) = candidate else { return false };
+        let Ok(mut tx) = candidate else { return Ok(false) };
         tx.message.set_recent_blockhash(pending.blockhash);
-        pending.signature.verify(authority.pubkey().as_ref(), &tx.message.serialize())
+        Ok(pending.signature.verify(authority.pubkey().as_ref(), &tx.message.serialize()))
     }
 
     /// Returns whether `blockhash` is still within its valid window, i.e.
@@ -320,6 +394,13 @@ impl SendErrorMapper<MagicBlockRpcClientError> for DefaultGetErrorMapper {
     fn decide_flow(&self, mapped_error: &Self::ExecutionError) -> ControlFlow<(), Duration> {
         decide_rpc_error_flow(mapped_error)
     }
+}
+
+fn dlp_instructions(tx: &VersionedTransaction) -> impl DoubleEndedIterator<Item = &[u8]> {
+    tx.message.instructions().iter().filter_map(|ix| {
+        let program = tx.message.static_account_keys().get(usize::from(ix.program_id_index))?;
+        (*program == delegation_program_api::id()).then_some(ix.data.as_slice())
+    })
 }
 
 #[cfg(test)]

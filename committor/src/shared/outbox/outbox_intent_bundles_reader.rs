@@ -6,9 +6,9 @@ use std::{
 
 use accountsdb::AccountsDBError;
 use engine::Engine;
-use mbv_core::intent::outbox::{OUTBOX_INTENT_DISCRIMINATOR, outbox_intent_pda};
+use mbv_core::intent::outbox::{OUTBOX_INTENT_DISCRIMINATOR, outbox_intent_pda_with_bump};
 use program::outbox_intent_bundles::OutboxIntentBundle;
-use solana_account::{AccountSharedData, ReadableAccount};
+use solana_account::{AccountMode, AccountSharedData, ReadableAccount};
 use tracing::warn;
 
 pub(crate) struct InternalOutboxIntentBundlesReader {
@@ -66,7 +66,8 @@ impl InternalOutboxIntentBundlesReader {
         let outbox_iter = outbox_candidates_iter
             // Filter out failed deserializations + warn
             .filter_map(|(pubkey, account_result)| match account_result? {
-                Ok(value) => Some(value),
+                Ok(value) if outbox_intent_pda_with_bump(value.intent_id) == (pubkey, value.bump()) => Some(value),
+                Ok(_) => { warn!(%pubkey, "Invalid outbox intent PDA"); None }
                 Err(err) => {
                     warn!(error = ?err, "Account with OutboxIntentBundle failed to deserialize, pubkey; {}", pubkey);
                     None
@@ -107,7 +108,7 @@ impl InternalOutboxIntentBundlesReader {
 
     /// Filter for OutboxIntentBundle accounts, those start with OUTBOX_INTENT_DISCRIMINATOR
     fn outbox_accounts_filter(account: &AccountSharedData) -> bool {
-        account.data().starts_with(&OUTBOX_INTENT_DISCRIMINATOR)
+        account.is(AccountMode::Magic) && account.data().starts_with(&OUTBOX_INTENT_DISCRIMINATOR)
     }
 }
 
@@ -149,12 +150,21 @@ pub(crate) fn fetch_outbox_intent(
     engine: &Engine,
     intent_id: u64,
 ) -> Result<Option<OutboxIntentBundle>, OutboxIntentBundlesReaderError> {
-    let pda = outbox_intent_pda(intent_id);
+    let (pda, bump) = outbox_intent_pda_with_bump(intent_id);
     engine
         .accounts()
         .loader()
         .read(&pda, |account| {
-            OutboxIntentBundle::try_from_bytes(account.data())
+            if !account.is(AccountMode::Magic)
+                || account.owner() != &program::OUTBOX_INTENT_PROGRAM_ID
+            {
+                return Err(wincode::ReadError::Custom("invalid outbox account"));
+            }
+            let bundle = OutboxIntentBundle::try_from_bytes(account.data())?;
+            if bundle.intent_id != intent_id || bundle.bump() != bump {
+                return Err(wincode::ReadError::Custom("invalid outbox intent"));
+            }
+            Ok(bundle)
         })?
         .transpose()
         .map_err(Into::into)

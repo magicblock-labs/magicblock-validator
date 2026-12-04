@@ -1,5 +1,5 @@
 use program::SentCommit;
-use tracing::{error, info};
+use tracing::error;
 
 use crate::{
     execution::{ExecutionOutput, IntentExecutionReport, error::IntentExecutorResult},
@@ -25,24 +25,13 @@ pub(crate) fn build_sent_commit(
         .unwrap_or(execution_report.progress);
     let chain_signatures = progress.signatures(result.as_ref().err()).collect();
 
-    let patched_errors = execution_report
-        .patched_errors()
-        .iter()
-        .map(|err| {
-            info!("Patched intent: {}. error was: {}", meta.id, err);
-            err.to_string()
-        })
-        .collect();
-
+    let patched_errors = execution_report.patched_errors.clone();
     let callbacks_scheduling_results = execution_report
-        .callbacks_report()
+        .callback_results
         .iter()
-        .map(|r| match r {
-            Ok(sig) => format!("OK: {sig}"),
-            Err(err) => {
-                error!("Callback failed to schedule: {}. error: {}", meta.id, err);
-                format!("ERR: {err}")
-            }
+        .map(|record| match record {
+            Ok(signature) => format!("OK: {signature}"),
+            Err(error) => format!("ERR: {error}"),
         })
         .collect();
 

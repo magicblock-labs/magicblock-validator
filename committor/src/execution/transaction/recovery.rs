@@ -2,17 +2,13 @@ use std::ops::ControlFlow;
 
 use mbv_core::traits::ActionError;
 use program::outbox::PendingTransaction;
-use solana_signer::Signer;
 use solana_transaction_error::TransactionError;
 use tracing::error;
 
 use crate::{
     execution::{
         error::{IntentExecutorError, IntentExecutorResult},
-        transaction::{
-            error::TransactionExecutionError,
-            utils::{handle_actions_result, handle_undelegation_error},
-        },
+        transaction::{error::TransactionExecutionError, utils::handle_actions_result},
         worker::ExecutorSlot,
     },
     shared::tasks::Task,
@@ -29,10 +25,12 @@ impl super::runner::TransactionExecutor<'_> {
             TransactionExecutionError::landed(err.clone(), pending.signature, Some(&self.current));
         let split = self.can_split(&mapped);
         let action = matches!(mapped, TransactionExecutionError::ActionsError(..));
-        let follow_up_instruction = self.report.progress.confirmed_commit.is_some()
-            && matches!(err, TransactionError::InstructionError(..))
-            && !mapped.is_recoverable_by_splitting();
-        if !(split || follow_up_instruction || (action && !self.committed_pubkeys.is_empty())) {
+        let follow_up = self.report.progress.confirmed_commit.is_some();
+        if follow_up {
+            if !matches!(err, TransactionError::InstructionError(..)) {
+                return Ok(());
+            }
+        } else if !(split || (action && !self.committed_pubkeys.is_empty())) {
             return Err(TransactionExecutionError::landed(err, pending.signature, None).into());
         }
         if !slot
@@ -44,6 +42,7 @@ impl super::runner::TransactionExecutor<'_> {
             ))
             .await
             .ok_or(IntentExecutorError::Shutdown)?
+            .unwrap_or(false)
         {
             return Err(IntentExecutorError::UnverifiedOutboxFailure(
                 pending.signature,
@@ -54,7 +53,7 @@ impl super::runner::TransactionExecutor<'_> {
             self.split(mapped);
         } else if action && self.recover(&mapped).await?.is_continue() {
             self.report.add_patched_error(mapped);
-        } else {
+        } else if !follow_up {
             return Err(mapped.into());
         }
         Ok(())
@@ -75,8 +74,7 @@ impl super::runner::TransactionExecutor<'_> {
 
         match err {
             TransactionExecutionError::ActionsError(err, signature) => handle_actions_result(
-                &self.ctx.signer().pubkey(),
-                self.ctx.actions_callback_executor.as_ref(),
+                self.ctx,
                 self.report,
                 &mut self.current,
                 *signature,
@@ -99,22 +97,6 @@ impl super::runner::TransactionExecutor<'_> {
                     .await
                     .map_err(IntentExecutorError::FailedPreparation)?
                     .map_err(IntentExecutorError::FailedExecution)?;
-            }
-            TransactionExecutionError::UndelegationError(_, _)
-                if self.current.tasks.iter().any(|task| matches!(task, Task::Undelegate(_))) =>
-            {
-                // Report only discarded actions; retained actions still need to execute.
-                let callbacks =
-                    handle_undelegation_error(&self.ctx.signer().pubkey(), &mut self.current);
-                if !callbacks.is_empty() {
-                    self.report.add_callback_report(
-                        self.ctx.actions_callback_executor.as_ref().schedule(
-                            callbacks,
-                            err.signature(),
-                            Err(ActionError::from(err)),
-                        ),
-                    );
-                }
             }
             _ => return Ok(ControlFlow::Break(())),
         };

@@ -22,7 +22,9 @@ use crate::shared::tasks::{
 
 pub(crate) use mbv_core::intent::limits::COMMIT_STATE_SIZE_THRESHOLD;
 
-pub(crate) fn create_action_tasks(actions: &[BaseAction]) -> impl Iterator<Item = Task> + '_ {
+pub(crate) fn create_action_tasks(
+    actions: &[BaseAction],
+) -> impl DoubleEndedIterator<Item = Task> + '_ {
     actions.iter().map(|action| {
         let task = match action.source_program {
             Some(source_program) => BaseActionTask::V2(BaseActionTaskV2 {

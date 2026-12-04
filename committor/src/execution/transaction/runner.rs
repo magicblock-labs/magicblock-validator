@@ -13,8 +13,8 @@ use tracing::{error, info, warn};
 use super::{
     error::TransactionExecutionError,
     utils::{
-        handle_actions_result, prepare_transaction, recovery_commit_nonces,
-        resolve_outbox_transaction, resolve_pending_signature, split_for_follow_up,
+        handle_actions_result, prepare_transaction, resolve_outbox_transaction,
+        resolve_pending_signature, split_for_follow_up,
     },
 };
 use crate::{
@@ -48,8 +48,10 @@ pub(in crate::execution) struct TransactionExecutor<'a> {
     pub(super) committed_pubkeys: &'a [Pubkey],
     pub(super) current: TransactionStrategy,
     follow_up: Option<TransactionStrategy>,
+    follow_up_actions: Vec<u64>,
     pending_transaction: Option<PendingTransaction>,
     recovered_transaction: Option<PendingTransaction>,
+    pub(in crate::execution) rejected_follow_up: Option<PendingTransaction>,
     current_attempt: u8,
 }
 
@@ -61,7 +63,11 @@ impl<'a> TransactionExecutor<'a> {
         committed_pubkeys: &'a [Pubkey],
         plan: TransactionPlan,
     ) -> Self {
-        let TransactionPlan { current, follow_up } = plan;
+        let TransactionPlan {
+            current,
+            follow_up,
+            follow_up_actions,
+        } = plan;
         Self {
             ctx,
             report,
@@ -69,8 +75,10 @@ impl<'a> TransactionExecutor<'a> {
             committed_pubkeys,
             current,
             follow_up,
+            follow_up_actions,
             pending_transaction: None,
             recovered_transaction: None,
+            rejected_follow_up: None,
             current_attempt: 0,
         }
     }
@@ -104,17 +112,14 @@ impl<'a> TransactionExecutor<'a> {
                 result => result,
             };
 
-            // Retain the existing callback policy after settlement and for actions
-            // alone. Unsettled reservations stay pending instead of reporting failure.
-            let unsettled = self.report.progress.confirmed_commit.is_none()
-                && !self.committed_pubkeys.is_empty();
-            let report_callbacks = (self.is_combined() || result.is_ok())
-                && (!unsettled || matches!(&result, Ok(Ok(_))));
+            let standalone = self.is_combined() && self.committed_pubkeys.is_empty();
+            let rejected_follow_up = self.report.progress.confirmed_commit.is_some()
+                && matches!(&result, Ok(Err(err)) if err.is_rejected());
             let result =
                 result.and_then(|result| result.map_err(IntentExecutorError::FailedExecution));
-            if report_callbacks {
+            if result.is_ok() || standalone || rejected_follow_up {
                 self.execute_callbacks(
-                    result.as_ref().ok().copied(),
+                    result.as_ref().ok().copied().or_else(|| result.as_ref().err()?.signature()),
                     result.as_ref().map(|_| ()).map_err(ActionError::from),
                 );
             }
@@ -128,6 +133,7 @@ impl<'a> TransactionExecutor<'a> {
                             ..Default::default()
                         };
                         self.pending_transaction = None;
+                        self.rejected_follow_up = None;
                         self.current_attempt = 0;
                     } else {
                         let output = ExecutionOutput {
@@ -159,7 +165,19 @@ impl<'a> TransactionExecutor<'a> {
             // Only callbacks expire. Keep actions and resolve any pending transaction
             // before preparing another one, since the cancelled send may still land.
             info!("Intent callbacks timed out; continuing execution");
+            if slot.stop.is_cancelled() {
+                return Err(IntentExecutorError::Shutdown);
+            }
+            if let TransactionProgress::Submitted(signature) = self.report.progress.transaction {
+                slot.stop
+                    .clone()
+                    .run_until_cancelled(slot.acquire())
+                    .await
+                    .ok_or(IntentExecutorError::Shutdown)?
+                    .map_err(|_| IntentExecutorError::PendingSignatureResolutionError(signature))?;
+            }
             self.execute_callbacks(None, Err(ActionError::TimeoutError));
+            self.report.update_outbox(self.intent_id, self.ctx, None).await?;
         }
         self.execute_current(slot).await
     }
@@ -194,6 +212,9 @@ impl<'a> TransactionExecutor<'a> {
                 }
                 Some(Err(err)) => self.recover_outbox_failure(pending, err, slot).await?,
                 None => {}
+            }
+            if confirmed_commit.is_some() {
+                self.rejected_follow_up = Some(pending);
             }
             self.recovered_transaction = None;
         }
@@ -243,6 +264,7 @@ impl<'a> TransactionExecutor<'a> {
                 Err(err) => err,
             };
             if expired || execution_err.is_rejected() {
+                self.rejected_follow_up = Some(pending);
                 self.report.progress.transaction = TransactionProgress::Rejected(*signature);
             }
             let stop = !expired && self.recover(&execution_err).await?.is_break();
@@ -256,7 +278,6 @@ impl<'a> TransactionExecutor<'a> {
                 && self.current.tasks.is_empty()
             {
                 // Failed actions can leave no work after a confirmed commit.
-                // Keep undelegation failures visible even when patching removes all tasks.
                 if matches!(execution_err, TransactionExecutionError::ActionsError(..)) {
                     self.report.add_patched_error(execution_err);
                     return Ok(Ok(commit_signature));
@@ -285,6 +306,7 @@ impl<'a> TransactionExecutor<'a> {
             ctx.transaction_preparator.as_ref(),
             &self.current,
             cleanup,
+            self.report.progress.confirmed_commit.and(self.rejected_follow_up),
         )
         .await
         .map_err(IntentExecutorError::FailedPreparation)?;
@@ -295,17 +317,14 @@ impl<'a> TransactionExecutor<'a> {
         };
         self.report.progress.transaction = TransactionProgress::Prepared(pending.signature);
         // Record the signature and blockhash before sending so they survive a restart.
-        ctx.outbox_client
-            .set_intent_execution_stage(
-                self.intent_id,
-                PendingExecution {
-                    transaction: pending,
-                    confirmed_commit: self.report.progress.confirmed_commit,
-                    has_follow_up: self.follow_up.is_some(),
-                }
-                .into_stage(),
-                recovery_commit_nonces(&self.current.tasks),
-            )
+        let stage = PendingExecution {
+            transaction: pending,
+            confirmed_commit: self.report.progress.confirmed_commit,
+            has_follow_up: self.follow_up.is_some(),
+        }
+        .into_stage();
+        self.report
+            .update_outbox(self.intent_id, ctx, Some((stage, &self.current.tasks)))
             .await?;
 
         // Keep the same signature in memory if the callback deadline interrupts the send.
@@ -325,30 +344,28 @@ impl<'a> TransactionExecutor<'a> {
             .filter(|pending| {
                 pending.has_follow_up == self.follow_up.is_some()
                     && pending.confirmed_commit == self.report.progress.confirmed_commit
-                    && self.report.progress.transaction
-                        != TransactionProgress::Rejected(pending.transaction.signature)
+                    && match self.report.progress.transaction {
+                        TransactionProgress::Prepared(sig) => sig == pending.transaction.signature,
+                        TransactionProgress::Confirmed(sig)
+                        | TransactionProgress::Rejected(sig) => {
+                            sig != pending.transaction.signature
+                        }
+                        _ => true,
+                    }
             })
             .map(|pending| pending.transaction))
     }
 
     fn execute_callbacks(&mut self, signature: Option<Signature>, result: Result<(), ActionError>) {
         handle_actions_result(
-            &self.ctx.signer().pubkey(),
-            self.ctx.actions_callback_executor.as_ref(),
+            self.ctx,
             self.report,
             &mut self.current,
             signature,
             result.clone(),
         );
         if let (Err(_), Some(follow_up)) = (&result, &mut self.follow_up) {
-            handle_actions_result(
-                &self.ctx.signer().pubkey(),
-                self.ctx.actions_callback_executor.as_ref(),
-                self.report,
-                follow_up,
-                signature,
-                result,
-            );
+            handle_actions_result(self.ctx, self.report, follow_up, signature, result);
         }
     }
 
@@ -360,20 +377,27 @@ impl<'a> TransactionExecutor<'a> {
         err.is_recoverable_by_splitting()
             && self.is_combined()
             && !self.committed_pubkeys.is_empty()
-            && self
-                .current
-                .tasks
-                .iter()
-                .rposition(|task| matches!(task, Task::CommitFinalize(_)))
-                .is_some_and(|index| index + 1 < self.current.tasks.len())
+            && self.current.tasks.iter().any(|task| self.is_follow_up(task))
     }
 
     pub(super) fn split(&mut self, err: TransactionExecutionError) {
-        let (current, follow_up) =
-            split_for_follow_up(&self.ctx.signer().pubkey(), mem::take(&mut self.current));
+        let (current, follow_up) = split_for_follow_up(
+            &self.ctx.signer().pubkey(),
+            mem::take(&mut self.current),
+            |task| self.is_follow_up(task),
+        );
         self.current = current;
         self.follow_up = Some(follow_up);
         self.current_attempt = 0;
+        self.rejected_follow_up = None;
         self.report.add_patched_error(err);
+    }
+
+    fn is_follow_up(&self, task: &Task) -> bool {
+        match task {
+            Task::CommitFinalize(_) => false,
+            Task::Undelegate(_) => true,
+            Task::BaseAction(task) => self.follow_up_actions.contains(&task.action().id),
+        }
     }
 }

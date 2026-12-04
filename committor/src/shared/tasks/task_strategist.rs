@@ -10,7 +10,7 @@ use solana_pubkey::Pubkey;
 use solana_signer::{Signer, SignerError};
 
 use crate::shared::{
-    tasks::{BaseActionTask, Task, utils::TransactionUtils},
+    tasks::{Task, utils::TransactionUtils},
     transaction::{
         MAX_TRANSACTION_V1_WIRE_SIZE, MAX_TRANSACTION_WIRE_SIZE, serialized_transaction_size,
     },
@@ -46,36 +46,35 @@ impl TransactionStrategy {
         }
     }
 
-    /// Extracts callbacks from actions
+    #[cfg(test)]
     pub(crate) fn extract_action_callbacks(&mut self) -> Vec<BaseActionCallback> {
-        self.tasks
-            .iter_mut()
-            .filter_map(
-                |el| {
-                    if let Task::BaseAction(value) = el { Some(value) } else { None }
-                },
-            )
-            .filter_map(BaseActionTask::extract_callback)
+        self.take_callbacks_with_ids()
+            .into_iter()
+            .map(|(_, callback)| callback)
             .collect()
     }
 
-    /// Removes failed actions and returns their callbacks.
-    pub(crate) fn remove_actions(&mut self, authority: &Pubkey) -> Vec<BaseActionCallback> {
-        let callbacks = self.extract_action_callbacks();
-        self.tasks.retain(|task| !matches!(task, Task::BaseAction(_)));
-        self.refresh_lookup_table_keys(authority);
-        callbacks
+    pub(crate) fn has_actions_callbacks(&self) -> bool {
+        self.callback_action_ids().next().is_some()
     }
 
-    pub(crate) fn has_actions_callbacks(&self) -> bool {
+    pub(crate) fn callback_action_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.tasks.iter().filter_map(|task| match task {
+            Task::BaseAction(action) if action.has_callback() => Some(action.action().id),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn take_callbacks_with_ids(&mut self) -> Vec<(u64, BaseActionCallback)> {
         self.tasks
-            .iter()
-            .filter_map(
-                |el| {
-                    if let Task::BaseAction(value) = el { Some(value) } else { None }
-                },
-            )
-            .any(BaseActionTask::has_callback)
+            .iter_mut()
+            .filter_map(|task| match task {
+                Task::BaseAction(action) => {
+                    action.extract_callback().map(|callback| (action.action().id, callback))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     pub(crate) fn uses_alts(&self) -> bool {
@@ -86,9 +85,19 @@ impl TransactionStrategy {
 pub(crate) struct TransactionPlan {
     pub current: TransactionStrategy,
     pub follow_up: Option<TransactionStrategy>,
+    pub follow_up_actions: Vec<u64>,
 }
 
 impl TransactionPlan {
+    pub(crate) fn combined(current: TransactionStrategy, follow_up_tasks: &[Task]) -> Self {
+        let follow_up_actions = follow_up_tasks.iter().filter_map(Task::action_id).collect();
+        Self {
+            current,
+            follow_up: None,
+            follow_up_actions,
+        }
+    }
+
     pub(crate) fn uses_alts(&self) -> bool {
         self.current.uses_alts()
             || self.follow_up.as_ref().is_some_and(TransactionStrategy::uses_alts)
@@ -97,7 +106,7 @@ impl TransactionPlan {
 
 impl From<TransactionStrategy> for TransactionPlan {
     fn from(current: TransactionStrategy) -> Self {
-        Self { current, follow_up: None }
+        Self::combined(current, &[])
     }
 }
 
@@ -139,7 +148,7 @@ impl TaskStrategist {
         let combined_tasks = [commit_tasks.clone(), follow_up_tasks.clone()].concat();
         let combined_plan =
             match TaskStrategist::build_strategy(combined_tasks, authority, uniqueness_nonce) {
-                Ok(strategy) => TransactionPlan::from(strategy),
+                Ok(strategy) => TransactionPlan::combined(strategy, &follow_up_tasks),
                 Err(TaskStrategistError::FailedToFit) => {
                     // Split the tasks when they do not fit together.
                     return Self::build_split_plan(
@@ -183,6 +192,7 @@ impl TaskStrategist {
         Ok(TransactionPlan {
             current: commit_strategy,
             follow_up: Some(follow_up_strategy),
+            follow_up_actions: vec![],
         })
     }
 
@@ -804,7 +814,7 @@ mod tests {
             ..Default::default()
         });
 
-        let tasks = TaskBuilder::follow_up_tasks(&info_provider, &intent).await.unwrap();
+        let (_, tasks) = TaskBuilder::build_tasks(info_provider.as_ref(), &intent).await.unwrap();
 
         let Task::Undelegate(task) = &tasks[0] else {
             panic!("expected undelegate task");
@@ -870,10 +880,8 @@ mod tests {
                         }
                     };
                     intent.intent_bundle = base_intent.into();
-                    let mut commits =
-                        TaskBuilder::commit_tasks(&info_provider, &intent).await.unwrap();
-                    let follow_ups =
-                        TaskBuilder::follow_up_tasks(&info_provider, &intent).await.unwrap();
+                    let (mut commits, follow_ups) =
+                        TaskBuilder::build_tasks(info_provider.as_ref(), &intent).await.unwrap();
                     assert_eq!(commits.len(), 1 + usize::from(combined));
                     let Task::CommitFinalize(task) = &mut commits[0] else {
                         panic!("all commit intents must use CommitFinalize");
@@ -930,8 +938,8 @@ mod tests {
                 base_accounts: HashMap::from([(pubkey, None)]),
                 ..Default::default()
             });
-            let commits = TaskBuilder::commit_tasks(&provider, &intent).await.unwrap();
-            let follow_ups = TaskBuilder::follow_up_tasks(&provider, &intent).await.unwrap();
+            let (commits, follow_ups) =
+                TaskBuilder::build_tasks(provider.as_ref(), &intent).await.unwrap();
             assert!(follow_ups.is_empty());
             let plan =
                 TaskStrategist::build_plan(commits, follow_ups, &Pubkey::new_unique(), Some(1))
@@ -954,8 +962,8 @@ mod tests {
         let pubkeys: [Pubkey; 6] = std::array::from_fn(|_| Pubkey::new_unique());
         let intent = create_test_intent_bundle(0, &[], &pubkeys).inner;
         let info_provider = Arc::new(MockInfoProvider { ..Default::default() });
-        let commit_tasks = TaskBuilder::commit_tasks(&info_provider, &intent).await.unwrap();
-        let follow_up_tasks = TaskBuilder::follow_up_tasks(&info_provider, &intent).await.unwrap();
+        let (commit_tasks, follow_up_tasks) =
+            TaskBuilder::build_tasks(info_provider.as_ref(), &intent).await.unwrap();
 
         // Six commits and six undelegations estimate to 1.44M CU together.
         let plan =

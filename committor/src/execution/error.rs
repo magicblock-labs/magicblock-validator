@@ -74,6 +74,8 @@ pub enum IntentExecutorError {
     GetPendingSignatureStatusError(#[source] MagicBlockRpcClientError),
     #[error("Failed to resolve pending signature: {0}")]
     PendingSignatureResolutionError(Signature),
+    #[error("Split transaction {0} has no recorded action list and requires manual recovery")]
+    MissingStageActions(Signature),
     #[error("Could not verify the transaction plan for {0}: {1}")]
     UnverifiedOutboxFailure(Signature, #[source] TransactionError),
     #[error("TaskBuilderError: {0}")]
@@ -287,7 +289,7 @@ mod tests {
             (TransactionProgress::Rejected(signature), None, true),
             (TransactionProgress::Submitted(signature), None, false),
             (TransactionProgress::Confirmed(signature), None, false),
-            (TransactionProgress::Preparing, Some(signature), false),
+            (TransactionProgress::Preparing, Some(signature), true),
         ] {
             let result = IntentExecutionResult {
                 inner: Err(super::IntentExecutorError::FailedExecution(transient_err())),
@@ -296,7 +298,7 @@ mod tests {
             };
             assert_eq!(result.is_retriable(true), retry);
             assert!(
-                !result.is_retriable(false),
+                !result.is_retriable(false) || confirmed_commit.is_some(),
                 "action-only execution failures must not get fresh retries"
             );
         }

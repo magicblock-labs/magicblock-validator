@@ -132,31 +132,23 @@ impl MagicIntentBundle {
     /// Returns all the accounts that will be committed,
     /// including the ones that will be undelegated as well
     pub fn get_all_committed_accounts(&self) -> Vec<CommittedAccount> {
-        let committed = self.get_commit_intent_accounts();
-        let undelegated = self.get_undelegate_intent_accounts();
-        let commit_finalize = self.get_commit_finalize_intent_accounts();
-        let commit_finalize_and_undelegate =
-            self.get_commit_finalize_and_undelegate_intent_accounts();
-
-        [committed, undelegated, commit_finalize, commit_finalize_and_undelegate]
-            .into_iter()
-            .flatten()
-            .flatten()
-            .cloned()
-            .collect()
+        self.committed_accounts().cloned().collect()
     }
 
-    pub fn get_all_committed_pubkeys(&self) -> Vec<Pubkey> {
+    pub fn committed_accounts(&self) -> impl Iterator<Item = &CommittedAccount> {
         [
-            self.get_commit_intent_pubkeys(),
-            self.get_undelegate_intent_pubkeys(),
-            self.get_commit_finalize_intent_pubkeys(),
-            self.get_commit_finalize_and_undelegate_intent_pubkeys(),
+            self.get_commit_intent_accounts(),
+            self.get_undelegate_intent_accounts(),
+            self.get_commit_finalize_intent_accounts(),
+            self.get_commit_finalize_and_undelegate_intent_accounts(),
         ]
         .into_iter()
         .flatten()
         .flatten()
-        .collect()
+    }
+
+    pub fn get_all_committed_pubkeys(&self) -> Vec<Pubkey> {
+        self.committed_accounts().map(|account| account.pubkey).collect()
     }
 
     pub fn get_commit_intent_pubkeys(&self) -> Option<Vec<Pubkey>> {
@@ -202,21 +194,31 @@ impl MagicIntentBundle {
     }
 
     pub fn has_callbacks(&self) -> bool {
-        let x = self.commit.as_ref().map(|el| el.has_callbacks()).unwrap_or(false);
-        let y = self
-            .commit_and_undelegate
-            .as_ref()
-            .map(|el| el.has_callbacks())
-            .unwrap_or(false);
-        let cf = self.commit_finalize.as_ref().map(|el| el.has_callbacks()).unwrap_or(false);
-        let cfau = self
-            .commit_finalize_and_undelegate
-            .as_ref()
-            .map(|el| el.has_callbacks())
-            .unwrap_or(false);
-        let z = self.standalone_actions.iter().any(|el| el.callback.is_some());
+        self.actions().any(|action| action.callback.is_some())
+    }
 
-        x || y || cf || cfau || z
+    pub fn actions(&self) -> impl Iterator<Item = &BaseAction> {
+        self.standalone_actions
+            .iter()
+            .chain(self.commit_finalize.iter().flat_map(CommitType::base_actions))
+            .chain(
+                self.commit_finalize_and_undelegate
+                    .iter()
+                    .flat_map(|value| value.commit_action.base_actions()),
+            )
+            .chain(self.commit.iter().flat_map(CommitType::base_actions))
+            .chain(self.commit_and_undelegate.iter().flat_map(|value| {
+                value
+                    .commit_action
+                    .base_actions()
+                    .iter()
+                    .chain(value.undelegate_action.base_actions())
+            }))
+            .chain(
+                self.commit_finalize_and_undelegate
+                    .iter()
+                    .flat_map(|value| value.undelegate_action.base_actions()),
+            )
     }
 
     pub fn get_action_mut(&mut self, id: u64) -> Option<&mut BaseAction> {
@@ -397,6 +399,12 @@ pub struct BaseAction {
 impl BaseAction {
     /// Responses may only return to the authenticated scheduling source.
     /// Legacy actions without a recorded source cannot authorize callbacks.
+    pub fn validated_callback(&self) -> Option<&BaseActionCallback> {
+        let callback = self.callback.as_ref()?;
+        self.validate_callback_destination(&callback.destination_program).ok()?;
+        Some(callback)
+    }
+
     pub fn validate_callback_destination(
         &self,
         destination: &Pubkey,
@@ -431,6 +439,13 @@ pub enum CommitType {
 }
 
 impl CommitType {
+    pub fn base_actions(&self) -> &[BaseAction] {
+        match self {
+            Self::Standalone(_) => &[],
+            Self::WithBaseActions { base_actions, .. } => base_actions,
+        }
+    }
+
     /// Calculate fee commits
     pub fn calculate_fee(&self) -> Result<u64, InstructionError> {
         let mut fee = 0;
@@ -501,6 +516,13 @@ pub enum UndelegateType {
 }
 
 impl UndelegateType {
+    pub fn base_actions(&self) -> &[BaseAction] {
+        match self {
+            Self::Standalone => &[],
+            Self::WithBaseActions(actions) => actions,
+        }
+    }
+
     pub fn get_action_mut(&mut self, id: u64) -> Option<&mut BaseAction> {
         if let Self::WithBaseActions(actions) = self {
             actions.iter_mut().find(|a| a.id == id)

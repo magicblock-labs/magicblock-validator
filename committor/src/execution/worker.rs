@@ -387,20 +387,29 @@ impl IntentExecutor {
         let has_dedup_guard = !intent.get_all_committed_pubkeys().is_empty();
 
         let mut attempt = 0;
-        let mut current_intent = intent.clone();
+        let mut previous: Option<IntentExecutionResult> = None;
+        let stop = slot.stop.clone();
         let result = loop {
-            if slot.stop.is_cancelled() {
+            if stop.is_cancelled() {
                 return None;
             }
             attempt += 1;
-            if attempt > 1 {
-                current_intent = runner.reconcile_intent(&current_intent).await;
-            }
-
-            if slot.stop.is_cancelled() {
-                return None;
-            }
-            let result = runner.clone().execute(&current_intent, slot).await;
+            let result = if let Some(mut result) = previous.take() {
+                match runner.reconcile_intent(intent).await {
+                    Ok(latest) => {
+                        if stop.is_cancelled() {
+                            return None;
+                        }
+                        runner.clone().execute(&latest, slot).await
+                    }
+                    Err(err) => {
+                        result.inner = Err(err);
+                        result
+                    }
+                }
+            } else {
+                runner.clone().execute(intent, slot).await
+            };
             if matches!(result.inner, Err(IntentExecutorError::Shutdown)) {
                 return None;
             }
@@ -419,10 +428,10 @@ impl IntentExecutor {
             // Per-intent jitter decorrelates synchronized retry bursts when
             // many intents fail together during an outage
             let jitter = Duration::from_millis((intent.intent_id % 8) * 125);
-            let stop = slot.stop.clone();
             stop.run_until_cancelled(slot.backoff(INTENT_RETRY_BACKOFF * attempt + jitter))
                 .await?;
             stop.run_until_cancelled(slot.acquire()).await?.ok()?;
+            previous = Some(result);
         };
 
         Some(result)

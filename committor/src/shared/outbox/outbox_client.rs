@@ -167,27 +167,6 @@ impl InternalOutboxClient {
 
 #[async_trait]
 impl OutboxClient for InternalOutboxClient {
-    async fn set_intent_execution_stage(
-        &self,
-        intent_id: u64,
-        stage: ExecutionStage,
-        recovery_commit_nonces: Vec<(Pubkey, u64)>,
-    ) -> Result<(), InternalOutboxClientError> {
-        let ix = InstructionUtils::set_intent_execution_stage_instruction(
-            self.engine.authority(),
-            intent_id,
-            stage,
-            recovery_commit_nonces,
-        );
-        self.execute(&[ix]).await.inspect_err(|err| {
-            error!(
-                intent_id,
-                error = ?err,
-                "Failed to set intent execution stage"
-            )
-        })
-    }
-
     async fn notify_commit_sent(
         &self,
         sent_commit: SentCommit,
@@ -209,10 +188,33 @@ impl OutboxClient for InternalOutboxClient {
     {
         fetch_outbox_intent(&self.engine, intent_id).map_err(Into::into)
     }
+
+    async fn update_outbox_intent(
+        &self,
+        intent_id: u64,
+        stage: Option<(ExecutionStage, Vec<(Pubkey, u64)>)>,
+        changes: program::outbox::OutboxChanges,
+    ) -> Result<(), InternalOutboxClientError> {
+        let ix = InstructionUtils::update_outbox_intent_instruction(
+            self.engine.authority(),
+            intent_id,
+            stage,
+            changes,
+        );
+        self.execute(&[ix]).await.inspect_err(|err| {
+            error!(
+                intent_id,
+                error = ?err,
+                "Failed to update outbox intent"
+            )
+        })
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
 pub enum InternalOutboxClientError {
+    #[error("Missing outbox for intent {0} during retry")]
+    MissingIntent(u64),
     #[error("Outbox target {0} is not an empty system-owned mirror")]
     InvalidOutboxTarget(Pubkey),
     #[error("MagicContext account is missing from AccountsDb")]

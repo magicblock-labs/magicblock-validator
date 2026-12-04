@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use delegation_program_api::state::{DelegationMetadata, UndelegationRequester};
 use mbv_core::intent::{CommitAndUndelegate, CommitType, UndelegateType, types::CommittedAccount};
@@ -19,78 +19,40 @@ use crate::shared::{
 pub(crate) struct TaskBuilder;
 
 impl TaskBuilder {
-    fn get_follow_up_metadata_accounts(
+    pub(crate) async fn build_tasks(
+        task_info_provider: &dyn TaskInfoProvider,
         intent_bundle: &ScheduledIntentBundle,
-    ) -> Vec<(Pubkey, u64)> {
-        [
-            intent_bundle.get_undelegate_intent_accounts(),
-            intent_bundle.intent_bundle.get_commit_finalize_and_undelegate_intent_accounts(),
-        ]
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|account| (account.pubkey, account.remote_slot))
-        .collect()
-    }
-
-    async fn fetch_commit_inputs<C: TaskInfoProvider + ?Sized>(
-        intent_bundle: &ScheduledIntentBundle,
-        task_info_provider: &Arc<C>,
-    ) -> TaskBuilderResult<HashMap<Pubkey, Account>> {
-        // Fetch necessary data for commit task creation.
-        let all_committed_accounts = intent_bundle.get_all_committed_accounts();
-        // Keep session validation even though scheduling now allocates the IDs.
-        let min_context_slot = all_committed_accounts
-            .iter()
-            .map(|account| account.remote_slot)
-            .max()
-            .unwrap_or(0);
-        let committed_accounts = all_committed_accounts
-            .iter()
+    ) -> TaskBuilderResult<(Vec<Task>, Vec<Task>)> {
+        let committed_accounts: Vec<_> = intent_bundle
+            .intent_bundle
+            .committed_accounts()
             .map(|account| (account.pubkey, account.remote_slot))
-            .collect::<Vec<_>>();
-        let diffable_pubkeys = all_committed_accounts
-            .iter()
+            .collect();
+        let min_context_slot =
+            committed_accounts.iter().map(|(_, slot)| *slot).max().unwrap_or_default();
+        let diffable_pubkeys: Vec<_> = intent_bundle
+            .intent_bundle
+            .committed_accounts()
             .filter(|account| account.account.data.len() > COMMIT_STATE_SIZE_THRESHOLD)
             .map(|account| account.pubkey)
-            .collect::<Vec<_>>();
+            .collect();
         let (metadata, base_accounts) = tokio::join!(
             task_info_provider.fetch_delegation_metadata(&committed_accounts, min_context_slot),
             task_info_provider.get_base_accounts(&diffable_pubkeys, min_context_slot)
         );
-        metadata.map_err(TaskBuilderError::CommitTasksBuildError)?;
-        let base_accounts = base_accounts.unwrap_or_else(|err| {
+        let metadata = metadata.map_err(TaskBuilderError::CommitTasksBuildError)?;
+        let mut base_accounts = base_accounts.unwrap_or_else(|err| {
             tracing::warn!(intent_id = intent_bundle.intent_id, error = ?err, "Failed to fetch base accounts, falling back to full-state CommitFinalize");
             Default::default()
         });
 
-        Ok(base_accounts)
-    }
-
-    /// Builds commits and actions that can run before the follow-up transaction.
-    pub(crate) async fn commit_tasks<C: TaskInfoProvider + ?Sized>(
-        task_info_provider: &Arc<C>,
-        intent_bundle: &ScheduledIntentBundle,
-    ) -> TaskBuilderResult<Vec<Task>> {
-        let mut tasks = Vec::new();
-        // Add standalone actions first
-        tasks.extend(create_action_tasks(
-            intent_bundle.standalone_actions().as_slice(),
-        ));
-
-        // Fetch data necessary for task creation
-        let mut base_accounts =
-            Self::fetch_commit_inputs(intent_bundle, task_info_provider).await?;
-
-        // Create tasks per intent type
+        let mut tasks: Vec<_> = create_action_tasks(intent_bundle.standalone_actions()).collect();
         if let Some(ref value) = intent_bundle.intent_bundle.commit {
             tasks.extend(build_commit_tasks(value, false, &mut base_accounts));
         }
         if let Some(ref value) = intent_bundle.intent_bundle.commit_finalize {
             tasks.extend(build_commit_tasks(value, false, &mut base_accounts));
-            if let CommitType::WithBaseActions { base_actions, .. } = value {
-                tasks.extend(create_action_tasks(base_actions));
-            }
+            tasks.extend(create_action_tasks(value.base_actions()));
         }
         if let Some(ref value) = intent_bundle.intent_bundle.commit_and_undelegate {
             tasks.extend(build_commit_tasks(
@@ -105,18 +67,18 @@ impl TaskBuilder {
                 true,
                 &mut base_accounts,
             ));
-            if let CommitType::WithBaseActions { base_actions, .. } = &value.commit_action {
-                tasks.extend(create_action_tasks(base_actions));
-            }
+            tasks.extend(create_action_tasks(value.commit_action.base_actions()));
         }
 
-        Ok(tasks)
+        Ok((
+            tasks,
+            Self::build_follow_up_tasks(intent_bundle, &metadata)?,
+        ))
     }
 
-    /// Returns tasks for remaining actions and undelegation
-    pub(crate) async fn follow_up_tasks<C: TaskInfoProvider + ?Sized>(
-        info_provider: &Arc<C>,
+    pub(crate) fn build_follow_up_tasks(
         intent_bundle: &ScheduledIntentBundle,
+        delegation_metadata: &HashMap<Pubkey, DelegationMetadata>,
     ) -> TaskBuilderResult<Vec<Task>> {
         // Helper to create an undelegate task
         fn undelegate_task(
@@ -131,18 +93,6 @@ impl TaskBuilder {
                 include_undelegation_request,
             }
             .into()
-        }
-
-        // Helper to process commit types
-        fn create_follow_up_tasks(commit: &CommitType) -> Vec<Task> {
-            match commit {
-                CommitType::Standalone(_) => Vec::new(),
-                CommitType::WithBaseActions { base_actions, .. } => {
-                    // State is finalized in the commit stage. Keep ordinary
-                    // commit actions here, before undelegation, as before.
-                    create_action_tasks(base_actions).collect()
-                }
-            }
         }
 
         fn create_undelegate_tasks(
@@ -173,29 +123,18 @@ impl TaskBuilder {
         }
 
         let mut tasks = Vec::new();
-        let follow_up_metadata_accounts = Self::get_follow_up_metadata_accounts(intent_bundle);
-        let min_context_slot = intent_bundle
-            .get_all_committed_accounts()
-            .iter()
-            .map(|account| account.remote_slot)
-            .max()
-            .unwrap_or(0);
-        let delegation_metadata = info_provider
-            .fetch_delegation_metadata(&follow_up_metadata_accounts, min_context_slot)
-            .await
-            .map_err(TaskBuilderError::FollowUpTasksBuildError)?;
 
         if let Some(ref value) = intent_bundle.intent_bundle.commit {
-            tasks.extend(create_follow_up_tasks(value));
+            tasks.extend(create_action_tasks(value.base_actions()));
         }
 
         if let Some(ref value) = intent_bundle.intent_bundle.commit_and_undelegate {
-            tasks.extend(create_follow_up_tasks(&value.commit_action));
-            tasks.extend(create_undelegate_tasks(value, &delegation_metadata)?);
+            tasks.extend(create_action_tasks(value.commit_action.base_actions()));
+            tasks.extend(create_undelegate_tasks(value, delegation_metadata)?);
         }
 
         if let Some(ref value) = intent_bundle.intent_bundle.commit_finalize_and_undelegate {
-            tasks.extend(create_undelegate_tasks(value, &delegation_metadata)?);
+            tasks.extend(create_undelegate_tasks(value, delegation_metadata)?);
         }
 
         Ok(tasks)
