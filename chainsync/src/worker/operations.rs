@@ -108,12 +108,12 @@ impl Operations<'_> {
             }
             Work::Delegated(delegation) => {
                 let pubkey = delegation.pubkey;
-                (
-                    pubkey,
-                    "delegation failed",
-                    None,
-                    self.on_delegation(delegation).await,
-                )
+                let slot = delegation.account.read().slot();
+                let result = self.on_delegation(delegation).await;
+                if let Err(error) = &result {
+                    error!(%pubkey, slot, %error, "Streamed delegation activation failed");
+                }
+                return Completion { lane, result, fatal };
             }
             Work::UndelegationRequested { pubkey, slot } => (
                 pubkey,

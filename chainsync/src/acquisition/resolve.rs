@@ -10,13 +10,13 @@ use solana_rent::Rent;
 use solana_sdk_ids::bpf_loader_upgradeable;
 
 use super::{
-    Acquisition,
+    Acquisition, Wave,
     plan::{Companion, FetchPlan, PendingAccount},
 };
 use crate::{
     AccountProperty,
     AccountProperty::{Program, Readonly, Writable},
-    Result, SyncTarget,
+    Result,
     account::mirror,
     ata,
     delegation::{self, Delegation},
@@ -87,8 +87,8 @@ impl<'engine> Acquisition<'engine> {
         accounts: Vec<PendingAccount<'engine>>,
         fetched: &mut FetchedAccounts,
         projected: Vec<Delegation>,
-    ) -> Result<BatchOutcome<'engine>> {
-        let mut outcome = BatchOutcome::default();
+        wave: &mut Wave<'engine>,
+    ) -> Result<()> {
         let mut projected = projected.into_iter().peekable();
         for pending in accounts {
             let pubkey = pending.target.accessor.pubkey();
@@ -97,10 +97,9 @@ impl<'engine> Acquisition<'engine> {
                 .take()
                 .unwrap_or_else(|| AccountBuilder::default().slot(fetched.context_slot));
             let projection = projected.next_if(|delegation| delegation.pubkey == pubkey);
-            self.materialize_account(pending, account, fetched, projection, &mut outcome)
-                .await?;
+            self.materialize_account(pending, account, fetched, projection, wave).await?;
         }
-        Ok(outcome)
+        Ok(())
     }
 
     /// Keeps incomplete images out of Engine and defers activation until dependencies are ready.
@@ -110,7 +109,7 @@ impl<'engine> Acquisition<'engine> {
         account: AccountBuilder,
         fetched: &FetchedAccounts,
         projection: Option<Delegation>,
-        outcome: &mut BatchOutcome<'engine>,
+        wave: &mut Wave<'engine>,
     ) -> Result<()> {
         let projected = projection.is_some();
         let resolution = pending.resolve(
@@ -125,26 +124,28 @@ impl<'engine> Acquisition<'engine> {
         let (account, record) = match resolution {
             Resolution::Refetch(property) => {
                 // Preserve the freshness of the response that revealed the companion.
-                outcome.min_context_slot = Some(fetched.context_slot);
+                wave.refetch_floor = wave.refetch_floor.max(Some(fetched.context_slot));
                 target.property = property;
-                outcome.refetches.push(target);
+                wave.refetches.push(target);
                 return Ok(());
             }
             Resolution::Ready { account, record } => (account, record),
         };
-        let unsubscribe = record.is_some() && (projected || target.subscribed);
+        let release_primary = record.is_some() && target.subscribed;
         // Confined images never execute post-delegation actions.
         if account.read().is(AccountMode::Delegated)
             && let Some((source_program, record)) = record
             && delegation::appended(&record).is_some_and(|actions| !actions.is_empty())
         {
-            let delegation = Delegation {
+            if release_primary {
+                self.release_on_activation.insert(pubkey);
+            }
+            wave.delegations.push(Delegation {
                 pubkey,
                 account,
                 record: record.into_owned(),
                 source_program,
-            };
-            outcome.delegations.push(PendingDelegation { delegation, unsubscribe });
+            });
             return Ok(());
         }
         if projected {
@@ -155,7 +156,7 @@ impl<'engine> Acquisition<'engine> {
         } else {
             target.accessor.materialize(account, None).await?;
         }
-        if unsubscribe {
+        if release_primary {
             self.sync.unsubscribe([pubkey]).await;
         }
         self.finish_target(pubkey);
@@ -236,25 +237,6 @@ impl PendingAccount<'_> {
         }
         Ok(Resolution::Ready { account, record: None })
     }
-}
-
-/// Delegated account awaiting action dependencies after its initial lease is released.
-pub(super) struct PendingDelegation {
-    /// Normalized account and record payload retained without an Engine lease.
-    pub(super) delegation: Delegation,
-    /// Whether to release the primary subscription reference after materialization succeeds.
-    pub(super) unsubscribe: bool,
-}
-
-/// Unresolved work from one batch: companions retain leases; action dependencies do not.
-#[derive(Default)]
-pub(super) struct BatchOutcome<'engine> {
-    /// Same leased targets with a new role requiring another companion fetch.
-    pub(super) refetches: Vec<SyncTarget<'engine>>,
-    /// Highest response context slot among accounts needing another fetch.
-    pub(super) min_context_slot: Option<u64>,
-    /// Delegated accounts whose action dependencies must resolve before materialization.
-    pub(super) delegations: Vec<PendingDelegation>,
 }
 
 /// Prepares only Program requests; Readonly loader discovery happens during materialization.

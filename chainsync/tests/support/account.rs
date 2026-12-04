@@ -6,6 +6,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use delegation_program_api::{
     pda::delegation_record_pda_from_delegated_account, state::DelegationRecord,
 };
+use mbv_core::token_programs::{EATA_PROGRAM_ID, try_derive_eata_address_and_bump};
 use serde_json::{Value, json};
 use solana_account::{AccountBuilder, StateFlags, testkit::delegated_account};
 use solana_instruction::Instruction;
@@ -157,9 +158,7 @@ impl Ata {
         } else {
             spl_token_2022::native_mint::id()
         };
-        let eata_program: Pubkey = "SPLxh1LVZzEkX99H6rqYizhytLWPZVV296zyYDPagv2".parse().unwrap();
-        let (eata, bump) =
-            Pubkey::find_program_address(&[owner.as_ref(), mint.as_ref()], &eata_program);
+        let (eata, bump) = try_derive_eata_address_and_bump(&owner, &mint).unwrap();
         let ata = get_associated_token_address_with_program_id(&owner, &mint, &program);
         let token = TokenAccount {
             owner,
@@ -182,9 +181,9 @@ impl Ata {
         data.extend(DELEGATED_TOKEN_BALANCE.to_le_bytes());
         data.extend([bump, 0, 0, 0, 0, 0, 0, 0]);
         let raw_lamports = Rent::default().minimum_balance(data.len());
-        let delegated = delegated_account(raw_lamports, data, eata_program).slot(slot);
+        let delegated = delegated_account(raw_lamports, data, EATA_PROGRAM_ID).slot(slot);
         let metadata = DelegationRecord {
-            owner: eata_program,
+            owner: EATA_PROGRAM_ID,
             authority,
             delegation_slot: slot,
             lamports: raw_lamports,

@@ -106,14 +106,14 @@ Acquisition proceeds in waves:
 
 | Acquired state | Local result |
 | --- | --- |
-| Ordinary account, with no accepted delegation | Funded HTTP images enter in `ReadOnly` mode; zero-lamport images remain `Uninit`. |
-| HTTP `null` | Default `Uninit` account at the response context slot, caching the absence. |
-| Program acquisition | Supported loader layouts become a rent-funded, `ReadOnly` ELF image. Loader V3 uses ProgramData under the program's address; other loaders use the program account itself. Unsupported or invalid images fail acquisition. |
+| Ordinary account, with no accepted delegation | Funded HTTP images enter in `Mirrored` mode; zero-lamport images remain `Missing`. |
+| HTTP `null` | Default `Missing` account at the response context slot, caching the absence. |
+| Program acquisition | Supported loader layouts become a rent-funded, `Mirrored` ELF image. Loader V3 uses ProgramData under the program's address; other loaders use the program account itself. Unsupported or invalid images fail acquisition. |
 | DLP-owned account and record for this Engine's authority | Original owner and delegation slot restored; enters `Delegated` mode, with actions handled after dependencies. |
 | DLP-owned account and record with the default authority | Original owner restored; enters confined `Magic` mode with zero lamports, without actions or commit authority. |
 | Missing, invalid, or other-authority delegation record | Does not establish local delegation; the fetched account follows ordinary acquisition. |
 | Canonical token ATA with a valid eATA delegation to this Engine | Projects the delegated balance onto the ATA, preserving its token program and extensions; enters `Delegated` mode. Without a valid projection, the base ATA follows ordinary acquisition. |
-| Raw eATA | Not materialized or kept as an ordinary subscription. Streamed eATA delegations can instead update a matching ATA already present in Engine. |
+| Raw eATA | A delegated raw eATA is retained as an unsubscribed readonly companion to its projection, or when explicitly acquired. An undelegated raw eATA follows ordinary mirror acquisition. |
 
 Accepted delegations stop ordinary mirroring of the local account. For projected
 ATAs, local closure is disabled and native-token lamports retain only the rent
@@ -135,7 +135,7 @@ ChainSync separates ordinary mirrors from locally authoritative accounts:
 | Delayed gRPC copy | Supplies the same account updates through one assigned stream after its duplication delay and a filter rebuild. |
 | Mandatory gRPC lifecycle filters | Observe DLP-owned accounts, accepted delegation records, undelegation requests, and successful DLP transactions independently of ordinary subscriptions. Every configured stream carries these filters. |
 
-Ordinary non-program updates become `ReadOnly` while funded and `Uninit` at zero
+Ordinary non-program updates become `Mirrored` while funded and `Missing` at zero
 lamports. They do not infer delegation from ownership alone. Program updates are
 normalized to ELF; a Loader V3 ProgramData update replaces the local program image,
 not a separate local ProgramData account.
@@ -193,13 +193,13 @@ undelegation completed.
 
 | Signal | Detection and application |
 | --- | --- |
-| Request to commit and undelegate | A funded DLP-owned undelegation-request account at its derived PDA identifies the target. ChainSync schedules the current local account only if it is `Delegated` and the request is not older than its delegation slot. Scheduling moves it to `Transient`; repeated requests do not reschedule it. |
-| Confirmed undelegation | A successful DLP transaction invokes `Undelegate` or timeout rollback, directly or through CPI. ChainSync refreshes eligible local state through Readonly acquisition at or after the event slot. It retains the current image and mode until acquisition resolves, then installs a subscribed `ReadOnly` mirror or `Uninit` absence. Delegation discovered during fetching uses the usual companion and dependency waves. Older events and still-authoritative `Delegated` and `Magic` accounts are ignored. |
+| Request to commit and undelegate | A funded DLP-owned undelegation-request account at its derived PDA identifies the target. ChainSync schedules the current local account only if it is `Delegated` and the request is not older than its delegation slot. Scheduling moves it to `Undelegating`; repeated requests do not reschedule it. |
+| Confirmed undelegation | A successful DLP transaction invokes `Undelegate` or timeout rollback, directly or through CPI. ChainSync refreshes eligible local state through Readonly acquisition at or after the event slot. It retains the current image and mode until acquisition resolves, then installs a subscribed `Mirrored` mirror or `Missing` absence. Delegation discovered during fetching uses the usual companion and dependency waves. Older events and still-authoritative `Delegated` and `Magic` accounts are ignored. |
 
-If HTTP acquisition fails, ChainSync attempts to delete the eligible account after
-rechecking its mode and slot under a new Engine lease. Transient provider failures
-exhaust the HTTP client's retry budget first; malformed responses fail immediately.
-Subscription and activation failures do not trigger this deletion fallback.
+If fetching or subscribing fails, ChainSync attempts to delete the eligible account
+after rechecking its mode and slot under a new Engine lease. Retryable HTTP failures
+exhaust the client's retry budget first. Activation failures do not trigger this
+deletion fallback.
 
 Raw-eATA requests schedule the matching delegated projection, never the readonly
 raw eATA. On release, ChainSync uses the wallet and mint from the eSPL

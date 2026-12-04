@@ -191,8 +191,8 @@ impl ChainSync {
     /// Delegation requires DLP-owned account and record images with an accepted
     /// authority. This Engine's authority produces a delegated account; the default
     /// authority produces a confined `Magic` account. Funded ordinary images
-    /// and executable images enter in `ReadOnly` mode; absent accounts remain
-    /// `Uninit` at the response context slot. Canonical token ATAs may project a
+    /// and executable images enter in `Mirrored` mode; absent accounts are
+    /// `Missing` at the response context slot. Canonical token ATAs may project a
     /// locally delegated eATA balance; its raw eATA is retained readonly.
     ///
     /// Success includes dependency acquisition and post-delegation action handling,

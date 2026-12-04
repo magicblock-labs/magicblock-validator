@@ -32,7 +32,7 @@ pub struct ChainSyncAccount {
     pub property: AccountProperty,
 }
 
-/// An exclusively leased account selected for [`super::ChainSync::sync`].
+/// An exclusively leased account selected for [`super::ChainSync::sync_leased`].
 ///
 /// The lease must belong to the synchronizer's Engine. Selecting resident state
 /// requires lifecycle evidence permitting replacement; synchronization does not
@@ -42,7 +42,7 @@ pub(super) struct SyncTarget<'engine> {
     pub(crate) accessor: AccountAccessor<'engine>,
     /// Companion and normalization requirements for the current fetch.
     pub(crate) property: AccountProperty,
-    /// Primary tracking carried through companion fetches; HTTP fetches wait for acknowledgement.
+    /// Whether this target acquired or reused primary tracking, including in an earlier fetch.
     pub(crate) subscribed: bool,
 }
 

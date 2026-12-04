@@ -259,7 +259,7 @@ impl<'a> Operations<'a> {
     }
 
     /// Schedules current local state only for a request at or after its delegation slot.
-    /// The serialized worker and resulting Transient mode suppress repeated observations;
+    /// The serialized worker and resulting `Undelegating` mode suppress repeated observations;
     /// confirmed undelegation, not scheduling success, permits eventual cleanup.
     pub(super) async fn on_undelegation_request(&self, pubkey: Pubkey, slot: u64) -> Result<()> {
         let accessor = self.sync.engine.account(pubkey).await?;
@@ -358,7 +358,7 @@ impl<'a> Operations<'a> {
     }
 }
 
-/// A confirmed undelegation can affect a present mirror or Transient account
+/// A confirmed undelegation can affect a present mirror or `Undelegating` account
 /// only if the event is not older than the lease's observation.
 fn can_apply_undelegation(accessor: &AccountAccessor<'_>, slot: u64) -> bool {
     let Some((mode, observed)) = accessor.observed() else { return false };

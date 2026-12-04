@@ -63,6 +63,8 @@ impl ChainSync {
 
     /// Completes a prepared delegation after its dependencies are acquired. This is shared by
     /// streamed and fetched delegations and may schedule rescue instead of running actions.
+    /// Lease acquisition failures, changed accounts, and invalid ATA projections return
+    /// without scheduling rescue.
     pub(crate) async fn finalize_delegation(&self, prepared: PreparedDelegation) -> Result<()> {
         let _timer = metrics::time(Op::Delegate);
         let PreparedDelegation {

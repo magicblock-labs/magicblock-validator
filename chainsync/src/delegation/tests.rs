@@ -18,7 +18,7 @@ use crate::{AmlConfig, Error, aml};
 
 const LOCAL_BALANCE: i64 = 9;
 
-/// Unavailable AML leaves activation pending; rejected or invalid actions skip dependencies and rescue.
+/// AML unavailability aborts this attempt without rescue; rejected or invalid actions trigger rescue.
 #[tokio::test]
 async fn aml_errors_skip_rescue_but_rejected_signers_and_invalid_actions_schedule_it() {
     let mut engine = magic::engine().await;
@@ -126,9 +126,9 @@ async fn aml_errors_skip_rescue_but_rejected_signers_and_invalid_actions_schedul
     http.close().await;
 }
 
-/// Newer, confined, and same-slot Transient state suppress obsolete rescue without scheduling an intent.
+/// Newer, confined, and same-slot `Undelegating` state suppress obsolete rescue.
 #[tokio::test]
-async fn newer_confined_and_transient_state_suppress_obsolete_rescue() {
+async fn newer_confined_and_undelegating_state_suppress_obsolete_rescue() {
     let mut engine = magic::engine().await;
     let chain_sync = start_handler_sync(&mut engine, None);
     for (mode, slot) in [

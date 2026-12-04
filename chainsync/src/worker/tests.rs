@@ -954,16 +954,19 @@ async fn outstanding_limit_triggers_coordinated_shutdown() {
         evictions,
         shutdown,
     ));
-    ws.send(Event::Acknowledged(sub)).await.unwrap();
-    for _ in 0..=WORK_LIMIT {
-        ws.send(Event::Update {
-            sub,
-            account: v42_builder(V42_INITIAL, AccountMode::Missing).slot(DELEGATION_SLOT),
-        })
-        .await
-        .unwrap();
-    }
-    let reason = within(manager.wait()).await;
+    let reason = within(async {
+        ws.send(Event::Acknowledged(sub)).await.unwrap();
+        for _ in 0..=WORK_LIMIT {
+            ws.send(Event::Update {
+                sub,
+                account: v42_builder(V42_INITIAL, AccountMode::Missing).slot(DELEGATION_SLOT),
+            })
+            .await
+            .unwrap();
+        }
+        manager.wait().await
+    })
+    .await;
     assert!(
         matches!(&reason, ShutdownReason::Error(error) if error.to_string().contains("8192 outstanding operations"))
     );
