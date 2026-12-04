@@ -25,57 +25,49 @@ use solana_transaction::{
 };
 use solana_transaction_context::transaction::TransactionReturnData;
 use solana_transaction_status::{
-    ConfirmedTransactionWithStatusMeta, InnerInstruction, InnerInstructions, TransactionStatusMeta,
-    TransactionWithStatusMeta, VersionedTransactionWithStatusMeta,
+    InnerInstruction, InnerInstructions, TransactionStatusMeta, TransactionWithStatusMeta,
+    VersionedTransactionWithStatusMeta,
 };
 
 use crate::error::RpcError;
 
-/// Converts one retained engine transaction into the canonical Solana status
-/// representation shared by transaction and block RPC responses.
-pub(crate) fn confirmed_transaction(
+/// Projects a retained transaction into Solana RPC types.
+pub(crate) fn retained_transaction(
     response: TransactionResponse,
-    block_time: Option<i64>,
-) -> Result<ConfirmedTransactionWithStatusMeta, RpcError> {
-    let transaction = deserialize_transaction(&response.transaction, "invalid engine transaction")?;
-    let slot = response.execution.header.slot;
-    let meta = transaction_meta(response.execution);
-    Ok(ConfirmedTransactionWithStatusMeta {
-        slot,
-        tx_with_meta: TransactionWithStatusMeta::Complete(VersionedTransactionWithStatusMeta {
-            transaction,
-            meta,
-        }),
-        block_time,
-        // The engine does not currently persist a transaction's block index.
-        index: 0,
-    })
+    full_metadata: bool,
+) -> Result<TransactionWithStatusMeta, RpcError> {
+    let transaction =
+        deserialize_transaction(response.transaction.into(), "invalid engine transaction")?;
+    let meta = transaction_meta(response.execution, full_metadata);
+    Ok(TransactionWithStatusMeta::Complete(
+        VersionedTransactionWithStatusMeta { transaction, meta },
+    ))
 }
 
 /// Projects retained Engine metadata without repairing balances or optional fields.
-fn transaction_meta(execution: Execution) -> TransactionStatusMeta {
+fn transaction_meta(execution: Execution, full_metadata: bool) -> TransactionStatusMeta {
     let status = execution.header.result;
     let Some(details) = execution.details else {
         return TransactionStatusMeta { status, ..Default::default() };
     };
-    TransactionStatusMeta {
+    let mut meta = TransactionStatusMeta {
         status,
         fee: details.fee,
         pre_balances: details.balances.pre,
         post_balances: details.balances.post,
-        inner_instructions: details.cpi.map(inner_instructions),
-        log_messages: Some(Arc::unwrap_or_clone(details.logs)),
-        pre_token_balances: None,
-        post_token_balances: None,
-        rewards: None,
-        loaded_addresses: LoadedAddresses::default(),
-        return_data: details.return_data.map(|data| TransactionReturnData {
+        ..Default::default()
+    };
+    // Account-only block responses omit execution traces and return data.
+    if full_metadata {
+        meta.inner_instructions = details.cpi.map(inner_instructions);
+        meta.log_messages = Some(Arc::unwrap_or_clone(details.logs));
+        meta.return_data = details.return_data.map(|data| TransactionReturnData {
             program_id: Pubkey::new_from_array(data.program),
             data: Arc::unwrap_or_clone(data.data),
-        }),
-        compute_units_consumed: Some(details.compute_units),
-        cost_units: None,
+        });
+        meta.compute_units_consumed = Some(details.compute_units);
     }
+    meta
 }
 
 /// Projects shared live metadata into owned Geyser output without consuming recordings.
@@ -83,7 +75,7 @@ pub(crate) fn processed_transaction(
     transaction: &FullTransaction,
 ) -> Result<(SanitizedTransaction, TransactionStatusMeta), RpcError> {
     let versioned = deserialize_transaction(
-        transaction.transaction.inner_data(),
+        transaction.transaction.inner_data().as_slice().into(),
         "invalid processed engine transaction",
     )?;
     let sanitized = SanitizedTransaction::try_create(
@@ -136,19 +128,15 @@ pub(crate) fn processed_transaction(
 
 /// Decodes Solana wire bytes, adapting only the Magicblock version prefix.
 fn deserialize_transaction(
-    bytes: &[u8],
+    mut bytes: Cow<'_, [u8]>,
     error_context: &str,
 ) -> Result<VersionedTransaction, RpcError> {
-    let view = UnsanitizedTransactionView::try_new_unsanitized(bytes)
+    let view = UnsanitizedTransactionView::try_new_unsanitized(bytes.as_ref())
         .map_err(|error| RpcError::internal(format!("{error_context}: {error:?}")))?;
-    let bytes = if matches!(view.version(), TransactionVersion::Magicblock) {
-        let mut bytes = bytes.to_vec();
+    if matches!(view.version(), TransactionVersion::Magicblock) {
         // Solana understands V1 but not Engine's equivalent Magicblock prefix.
-        bytes[0] = V1_PREFIX;
-        Cow::Owned(bytes)
-    } else {
-        Cow::Borrowed(bytes)
-    };
+        bytes.to_mut()[0] = V1_PREFIX;
+    }
     wincode::deserialize(&bytes)
         .map_err(|error| RpcError::internal(format!("{error_context}: {error}")))
 }
@@ -219,7 +207,7 @@ pub(crate) fn replace_blockhash(
     blockhash: Hash,
 ) -> Result<TransactionView, RpcError> {
     let mut versioned =
-        deserialize_transaction(transaction.data(), "invalid simulation transaction")?;
+        deserialize_transaction(transaction.data().into(), "invalid simulation transaction")?;
     versioned.message.set_recent_blockhash(blockhash);
     let mut bytes = wincode::serialize(&versioned).map_err(RpcError::internal)?;
     if matches!(transaction.version(), TransactionVersion::Magicblock) {

@@ -2,22 +2,24 @@ use engine::Engine;
 use ledger::request::{AccountSignaturesParams, BlockDetails, BlockParams, BlockResponse};
 use ledger_deprecated::{Ledger, errors::LedgerError};
 use mbv_core::Slot;
+use solana_packet::PACKET_DATA_SIZE;
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::response::RpcConfirmedTransactionStatusWithSignature;
 use solana_signature::Signature;
 use solana_transaction_error::TransactionError;
 use solana_transaction_status::{
     BlockEncodingOptions, ConfirmedBlock, ConfirmedTransactionStatusWithSignature,
-    ConfirmedTransactionWithStatusMeta, TransactionConfirmationStatus, TransactionStatus,
-    UiConfirmedBlock, UiTransactionEncoding,
+    ConfirmedTransactionWithStatusMeta, EncodedConfirmedTransactionWithStatusMeta,
+    TransactionConfirmationStatus, TransactionDetails, TransactionStatus,
+    TransactionWithStatusMeta, UiConfirmedBlock, UiTransactionEncoding,
 };
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, mem, sync::Arc};
 use tokio::{sync::Semaphore, task::block_in_place};
 
 use crate::{
     RpcResult,
     error::{BLOCK_CLEANED_UP, BLOCK_NOT_FOUND, RpcError},
-    transaction::confirmed_transaction,
+    transaction::retained_transaction,
 };
 
 /// Engine-first historical reads and bounded, read-only legacy fallback.
@@ -60,18 +62,27 @@ impl History {
             read(&self.ledger).map_err(Into::into)
         }
     }
-    /// Encode an Engine-first transaction, keeping legacy encoding inside its read permit.
+    /// The response callback keeps JSON serialization under the legacy RocksDB read permit.
     pub(crate) async fn transaction<T>(
         &self,
         signature: Signature,
-        encode: impl FnOnce(Option<ConfirmedTransactionWithStatusMeta>) -> RpcResult<T>,
+        encoding: UiTransactionEncoding,
+        respond: impl FnOnce(Option<EncodedConfirmedTransactionWithStatusMeta>) -> RpcResult<T>,
     ) -> RpcResult<T> {
+        let encode_response = |tx: Option<ConfirmedTransactionWithStatusMeta>, wire_len| {
+            let Some(tx) = tx else {
+                return respond(None);
+            };
+            let encoding = transaction_encoding(&tx.tx_with_meta, encoding, wire_len)?;
+            // Aperture supports every retained transaction version.
+            respond(tx.encode(encoding, Some(u8::MAX)).ok())
+        };
         let Some(transaction) =
             self.engine.transactions().get(signature).await.map_err(RpcError::internal)?
         else {
             return self
                 .with_ledger(|ledger| {
-                    encode(ledger.get_complete_transaction(signature, Slot::MAX)?)
+                    encode_response(ledger.get_complete_transaction(signature, Slot::MAX)?, None)
                 })
                 .await;
         };
@@ -87,7 +98,15 @@ impl History {
             .await
             .map_err(RpcError::internal)?
             .map(|block| block.block().time);
-        encode(Some(confirmed_transaction(transaction, block_time)?))
+        let wire_len = transaction.transaction.len();
+        let transaction = ConfirmedTransactionWithStatusMeta {
+            slot,
+            tx_with_meta: retained_transaction(transaction, true)?,
+            block_time,
+            // Engine does not persist a transaction's block index.
+            index: 0,
+        };
+        encode_response(Some(transaction), Some(wire_len))
     }
     /// Lists available history across Engine and the read-only legacy ledger.
     pub(crate) async fn slots(&self, start: Slot, end: Slot, limit: usize) -> RpcResult<Vec<Slot>> {
@@ -148,11 +167,11 @@ impl History {
             .with_ledger(|ledger| {
                 ledger
                     .get_block(slot)?
-                    .map(ConfirmedBlock::from)
-                    .map(|block| {
-                        block.encode_with_options(encoding, options).map_err(|error| {
-                            RpcError::internal(format!("failed to encode legacy block: {error}"))
-                        })
+                    .map(|mut block| {
+                        let transactions = mem::take(&mut block.transactions)
+                            .into_iter()
+                            .map(|tx| Ok((TransactionWithStatusMeta::Complete(tx), None)));
+                        encode_block(ConfirmedBlock::from(block), transactions, encoding, options)
                     })
                     .transpose()
             })
@@ -332,58 +351,95 @@ impl History {
     }
 }
 
+fn transaction_encoding(
+    tx: &TransactionWithStatusMeta,
+    encoding: UiTransactionEncoding,
+    wire_len: Option<usize>,
+) -> RpcResult<UiTransactionEncoding> {
+    if encoding == UiTransactionEncoding::Base64 {
+        return Ok(encoding);
+    }
+    let size = match wire_len {
+        Some(len) => len as u64,
+        None => legacy_wire_size(tx)?,
+    };
+    Ok(if size > PACKET_DATA_SIZE as u64 {
+        UiTransactionEncoding::Base64
+    } else {
+        encoding
+    })
+}
+
+fn encode_block(
+    mut block: ConfirmedBlock,
+    transactions: impl Iterator<Item = RpcResult<(TransactionWithStatusMeta, Option<usize>)>>,
+    encoding: UiTransactionEncoding,
+    mut options: BlockEncodingOptions,
+) -> RpcResult<UiConfirmedBlock> {
+    if options.transaction_details != TransactionDetails::Full {
+        block.transactions =
+            transactions.map(|tx| tx.map(|(tx, _)| tx)).collect::<RpcResult<_>>()?;
+        return block.encode_with_options(encoding, options).map_err(RpcError::internal);
+    }
+    let transactions = transactions
+        .map(|tx| {
+            let (tx, wire_len) = tx?;
+            let encoding = transaction_encoding(&tx, encoding, wire_len)?;
+            tx.encode(
+                encoding,
+                options.max_supported_transaction_version,
+                options.show_rewards,
+            )
+            .map_err(RpcError::internal)
+        })
+        .collect::<RpcResult<_>>()?;
+    // Let Solana encode the remaining fields without re-encoding the transactions.
+    options.transaction_details = TransactionDetails::None;
+    let mut block = block.encode_with_options(encoding, options).map_err(RpcError::internal)?;
+    block.transactions = Some(transactions);
+    Ok(block)
+}
+
 /// Encode Engine's available block fields, retaining placeholders for unavailable metadata.
 fn encode_engine_block(
     response: BlockResponse,
     encoding: UiTransactionEncoding,
-    options: BlockEncodingOptions,
+    mut options: BlockEncodingOptions,
 ) -> Result<UiConfirmedBlock, RpcError> {
     let block = *response.block();
-    let base = UiConfirmedBlock {
+    let header = ConfirmedBlock {
         previous_blockhash: block.parent.to_string(),
         blockhash: block.hash.to_string(),
         parent_slot: block.slot.saturating_sub(1),
-        transactions: None,
-        signatures: None,
-        rewards: options.show_rewards.then(Vec::new),
-        num_reward_partitions: None,
+        transactions: Vec::new(),
+        rewards: Vec::new(),
+        num_partitions: None,
         block_time: Some(block.time),
         block_height: Some(block.slot),
     };
-    match response {
+    let signatures = match response {
         BlockResponse::Full(full) => {
-            let transactions = full
-                .transactions
-                .into_iter()
-                .map(|transaction| {
-                    confirmed_transaction(transaction, Some(block.time))
-                        .map(|transaction| transaction.tx_with_meta)
-                })
-                .collect::<RpcResult<Vec<_>>>()?;
-            ConfirmedBlock {
-                previous_blockhash: base.previous_blockhash,
-                blockhash: base.blockhash,
-                parent_slot: base.parent_slot,
-                transactions,
-                rewards: Vec::new(),
-                num_partitions: None,
-                block_time: base.block_time,
-                block_height: base.block_height,
-            }
-            .encode_with_options(encoding, options)
-            .map_err(|error| RpcError::internal(format!("failed to encode engine block: {error}")))
+            let full_metadata = options.transaction_details == TransactionDetails::Full;
+            let transactions = full.transactions.into_iter().map(|tx| {
+                let wire_len = tx.transaction.len();
+                Ok((retained_transaction(tx, full_metadata)?, Some(wire_len)))
+            });
+            return encode_block(header, transactions, encoding, options);
         }
-        BlockResponse::WithSignatures(block) => Ok(UiConfirmedBlock {
-            signatures: Some(
-                block.signatures.into_iter().map(|signature| signature.to_string()).collect(),
-            ),
-            ..base
-        }),
-        BlockResponse::Bare(_) => Ok(base),
-        BlockResponse::WithTransactions(_) => Err(RpcError::internal(
-            "engine returned transaction-only block for an unsupported detail request",
-        )),
-    }
+        BlockResponse::WithSignatures(block) => {
+            Some(block.signatures.into_iter().map(|signature| signature.to_string()).collect())
+        }
+        BlockResponse::Bare(_) => None,
+        BlockResponse::WithTransactions(_) => {
+            return Err(RpcError::internal(
+                "engine returned transaction-only block for an unsupported detail request",
+            ));
+        }
+    };
+    options.transaction_details = TransactionDetails::None;
+    let mut block = header.encode_with_options(encoding, options).map_err(RpcError::internal)?;
+    block.signatures = signatures;
+    Ok(block)
 }
 
 /// Report retained execution results as finalized, without a fabricated confirmation count.
@@ -401,4 +457,14 @@ impl From<LedgerError> for RpcError {
     fn from(value: LedgerError) -> Self {
         Self::internal(value)
     }
+}
+
+// Legacy RocksDB only: its read API discards wire lengths. Once removed,
+// transaction_encoding can require the length from Engine's retained bytes.
+fn legacy_wire_size(tx: &TransactionWithStatusMeta) -> RpcResult<u64> {
+    match tx {
+        TransactionWithStatusMeta::MissingMetadata(tx) => wincode::serialized_size(tx),
+        TransactionWithStatusMeta::Complete(tx) => wincode::serialized_size(&tx.transaction),
+    }
+    .map_err(RpcError::internal)
 }
