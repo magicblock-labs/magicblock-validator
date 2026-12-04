@@ -16,10 +16,8 @@ impl RpcHandlers {
         let encoding = config.encoding.unwrap_or(UiTransactionEncoding::Json);
 
         self.history
-            .transaction(signature, |transaction| {
-                // Aperture can encode every supported transaction version.
-                let encoded = transaction.and_then(|tx| tx.encode(encoding, Some(u8::MAX)).ok());
-                ResponsePayload::encode_no_context(&request.id, encoded)
+            .transaction(signature, encoding, |transaction| {
+                ResponsePayload::encode_no_context(&request.id, transaction)
             })
             .await
     }
