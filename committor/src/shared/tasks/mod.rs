@@ -109,19 +109,23 @@ pub struct UndelegateTask {
     pub delegated_account: Pubkey,
     pub owner_program: Pubkey,
     pub rent_reimbursement: Pubkey,
+    pub settlement_lamports: u64,
     pub include_undelegation_request: bool,
 }
 
 impl UndelegateTask {
     pub fn instruction(&self, validator: &Pubkey) -> Result<Instruction, DataLayoutError> {
         if let DelegationVersion::V2 { cluster } = self.version {
-            return Ok(dpi::instruction_builder::undelegate(
+            return dpi::instruction_builder::undelegate(
                 *validator,
                 self.delegated_account,
                 self.owner_program,
                 cluster,
                 self.rent_reimbursement,
-            ));
+                dpi::UndelegateArgs {
+                    settlement_lamports: self.settlement_lamports,
+                },
+            );
         }
         Ok(if self.include_undelegation_request {
             dpi::legacy::instruction_builder::undelegate_with_request(
@@ -385,6 +389,7 @@ mod tests {
             delegated_account,
             owner_program: Pubkey::new_unique(),
             rent_reimbursement: Pubkey::new_unique(),
+            settlement_lamports: 0,
             include_undelegation_request: true,
         }
         .instruction(&Pubkey::new_unique())

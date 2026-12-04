@@ -92,7 +92,6 @@ impl CommitFinalizeTask {
                 self.committed_account.pubkey,
                 dpi::CommitFinalizeArgs {
                     commit_seq,
-                    delegated_lamports: self.committed_account.account.lamports,
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if data_is_diff {
                         dpi::CommitPayloadKind::Diff
@@ -136,7 +135,6 @@ impl CommitFinalizeTask {
                 self.committed_account.pubkey,
                 dpi::CommitFinalizeFromBufferArgs {
                     commit_seq,
-                    delegated_lamports: self.committed_account.account.lamports,
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if base_account.is_some() {
                         dpi::CommitPayloadKind::Diff
@@ -294,12 +292,12 @@ mod tests {
             delivery: CommitDelivery::StateInArgs,
         };
 
-        assert_eq!(task.preparation_tasks().unwrap().len(), 2);
+        assert_eq!(task.preparation_tasks().unwrap().len(), 3);
 
         task.current_data_len = Some(10_241);
         assert_eq!(task.preparation_tasks().unwrap().len(), 1);
 
         task.current_data_len = Some(30_000);
-        assert!(task.preparation_tasks().unwrap().is_empty());
+        assert_eq!(task.preparation_tasks().unwrap().len(), 1);
     }
 }

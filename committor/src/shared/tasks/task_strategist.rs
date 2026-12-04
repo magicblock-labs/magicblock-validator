@@ -458,6 +458,7 @@ mod tests {
             delegated_account: Pubkey::new_unique(),
             owner_program: Pubkey::default(),
             rent_reimbursement: Pubkey::new_unique(),
+            settlement_lamports: 0,
             include_undelegation_request: false,
         }
     }

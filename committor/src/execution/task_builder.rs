@@ -149,6 +149,7 @@ impl TaskBuilder {
                 delegated_account: account.pubkey,
                 owner_program: account.account.owner,
                 rent_reimbursement: metadata.rent_payer,
+                settlement_lamports: account.account.lamports,
                 include_undelegation_request: metadata.undelegation_requester
                     == UndelegationRequester::OwnerProgram,
             }
