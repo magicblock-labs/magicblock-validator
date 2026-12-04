@@ -33,7 +33,7 @@ runs:
       uses: actions/checkout@v5
       with:
         repository: magicblock-labs/redsuite
-        ref: 30d0ed3943e44c46721bbc5338a8ec6056955248
+        ref: e8349fc3a37d76f237971a76815b468071da6ad6
         path: redsuite
         persist-credentials: false
 
