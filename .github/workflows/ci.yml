@@ -5,7 +5,7 @@ on:
     types: [published]
   workflow_dispatch:
   push:
-    branches: [V1, master]
+    branches: [master, 'V[0-9]*']
   pull_request:
     types: [opened, reopened, synchronize]
 permissions:
