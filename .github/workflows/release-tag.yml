@@ -7,7 +7,7 @@ name: Tag release
   push:
     branches:
       - master
-      - V1
+      - 'V[0-9]*'
   workflow_dispatch:
 
 concurrency:
@@ -22,11 +22,11 @@ jobs:
     name: Tag release
     runs-on: ubuntu-latest
     steps:
-      - name: Require release branch
-        if: github.ref_name != 'master' && github.ref_name != 'V1'
+      - name: Require branch ref
+        if: github.ref_type != 'branch'
         shell: bash
         run: |
-          echo "::error::Releases are tagged from V1 or master only."
+          echo "::error::Tag releases from master or a version branch."
           exit 1
 
       # A GitHub App token lets a tag ruleset restrict release tags to this workflow.
@@ -54,11 +54,15 @@ jobs:
 
           tag="v$(.github/scripts/workspace-version.sh)"
 
-          case "$GITHUB_REF_NAME:$tag" in
-            V1:v1.*|master:v2.*) ;;
-            master:v1.*) echo "Waiting for the separate 2.0.0 release PR"; exit 0 ;;
-            *) echo "::error::Version does not match release branch"; exit 1 ;;
-          esac
+          if [[ "$GITHUB_REF_NAME:$tag" == master:v1.* ]]; then
+            echo "Waiting for the first current-line release PR"
+            exit 0
+          fi
+          source .github/scripts/release-line.sh
+          if ! release_branch_matches "$GITHUB_REF_NAME" "$tag"; then
+            echo "::error::Tag $tag does not match release branch $GITHUB_REF_NAME."
+            exit 1
+          fi
 
           if tagged="$(git rev-parse --verify --quiet "refs/tags/${tag}^{commit}")"; then
             if ! git merge-base --is-ancestor "$tagged" HEAD; then
