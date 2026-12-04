@@ -1,4 +1,4 @@
-use std::{mem, time::Duration};
+use std::mem;
 
 use mbv_core::traits::ActionError;
 use program::outbox::PendingTransaction;
@@ -7,7 +7,6 @@ use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::SerializableTransaction;
 use solana_signature::Signature;
 use solana_signer::Signer;
-use tokio::time::timeout;
 use tracing::{error, info, warn};
 
 use super::{
@@ -99,10 +98,9 @@ impl<'a> TransactionExecutor<'a> {
     pub(in crate::execution) async fn execute(
         mut self,
         slot: &mut ExecutorSlot,
-        time_left: impl Fn() -> Option<Duration>,
     ) -> IntentExecutorResult<ExecutionOutput> {
         loop {
-            let result = self.execute_with_timeout(slot, time_left()).await;
+            let result = self.execute_with_timeout(slot).await;
             let result = match result {
                 Err(err @ IntentExecutorError::Shutdown) => return Err(err),
                 Ok(Err(err)) if self.can_split(&err) => {
@@ -152,15 +150,16 @@ impl<'a> TransactionExecutor<'a> {
     async fn execute_with_timeout(
         &mut self,
         slot: &mut ExecutorSlot,
-        time_left: Option<Duration>,
     ) -> IntentExecutorResult<Result<Signature, TransactionExecutionError>> {
         if self.current.has_actions_callbacks()
             || self.follow_up.as_ref().is_some_and(TransactionStrategy::has_actions_callbacks)
         {
-            if let Some(time_left) = time_left
-                && let Ok(result) = timeout(time_left, self.execute_current(slot)).await
-            {
-                return result;
+            let deadline = self.report.callback_deadline;
+            let mut slots = self.ctx.current_slot.subscribe();
+            tokio::select! {
+                biased;
+                _ = slots.wait_for(|slot| *slot >= deadline) => {}
+                result = self.execute_current(slot) => return result,
             }
             // Only callbacks expire. Keep actions and resolve any pending transaction
             // before preparing another one, since the cancelled send may still land.

@@ -78,7 +78,8 @@ impl CommittorService {
             task_info_provider: task_info_provider.clone(),
             outbox_client: outbox.clone(),
             actions_callback_executor: callbacks,
-            actions_timeout: config.actions_timeout,
+            actions_timeout_slots: config.actions_timeout_slots,
+            current_slot: Default::default(),
             maintenance: tasks.clone(),
             cancel: CancellationToken::new(),
         });
@@ -109,13 +110,22 @@ impl CommittorService {
         let stop = shutdown.child();
         let _cancel_on_drop = self.context.cancel.clone().drop_guard();
         let _stop_on_drop = stop.clone().drop_guard();
+        let context = self.context.clone();
+        let blocks = match stop.run_until_cancelled(context.subscribe_slots()).await {
+            Some(Ok(blocks)) => blocks,
+            Some(Err(error)) => return shutdown.terminate(ShutdownReason::Error(Box::new(error))),
+            None => return shutdown.terminate(ShutdownReason::Signalled),
+        };
         let tables = self.tables.clone();
         let engine = self.context.engine.clone();
-        let mut gc = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut background = JoinSet::new();
+        background.spawn(async move {
             tables
                 .run_garbage_collector(engine.signer(), GarbageCollectorConfig::default())
                 .await;
-        }));
+            Ok(())
+        });
+        background.spawn(async move { context.track_slots(blocks).await.map_err(Into::into) });
         let mut workers = JoinSet::new();
         let executor_stop = stop.clone();
         workers.spawn(async move {
@@ -137,7 +147,7 @@ impl CommittorService {
             biased;
             _ = stop.cancelled() => ShutdownReason::Signalled,
             result = workers.join_next() => worker_reason(result),
-            result = &mut gc => worker_reason(Some(result.map(|_| Ok(())))),
+            result = background.join_next() => worker_reason(result),
         };
         stop.cancel();
         reason = reason.combine(
@@ -148,10 +158,7 @@ impl CommittorService {
             )
             .await,
         );
-        if !gc.is_finished() {
-            gc.abort();
-            let _ = gc.await;
-        }
+        background.shutdown().await;
         shutdown.terminate(reason);
     }
 }
@@ -192,6 +199,8 @@ fn worker_reason(
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CommittorServiceError {
+    #[error(transparent)]
+    Engine(#[from] engine::EngineError),
     #[error(transparent)]
     Outbox(#[from] OutboxIntentBundlesReaderError),
     #[error(transparent)]

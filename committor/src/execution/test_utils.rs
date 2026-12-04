@@ -1,6 +1,5 @@
 use std::{
     collections::VecDeque,
-    rc::Rc,
     sync::{Arc, Mutex},
 };
 
@@ -250,7 +249,7 @@ impl ActionsCallbackScheduler for Callbacks {
 
 pub(super) struct Executor {
     pub context: ExecutionContext,
-    _test_engine: Rc<TestEngine>,
+    pub test_engine: TestEngine,
     pub transaction_preparator: RecordingPreparator,
     pub outbox_client: Arc<RecordingOutbox>,
     pub actions_callback_executor: Callbacks,
@@ -300,21 +299,22 @@ pub(super) async fn executor(steps: Vec<Preparation>, error: Option<&str>) -> Ex
         ..Default::default()
     });
     let actions_callback_executor = Callbacks::default();
-    let test_engine = Rc::new(TestEngine::new().await);
+    let test_engine = TestEngine::new().await;
     let context = ExecutionContext {
-        engine: Engine::clone(test_engine.as_ref()),
+        engine: Engine::clone(&test_engine),
         intent_client: crate::execution::client::IntentExecutionClient::new(rpc.clone(), 0),
         transaction_preparator: Arc::new(transaction_preparator.clone()),
         task_info_provider: Arc::new(RpcTaskInfoProvider::new(rpc)),
         outbox_client: outbox_client.clone(),
         actions_callback_executor: Arc::new(actions_callback_executor.clone()),
-        actions_timeout: std::time::Duration::from_secs(60),
+        actions_timeout_slots: 1200,
+        current_slot: Default::default(),
         maintenance: tokio_util::task::TaskTracker::new(),
         cancel: tokio_util::sync::CancellationToken::new(),
     };
     Executor {
         context,
-        _test_engine: test_engine,
+        test_engine,
         transaction_preparator,
         outbox_client,
         actions_callback_executor,

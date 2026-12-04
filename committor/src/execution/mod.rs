@@ -14,13 +14,15 @@ use std::sync::Arc;
 use engine::Engine;
 use mbv_core::{
     intent::BaseActionCallback,
-    traits::{ActionResult, CallbackScheduleError, RecordedCallbacks},
+    traits::{ActionError, ActionResult, CallbackScheduleError, RecordedCallbacks},
 };
 use metrics::metrics;
+use nucleus::ledger::Block;
 use program::outbox::{CallbackBatch, ExecutionStage, MAX_RECORDED_REPAIRS, OutboxChanges};
 use progress::{ExecutionProgress, TransactionProgress};
 use solana_keypair::Keypair;
 use solana_signature::Signature;
+use tokio::sync::{mpsc, watch};
 use transaction::error::TransactionExecutionError;
 use worker::ExecutorSlot;
 
@@ -40,7 +42,8 @@ pub(crate) struct ExecutionContext {
     pub task_info_provider: Arc<dyn TaskInfoProvider>,
     pub outbox_client: Arc<dyn crate::shared::outbox::OutboxClient>,
     pub actions_callback_executor: Arc<dyn mbv_core::traits::ActionsCallbackScheduler>,
-    pub actions_timeout: std::time::Duration,
+    pub actions_timeout_slots: u64,
+    pub current_slot: watch::Sender<u64>,
     pub maintenance: tokio_util::task::TaskTracker,
     pub cancel: tokio_util::sync::CancellationToken,
 }
@@ -48,6 +51,26 @@ pub(crate) struct ExecutionContext {
 impl ExecutionContext {
     pub(crate) fn signer(&self) -> &Keypair {
         self.engine.signer()
+    }
+
+    pub(crate) async fn subscribe_slots(&self) -> engine::Result<mpsc::Receiver<Block>> {
+        // Register and read the initial slot between block publications.
+        let _barrier = self.engine.barrier().await?;
+        let blocks = self.engine.blocks().subscribe().await;
+        self.current_slot.send_replace(self.engine.blocks().current_slot());
+        Ok(blocks)
+    }
+
+    pub(crate) async fn track_slots(
+        &self,
+        mut blocks: mpsc::Receiver<Block>,
+    ) -> engine::Result<()> {
+        loop {
+            while let Some(block) = blocks.recv().await {
+                self.current_slot.send_replace(block.slot.saturating_add(1));
+            }
+            blocks = self.subscribe_slots().await?;
+        }
     }
 }
 
@@ -108,6 +131,7 @@ impl IntentExecutionResult {
 #[derive(Default)]
 pub(crate) struct IntentExecutionReport {
     pub progress: ExecutionProgress,
+    callback_deadline: u64,
     /// Resource ownership from each preparation attempt, including failed attempts.
     cleanup: Vec<CleanupResources>,
     patched_errors: Vec<String>,
@@ -118,6 +142,13 @@ pub(crate) struct IntentExecutionReport {
 }
 
 impl IntentExecutionReport {
+    fn new(callback_deadline: u64) -> Self {
+        Self {
+            callback_deadline,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn add_patched_error(&mut self, value: TransactionExecutionError) {
         let message = value.to_string();
         if self.patched_errors.len() + self.pending_errors.len() < MAX_RECORDED_REPAIRS
@@ -138,6 +169,11 @@ impl IntentExecutionReport {
         if callbacks.is_empty() {
             return;
         }
+        let (base_signature, result) = if *ctx.current_slot.borrow() >= self.callback_deadline {
+            (None, Err(ActionError::TimeoutError))
+        } else {
+            (base_signature, result)
+        };
         let (action_ids, callbacks) = callbacks.into_iter().unzip();
         let batch = CallbackBatch {
             action_ids,

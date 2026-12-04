@@ -1,11 +1,14 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, pin::pin, sync::Arc, time::Duration};
 
+use futures_util::poll;
 use mbv_core::intent::types::CommittedAccount;
+use nucleus::ledger::Block;
 use program::outbox::{ExecutionStage, TwoStageProgress};
 use rpc_client::MagicblockRpcClient;
 use solana_account::Account;
 use solana_rpc_client::{mock_sender::MocksMap, nonblocking::rpc_client::RpcClient};
 use solana_rpc_client_api::request::RpcRequest;
+use tokio::sync::mpsc;
 
 use super::*;
 use crate::{
@@ -88,7 +91,8 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
                 ));
                 ctx.intent_client = crate::execution::client::IntentExecutionClient::new(rpc, 0);
             }
-            let mut report = IntentExecutionReport::default();
+            let slot = ctx.engine.blocks().current_slot();
+            let mut report = IntentExecutionReport::new(slot + 2);
             let earlier_commit = Signature::new_unique();
             let mut runner = match phase {
                 "combined" => TransactionExecutor::new(
@@ -116,13 +120,18 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
             if has_pending_transaction {
                 runner.pending_transaction = Some(pending);
             }
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
-            let result = runner
-                .execute(&mut executor_slot(), || {
-                    deadline.checked_duration_since(tokio::time::Instant::now())
-                })
-                .await
-                .unwrap();
+            let (blocks, receiver) = mpsc::channel(1);
+            let mut slots = pin!(ctx.track_slots(receiver));
+            let mut permit = executor_slot();
+            let mut execution = pin!(runner.execute(&mut permit));
+            for completed in slot..=slot + 1 {
+                assert!(poll!(execution.as_mut()).is_pending());
+                assert!(ctx.actions_callback_executor.0.lock().unwrap().is_empty());
+                blocks.try_send(Block::new(completed, 0)).unwrap();
+                assert!(poll!(slots.as_mut()).is_pending());
+            }
+            assert_eq!(*ctx.current_slot.borrow(), slot + 2);
+            let result = execution.await.unwrap();
             let callbacks = ctx.actions_callback_executor.0.lock().unwrap();
             assert!(
                 matches!(
@@ -175,7 +184,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
 
     // Resuming an empty follow-up reports only the transaction that actually ran.
     let ctx = executor(vec![], None).await;
-    let mut report = IntentExecutionReport::default();
+    let mut report = IntentExecutionReport::new(u64::MAX);
     let commit_signature = Signature::new_unique();
     let result = TransactionExecutor::resume_follow_up(
         &ctx,
@@ -184,7 +193,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
         commit_signature,
         strategy(vec![]),
     )
-    .execute(&mut executor_slot(), || Some(Duration::from_secs(1)))
+    .execute(&mut executor_slot())
     .await;
     assert!(result.is_ok());
     assert!(ctx.transaction_preparator.prepared.lock().unwrap().is_empty());
@@ -200,23 +209,35 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
     assert_eq!(receipt.chain_signatures, vec![commit_signature]);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn timeout_keeps_attempts_already_spent_on_current_transaction() {
-    let executor = executor(vec![Preparation::Wait], None).await;
-    let mut report = IntentExecutionReport::default();
+    let mut executor = executor(vec![Preparation::Wait], None).await;
+    let ctx = &executor.context;
+    let slot = ctx.engine.blocks().current_slot();
+    let mut report = IntentExecutionReport::new(slot + 1);
     let mut runner = TransactionExecutor::new(
-        &executor,
+        ctx,
         &mut report,
         42,
         &[ACCOUNT],
         strategy(vec![commit(), action()]).into(),
     );
     runner.current_attempt = 9;
-    runner
-        .execute_with_timeout(&mut executor_slot(), Some(Duration::from_millis(10)))
-        .await
-        .unwrap()
-        .unwrap();
+    let (blocks, receiver) = mpsc::channel(1);
+    drop(blocks);
+    let mut connected = ctx.current_slot.subscribe();
+    let advance = async {
+        connected.changed().await.unwrap();
+        executor.test_engine.advance(1).await;
+    };
+    tokio::join!(advance, async {
+        let mut permit = executor_slot();
+        tokio::select! {
+            result = ctx.track_slots(receiver) => panic!("slot tracker stopped: {result:?}"),
+            result = runner.execute_with_timeout(&mut permit) => result.unwrap().unwrap(),
+        }
+    });
+    assert_eq!(*ctx.current_slot.borrow(), slot + 1);
     assert_eq!(runner.current_attempt, 10);
 }
 
@@ -235,7 +256,7 @@ async fn recovery_preserves_progress_and_resources() {
     ] {
         let expected_preparations = steps.len();
         let executor = executor(steps, error).await;
-        let mut report = IntentExecutionReport::default();
+        let mut report = IntentExecutionReport::new(u64::MAX);
         let result = TransactionExecutor::new(
             &executor,
             &mut report,
@@ -243,7 +264,7 @@ async fn recovery_preserves_progress_and_resources() {
             &[ACCOUNT],
             split(vec![undelegate(), action()]),
         )
-        .execute(&mut executor_slot(), || Some(Duration::from_secs(60)))
+        .execute(&mut executor_slot())
         .await;
         if error.is_some() {
             assert!(
@@ -348,7 +369,7 @@ async fn recovery_preserves_progress_and_resources() {
             ctx.context.outbox_client = outbox.clone();
             ctx.outbox_client = outbox;
         }
-        let mut report = IntentExecutionReport::default();
+        let mut report = IntentExecutionReport::new(u64::MAX);
         let earlier_commit = Signature::new_unique();
         let mut strategy = strategy(tasks);
         strategy.uniqueness_nonce = Some(42);
@@ -363,7 +384,7 @@ async fn recovery_preserves_progress_and_resources() {
                 strategy.into(),
             )
         };
-        let result = runner.execute(&mut executor_slot(), || Some(Duration::from_secs(60))).await;
+        let result = runner.execute(&mut executor_slot()).await;
         report.update_outbox(42, &ctx, None).await.unwrap();
         assert_eq!(
             result.is_ok(),
@@ -460,7 +481,7 @@ async fn recovery_preserves_progress_and_resources() {
     // Existing keys can be reserved under the read lock. Adding the missing key
     // waits for the write lock, giving cancellation a deterministic boundary.
     assert!(
-        timeout(
+        tokio::time::timeout(
             Duration::from_millis(1),
             tables.reserve_pubkeys(&authority, &requested, &mut cancelled.alt_reservation),
         )

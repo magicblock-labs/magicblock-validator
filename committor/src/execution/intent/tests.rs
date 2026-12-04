@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use mbv_core::traits::ActionError;
 use program::outbox::{ExecutionStage, PendingTransaction, TwoStageProgress};
 use rpc_client::MagicblockRpcClient;
 use solana_pubkey::Pubkey;
@@ -19,6 +20,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Resolution {
     Confirmed,
+    ConfirmedAtDeadline,
     Rejected,
     Expired,
     Unavailable,
@@ -43,8 +45,10 @@ enum IntentKind {
 async fn intent_execution_preserves_recovery_and_completion() {
     use Failure::{CommitRejected, None, Preparation as PreparationFailure, Reporting};
     use IntentKind::{Actions, CommitAndUndelegate, CommitOnly};
-    use Resolution::{Confirmed, Expired, Rejected, Unavailable};
+    use Resolution::{Confirmed, ConfirmedAtDeadline, Expired, Rejected, Unavailable};
 
+    const DEADLINE: u64 = 100;
+    const TIMEOUT_SLOTS: u64 = 2;
     let pending = PendingTransaction {
         signature: Signature::new_unique(),
         blockhash: Default::default(),
@@ -82,6 +86,8 @@ async fn intent_execution_preserves_recovery_and_completion() {
             CommitAndUndelegate,
         ),
         (&combined, Expired, None, &[(0, 0, 1)], Actions),
+        (&combined, Confirmed, None, &[], Actions),
+        (&combined, ConfirmedAtDeadline, None, &[], Actions),
         (&combined, Confirmed, None, &[], CommitAndUndelegate),
         (
             &combined,
@@ -134,6 +140,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
         let undelegated = Pubkey::new_unique();
         let undelegations = if kind == CommitAndUndelegate { vec![undelegated] } else { vec![] };
         let mut intent = create_test_intent_bundle(42, &[ACCOUNT], &undelegations).inner;
+        intent.slot = DEADLINE - TIMEOUT_SLOTS;
         if actions_only {
             intent.intent_bundle = Default::default();
             intent.intent_bundle.standalone_actions.push(base_action());
@@ -149,7 +156,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
                 Rejected => vec![
                     r#"[{"slot":1,"confirmations":null,"err":"AccountNotFound","status":{"Err":"AccountNotFound"},"confirmationStatus":"finalized"}]"#,
                 ],
-                Expired => vec!["[null]"],
+                Expired | ConfirmedAtDeadline => vec!["[null]"],
                 Unavailable => vec!["[]"; 5],
             };
             for value in statuses {
@@ -160,7 +167,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
                 );
                 mock_response(&mut mocks, RpcRequest::GetSignatureStatuses, value);
             }
-            if resolution == Confirmed {
+            if matches!(resolution, Confirmed | ConfirmedAtDeadline) {
                 mock_response(&mut mocks, RpcRequest::IsBlockhashValid, true);
             }
         }
@@ -178,7 +185,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
             );
         }
         let rpc = MagicblockRpcClient::from(RpcClient::new_mock_with_mocks_map("succeeds", mocks));
-        let base = executor(
+        let mut base = executor(
             if failure == PreparationFailure { vec![Preparation::Fail] } else { vec![] },
             Option::None,
         )
@@ -198,22 +205,28 @@ async fn intent_execution_preserves_recovery_and_completion() {
         if let OutboxIntentBundleStatus::Executing(stage) = status {
             outbox.stages.lock().unwrap().push(stage.clone());
         }
-        let preparator = base.transaction_preparator.clone();
-        let callbacks = base.actions_callback_executor.clone();
-        let ctx = ExecutionContext {
-            engine: base.context.engine,
-            intent_client: IntentExecutionClient::new(rpc, 0),
-            transaction_preparator: Arc::new(base.transaction_preparator),
-            task_info_provider: info.clone(),
-            outbox_client: outbox.clone(),
-            actions_callback_executor: Arc::new(base.actions_callback_executor),
-            actions_timeout: Duration::from_secs(60),
-            maintenance: tokio_util::task::TaskTracker::new(),
-            cancel: tokio_util::sync::CancellationToken::new(),
+        let preparator = &base.transaction_preparator;
+        let ctx = &mut base.context;
+        ctx.intent_client = IntentExecutionClient::new(rpc, 0);
+        ctx.task_info_provider = info;
+        ctx.outbox_client = outbox.clone();
+        ctx.actions_timeout_slots = TIMEOUT_SLOTS;
+        ctx.current_slot.send_replace(match resolution {
+            Confirmed | ConfirmedAtDeadline => DEADLINE - 1,
+            _ => DEADLINE,
+        });
+        let history = OutboxRecovery {
+            stage_actions: (actions_only && status != &accepted).then(|| vec![0]),
+            ..Default::default()
         };
-        let (result, cleanup) = ctx
-            .execute_recorded_intent(&intent, status, &Default::default(), &mut executor_slot())
-            .await;
+        let mut slot = executor_slot();
+        let mut execution =
+            std::pin::pin!(ctx.execute_recorded_intent(&intent, status, &history, &mut slot));
+        if resolution == ConfirmedAtDeadline {
+            assert!(futures_util::poll!(execution.as_mut()).is_pending());
+            ctx.current_slot.send_replace(DEADLINE);
+        }
+        let (result, cleanup) = execution.await;
         let succeeds = failure == None && resolution != Unavailable;
         assert_eq!(
             result.is_ok(),
@@ -280,13 +293,25 @@ async fn intent_execution_preserves_recovery_and_completion() {
             actual_tasks, expected_tasks,
             "{status:?}, {resolution:?}, {failure:?}"
         );
-        if actions_only {
+        if actions_only && !expected_tasks.is_empty() {
             assert_eq!(
                 *preparator.uniqueness_nonces.lock().unwrap(),
                 vec![Some(42)]
             );
         }
-        assert_eq!(callbacks.0.lock().unwrap().len(), usize::from(actions_only));
+        match base.actions_callback_executor.0.lock().unwrap().as_slice() {
+            [] => assert!(!actions_only),
+            [(Some(signature), Ok(()), _)] => {
+                assert!(actions_only && resolution == Confirmed);
+                if status == &combined {
+                    assert_eq!(*signature, pending.signature);
+                }
+            }
+            [(Option::None, Err(error), _)] if error == &ActionError::TimeoutError.to_string() => {
+                assert!(actions_only && matches!(resolution, ConfirmedAtDeadline | Expired))
+            }
+            other => panic!("unexpected callbacks: {other:?}"),
+        }
         assert_eq!(result.callbacks_reported, actions_only);
         let mut expected_signatures = vec![];
         if let Some(stage) = outbox.stages.lock().unwrap().last() {

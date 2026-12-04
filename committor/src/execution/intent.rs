@@ -1,7 +1,3 @@
-#[cfg(test)]
-use std::time::Duration;
-use std::time::Instant;
-
 use mbv_core::intent::BaseAction;
 use program::{
     magic_scheduled_base_intent::ScheduledIntentBundle,
@@ -45,7 +41,6 @@ impl ExecutionContext {
         status: &OutboxIntentBundleStatus,
         intent: &ScheduledIntentBundle,
         report: &mut IntentExecutionReport,
-        started_at: Instant,
         history: &OutboxRecovery,
         slot: &mut ExecutorSlot,
     ) -> IntentExecutorResult<ExecutionOutput> {
@@ -174,11 +169,7 @@ impl ExecutionContext {
         if let Some((pending, err)) = failed_transaction {
             executor.recover_outbox_failure(pending, err, slot).await?;
         }
-        executor
-            .execute(slot, || {
-                self.actions_timeout.checked_sub(started_at.elapsed())
-            })
-            .await
+        executor.execute(slot).await
     }
 
     async fn verify_legacy_split(
@@ -354,7 +345,6 @@ impl ExecutionContext {
         IntentExecutionResult,
         Vec<crate::execution::preparation::cleanup_resources::CleanupResources>,
     ) {
-        let started_at = Instant::now();
         let meta = ScheduledBaseIntentMeta::new(intent);
         let mut report = IntentExecutionReport {
             patched_errors: history.patched_errors.clone(),
@@ -362,10 +352,9 @@ impl ExecutionContext {
                 .actions_callback_executor
                 .submit(intent.intent_id, &history.callbacks, true)
                 .await,
-            ..Default::default()
+            ..IntentExecutionReport::new(intent.slot.saturating_add(self.actions_timeout_slots))
         };
-        let result =
-            self.execute_inner(status, intent, &mut report, started_at, history, slot).await;
+        let result = self.execute_inner(status, intent, &mut report, history, slot).await;
         let result = report_and_close_intent(result, meta, &mut report, self).await;
 
         let result = IntentExecutionResult {

@@ -12,6 +12,6 @@ pub struct CommittorConfig {
     pub websocket_uri: Option<String>,
     pub commitment: CommitmentConfig,
     pub compute_budget_config: ComputeBudgetConfig,
-    pub actions_timeout: Duration,
+    pub actions_timeout_slots: u64,
     pub slot_interval: Duration,
 }
