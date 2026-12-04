@@ -53,7 +53,7 @@ pub(crate) fn init() {
         transport: counter_vec(
             spec(
                 "chainsync_transport_failures",
-                "WS attempt and gRPC outer-session failures",
+                "WebSocket attempt failures",
             ),
             &["transport"],
         ),
@@ -68,8 +68,7 @@ pub(crate) fn time(op: Op) -> OperationTimer<'static> {
     op.time(METRICS.get().map(|metrics| &metrics.durations))
 }
 
-/// Counts one failed WS attempt or gRPC outer session by transport.
-/// Yellowstone's internal reconnects do not enter this boundary.
+/// Counts one failed WebSocket attempt.
 pub(crate) fn transport(transport: Transport) {
     with_metrics(&METRICS, |metrics| {
         metrics.transport.with_label_values(&[transport.label()]).inc();
