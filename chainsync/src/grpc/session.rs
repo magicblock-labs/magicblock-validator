@@ -32,7 +32,7 @@ use yellowstone_grpc_proto::{
         subscribe_request_filter_accounts_filter_memcmp::Data, subscribe_update::UpdateOneof,
     },
     prelude::*,
-    tonic,
+    tonic::{self, codec::CompressionEncoding},
 };
 
 use super::{Error, Event, Result, StreamConfig, matcher::Matcher, transaction};
@@ -158,6 +158,7 @@ impl Session {
             .x_token(self.config.token.clone())?
             .connect_timeout(TIMEOUT)
             .timeout(TIMEOUT)
+            .accept_compressed(CompressionEncoding::Zstd)
             .max_decoding_message_size(MAX_MESSAGE_SIZE)
             .set_reconnect_config(ReconnectConfig::default());
         if self.config.endpoint.scheme() == "https" {
