@@ -115,7 +115,7 @@ impl Fetcher {
             if retry {
                 warn!(hostname, %error, min_context_slot, "HTTP attempt failed; retrying");
             } else {
-                error!(hostname, %error, min_context_slot, "HTTP attempt failed");
+                error!(hostname, %error, min_context_slot, keys = keys.len(), "HTTP attempt failed");
             }
             let error = Error::Provider {
                 provider: index,
@@ -131,7 +131,7 @@ impl Fetcher {
             failures += 1;
         }
         let error = Error::Deadline { last };
-        warn!(cause = ?error, min_context_slot, failures, "HTTP retries exhausted");
+        warn!(cause = ?error, min_context_slot, failures, keys = keys.len(), "HTTP retries exhausted");
         Err(error)
     }
 
