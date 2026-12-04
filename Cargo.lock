@@ -4037,7 +4037,7 @@ dependencies = [
 [[package]]
 name = "magicblock-delegation-program-interface"
 version = "0.1.0"
-source = "git+https://github.com/magicblock-labs/delegation-program.git?branch=snawaz%2Fhold-surplus-in-cluster-vault#62d6755c5e5c2ffd84b5c440bcea0af005fda2ef"
+source = "git+https://github.com/magicblock-labs/delegation-program.git?branch=snawaz%2Fhold-surplus-in-cluster-vault#e7706b5887e0d98788c7734b73112828c73b9d73"
 dependencies = [
  "bincode",
  "borsh",

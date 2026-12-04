@@ -92,7 +92,7 @@ impl CommitFinalizeTask {
                 self.committed_account.pubkey,
                 dpi::CommitFinalizeArgs {
                     commit_seq,
-                    lamports: self.committed_account.account.lamports,
+                    delegated_lamports: self.committed_account.account.lamports,
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if data_is_diff {
                         dpi::CommitPayloadKind::Diff
@@ -136,7 +136,7 @@ impl CommitFinalizeTask {
                 self.committed_account.pubkey,
                 dpi::CommitFinalizeFromBufferArgs {
                     commit_seq,
-                    lamports: self.committed_account.account.lamports,
+                    delegated_lamports: self.committed_account.account.lamports,
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if base_account.is_some() {
                         dpi::CommitPayloadKind::Diff
