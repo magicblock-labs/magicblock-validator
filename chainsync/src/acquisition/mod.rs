@@ -8,6 +8,7 @@ use std::{
     mem::take,
 };
 
+use ahash::AHashSet;
 use futures::future;
 use solana_account::AccountBuilder;
 use solana_pubkey::Pubkey;
@@ -31,7 +32,7 @@ pub(super) struct Acquisition<'engine> {
     failure_cleanup: BTreeSet<Pubkey>,
     /// One primary reference to release after activation, even if deferred in multiple waves.
     /// Includes reused subscriptions, unlike failure cleanup.
-    release_on_activation: BTreeSet<Pubkey>,
+    release_on_activation: AHashSet<Pubkey>,
     /// Minimum response context slot, carried monotonically across dependency waves.
     floor: Option<u64>,
     /// HTTP entries fetched, including companions, nulls, and repeated primary fetches.
@@ -57,7 +58,7 @@ impl<'engine> Acquisition<'engine> {
         Self {
             sync,
             failure_cleanup: BTreeSet::new(),
-            release_on_activation: BTreeSet::new(),
+            release_on_activation: AHashSet::new(),
             floor,
             count: 0,
         }

@@ -13,15 +13,12 @@ use crate::{
     grpc::{self, Command},
     websocket,
 };
+use ahash::RandomState;
 use futures::{StreamExt, stream::FuturesUnordered};
 use nucleus::shutdown::{ShutdownHandle, ShutdownReason};
 use solana_account::AccountBuilder;
 use solana_pubkey::Pubkey;
-use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
-    sync::Arc,
-};
+use std::sync::Arc;
 use tokio::sync::{
     mpsc::{self, Receiver, UnboundedReceiver},
     oneshot,
@@ -33,6 +30,8 @@ struct Worker<'a> {
     sync: &'a ChainSync,
     coverage: Coverage,
     scheduler: Scheduler,
+    /// Tracking and removal for a pubkey must select the same stream for this worker's lifetime.
+    grpc_hasher: RandomState,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -99,13 +98,12 @@ impl<'a> Worker<'a> {
             sync,
             coverage: Coverage::default(),
             scheduler: Scheduler::new(WORK_LIMIT),
+            grpc_hasher: RandomState::new(),
         }
     }
 
     fn grpc_client(&self, pubkey: Pubkey) -> &grpc::Client {
-        let mut hash = DefaultHasher::new();
-        pubkey.hash(&mut hash);
-        let index = hash.finish() as usize % self.sync.grpc.len();
+        let index = self.grpc_hasher.hash_one(pubkey) as usize % self.sync.grpc.len();
         &self.sync.grpc[index]
     }
 
