@@ -157,24 +157,39 @@ impl Serialize for BlockSlots {
 fn encode_block(
     response: BlockResponse,
     encoding: UiTransactionEncoding,
-    mut options: BlockEncodingOptions,
+    options: BlockEncodingOptions,
 ) -> RpcResult<UiConfirmedBlock> {
     let block = *response.block();
-    let mut header = ConfirmedBlock {
-        previous_blockhash: block.parent.to_string(),
-        blockhash: block.hash.to_string(),
-        parent_slot: block.slot.saturating_sub(1),
-        transactions: Vec::new(),
-        rewards: Vec::new(),
-        num_partitions: None,
-        block_time: Some(block.time),
-        block_height: Some(block.slot),
+    let encode = |transactions, transaction_details| {
+        ConfirmedBlock {
+            previous_blockhash: block.parent.to_string(),
+            blockhash: block.hash.to_string(),
+            parent_slot: block.slot.saturating_sub(1),
+            transactions,
+            rewards: Vec::new(),
+            num_partitions: None,
+            block_time: Some(block.time),
+            block_height: Some(block.slot),
+        }
+        .encode_with_options(
+            encoding,
+            BlockEncodingOptions { transaction_details, ..options },
+        )
+        .map_err(RpcError::internal)
     };
-    let mut transactions = None;
-    let mut signatures = None;
-    match response {
-        BlockResponse::Full(full) if options.transaction_details == TransactionDetails::Full => {
-            transactions = Some(
+    let (transactions, signatures) = match response {
+        BlockResponse::Full(full)
+            if options.transaction_details == TransactionDetails::Accounts =>
+        {
+            let transactions = full
+                .transactions
+                .into_iter()
+                .map(|tx| retained_transaction(tx, false))
+                .collect::<RpcResult<_>>()?;
+            return encode(transactions, TransactionDetails::Accounts);
+        }
+        BlockResponse::Full(full) => (
+            Some(
                 full.transactions
                     .into_iter()
                     .map(|tx| {
@@ -188,30 +203,23 @@ fn encode_block(
                             .map_err(RpcError::internal)
                     })
                     .collect::<RpcResult<_>>()?,
-            );
-            // The transactions are already encoded with their individual encodings.
-            options.transaction_details = TransactionDetails::None;
-        }
-        BlockResponse::Full(full) => {
-            header.transactions = full
-                .transactions
-                .into_iter()
-                .map(|tx| retained_transaction(tx, false))
-                .collect::<RpcResult<_>>()?;
-        }
-        BlockResponse::WithSignatures(block) => {
-            signatures =
-                Some(block.signatures.into_iter().map(|signature| signature.to_string()).collect());
-        }
-        BlockResponse::Bare(_) => {}
+            ),
+            None,
+        ),
+        BlockResponse::WithSignatures(block) => (
+            None,
+            Some(block.signatures.into_iter().map(|signature| signature.to_string()).collect()),
+        ),
+        BlockResponse::Bare(_) => (None, None),
         BlockResponse::WithTransactions(_) => {
             return Err(RpcError::internal(
                 "engine returned transaction-only block for an unsupported detail request",
             ));
         }
-    }
-    let mut encoded = header.encode_with_options(encoding, options).map_err(RpcError::internal)?;
-    encoded.transactions = transactions.or(encoded.transactions);
-    encoded.signatures = signatures.or(encoded.signatures);
-    Ok(encoded)
+    };
+    Ok(UiConfirmedBlock {
+        transactions,
+        signatures,
+        ..encode(Vec::new(), TransactionDetails::None)?
+    })
 }
