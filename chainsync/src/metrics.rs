@@ -1,5 +1,6 @@
 //! Process-wide snapshot and transport metrics.
 use crate::http::Outcome;
+use crate::websocket::Error as WebSocketError;
 use nucleus::metrics::{
     IntCounterVec, MetricOperation, MetricSpec, OperationCounters, OperationTimer, counter_vec,
     with_metrics,
@@ -39,6 +40,7 @@ struct Metrics {
     durations: OperationCounters,
     http: IntCounterVec,
     transport: IntCounterVec,
+    ws_subscription_rejections: IntCounterVec,
 }
 pub(crate) fn init() {
     METRICS.get_or_init(|| Metrics {
@@ -51,11 +53,15 @@ pub(crate) fn init() {
             &["outcome"],
         ),
         transport: counter_vec(
-            spec(
-                "chainsync_transport_failures",
-                "WebSocket attempt failures",
-            ),
+            spec("chainsync_transport_failures", "WebSocket attempt failures"),
             &["transport"],
+        ),
+        ws_subscription_rejections: counter_vec(
+            spec(
+                "chainsync_ws_subscription_rejections",
+                "WebSocket subscription admission rejections",
+            ),
+            &["reason"],
         ),
     });
 }
@@ -72,6 +78,18 @@ pub(crate) fn time(op: Op) -> OperationTimer<'static> {
 pub(crate) fn transport(transport: Transport) {
     with_metrics(&METRICS, |metrics| {
         metrics.transport.with_label_values(&[transport.label()]).inc();
+    });
+}
+
+pub(crate) fn ws_subscription_rejected(error: &WebSocketError) {
+    let reason = match error {
+        WebSocketError::Capacity => "capacity",
+        WebSocketError::Unavailable => "unavailable",
+        WebSocketError::RouteBusy => "route_busy",
+        _ => return,
+    };
+    with_metrics(&METRICS, |metrics| {
+        metrics.ws_subscription_rejections.with_label_values(&[reason]).inc();
     });
 }
 

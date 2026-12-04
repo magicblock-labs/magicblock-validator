@@ -181,6 +181,7 @@ impl Pool {
     ) -> Result<Reference> {
         self.request(|reply| SubscriptionRequest::Subscribe { account, retention, reply })
             .await
+            .inspect_err(metrics::ws_subscription_rejected)
     }
 
     /// Releases one reference for the remote address `pubkey`; the last release unsubscribes remotely.
