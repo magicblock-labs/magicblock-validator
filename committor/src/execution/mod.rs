@@ -18,6 +18,7 @@ use progress::{ExecutionProgress, TransactionProgress};
 use solana_keypair::Keypair;
 use solana_signature::Signature;
 use transaction::error::TransactionExecutionError;
+use worker::ExecutorSlot;
 
 use crate::{
     execution::{
@@ -139,6 +140,7 @@ pub(crate) trait IntentRunner: Send + Sync {
     async fn execute(
         self: Arc<Self>,
         intent: &program::outbox_intent_bundles::OutboxIntentBundle,
+        slot: &mut ExecutorSlot,
     ) -> IntentExecutionResult;
     async fn reconcile_intent(
         &self,
@@ -153,8 +155,9 @@ impl IntentRunner for ExecutionContext {
     async fn execute(
         self: Arc<Self>,
         intent: &program::outbox_intent_bundles::OutboxIntentBundle,
+        slot: &mut ExecutorSlot,
     ) -> IntentExecutionResult {
-        let (result, resources) = self.execute_intent(&intent.inner, intent.status()).await;
+        let (result, resources) = self.execute_intent(&intent.inner, intent.status(), slot).await;
         let close_buffers = result.is_ok();
         let output = result.inner.as_ref().ok().copied();
         let ctx = self.clone();

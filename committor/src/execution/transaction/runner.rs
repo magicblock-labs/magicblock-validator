@@ -2,6 +2,7 @@ use std::{mem, time::Duration};
 
 use mbv_core::traits::ActionError;
 use program::outbox::PendingTransaction;
+use rpc_client::MagicBlockRpcClientError;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::SerializableTransaction;
 use solana_signature::Signature;
@@ -13,7 +14,7 @@ use super::{
     error::TransactionExecutionError,
     utils::{
         handle_actions_result, prepare_transaction, recovery_commit_nonces,
-        resolve_pending_signature, split_for_follow_up,
+        resolve_outbox_transaction, resolve_pending_signature, split_for_follow_up,
     },
 };
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
         error::{IntentExecutorError, IntentExecutorResult},
         preparation::cleanup_resources::CleanupResources,
         progress::{ExecutionProgress, TransactionProgress},
+        worker::ExecutorSlot,
     },
     shared::{
         outbox::progress::PendingExecution,
@@ -47,6 +49,7 @@ pub(in crate::execution) struct TransactionExecutor<'a> {
     pub(super) current: TransactionStrategy,
     follow_up: Option<TransactionStrategy>,
     pending_transaction: Option<PendingTransaction>,
+    recovered_transaction: Option<PendingTransaction>,
     current_attempt: u8,
 }
 
@@ -67,11 +70,13 @@ impl<'a> TransactionExecutor<'a> {
             current,
             follow_up,
             pending_transaction: None,
+            recovered_transaction: None,
             current_attempt: 0,
         }
     }
 
-    pub(in crate::execution) fn resume_follow_up(
+    #[cfg(test)]
+    fn resume_follow_up(
         ctx: &'a ExecutionContext,
         report: &'a mut IntentExecutionReport,
         intent_id: u64,
@@ -85,25 +90,15 @@ impl<'a> TransactionExecutor<'a> {
 
     pub(in crate::execution) async fn execute(
         mut self,
+        slot: &mut ExecutorSlot,
         time_left: impl Fn() -> Option<Duration>,
     ) -> IntentExecutorResult<ExecutionOutput> {
         loop {
-            let result = self.execute_with_timeout(time_left()).await;
+            let result = self.execute_with_timeout(slot, time_left()).await;
             let result = match result {
-                Ok(Err(err))
-                    if self.is_combined()
-                        && !self.committed_pubkeys.is_empty()
-                        && self.has_tasks_after_commit()
-                        && err.is_recoverable_by_splitting() =>
-                {
-                    let (current, follow_up) = split_for_follow_up(
-                        &self.ctx.signer().pubkey(),
-                        mem::take(&mut self.current),
-                    );
-                    self.current = current;
-                    self.follow_up = Some(follow_up);
-                    self.current_attempt = 0;
-                    self.report.add_patched_error(err);
+                Err(err @ IntentExecutorError::Shutdown) => return Err(err),
+                Ok(Err(err)) if self.can_split(&err) => {
+                    self.split(err);
                     continue;
                 }
                 result => result,
@@ -150,13 +145,14 @@ impl<'a> TransactionExecutor<'a> {
 
     async fn execute_with_timeout(
         &mut self,
+        slot: &mut ExecutorSlot,
         time_left: Option<Duration>,
     ) -> IntentExecutorResult<Result<Signature, TransactionExecutionError>> {
         if self.current.has_actions_callbacks()
             || self.follow_up.as_ref().is_some_and(TransactionStrategy::has_actions_callbacks)
         {
             if let Some(time_left) = time_left
-                && let Ok(result) = timeout(time_left, self.execute_current()).await
+                && let Ok(result) = timeout(time_left, self.execute_current(slot)).await
             {
                 return result;
             }
@@ -165,7 +161,7 @@ impl<'a> TransactionExecutor<'a> {
             info!("Intent callbacks timed out; continuing execution");
             self.execute_callbacks(None, Err(ActionError::TimeoutError));
         }
-        self.execute_current().await
+        self.execute_current(slot).await
     }
 
     #[tracing::instrument(skip_all, fields(stage =
@@ -175,84 +171,69 @@ impl<'a> TransactionExecutor<'a> {
     ))]
     async fn execute_current(
         &mut self,
+        slot: &mut ExecutorSlot,
     ) -> IntentExecutorResult<Result<Signature, TransactionExecutionError>> {
         let ctx = self.ctx;
         let confirmed_commit = self.report.progress.confirmed_commit;
-        let has_follow_up = self.follow_up.is_some();
-        let mut reconciled_outbox = false;
-        loop {
-            if self.pending_transaction.is_none() && !reconciled_outbox {
-                reconciled_outbox = true;
-                self.pending_transaction = self.recover_pending_from_outbox().await;
-            }
-
-            if let Some(ref pending) = self.pending_transaction {
-                self.report.progress.transaction =
-                    TransactionProgress::Submitted(pending.signature);
-                if resolve_pending_signature(&ctx.intent_client, pending).await? {
-                    self.report.progress.transaction =
-                        TransactionProgress::Confirmed(pending.signature);
-                    break Ok(Ok(pending.signature));
-                }
-                self.report.progress.transaction = TransactionProgress::Rejected(pending.signature);
-                self.pending_transaction = None;
-            }
-
-            // Resolve a previously sent transaction before skipping an empty follow-up.
-            if let Some(commit_signature) = confirmed_commit
-                && self.current.tasks.is_empty()
-            {
-                return Ok(Ok(commit_signature));
-            }
-
-            self.current_attempt += 1;
-
-            // Keep this attempt's resources outside the cancellable preparation future.
-            let cleanup = self.report.cleanup.push_mut(CleanupResources::default());
-            let prepared_transaction = prepare_transaction(
+        if self.pending_transaction.is_none() && self.recovered_transaction.is_none() {
+            self.recovered_transaction = self.recover_pending_from_outbox().await?;
+        }
+        // Resolve a previously sent transaction before skipping an empty follow-up.
+        if let Some(pending) = self.recovered_transaction {
+            match resolve_outbox_transaction(
                 &ctx.intent_client,
-                ctx.signer(),
-                ctx.transaction_preparator.as_ref(),
-                &self.current,
-                cleanup,
+                &pending,
+                &mut self.report.progress.transaction,
+                slot,
             )
-            .await
-            .map_err(IntentExecutorError::FailedPreparation)?;
+            .await?
+            {
+                Some(Ok(())) => {
+                    self.recovered_transaction = None;
+                    return Ok(Ok(pending.signature));
+                }
+                Some(Err(err)) => self.recover_outbox_failure(pending, err, slot).await?,
+                None => {}
+            }
+            self.recovered_transaction = None;
+        }
 
-            // Record in outbox before sending
-            let pending = PendingTransaction {
-                signature: *prepared_transaction.get_signature(),
-                blockhash: *prepared_transaction.get_recent_blockhash(),
+        if let Some(commit_signature) = confirmed_commit
+            && self.current.tasks.is_empty()
+            && self.pending_transaction.is_none()
+        {
+            return Ok(Ok(commit_signature));
+        }
+
+        loop {
+            let (pending, sent) = if let Some(pending) = self.pending_transaction {
+                let commitment = ctx.intent_client.commitment().commitment;
+                let unconfirmed = MagicBlockRpcClientError::CannotConfirmTransactionSignatureStatus(
+                    pending.signature,
+                    commitment,
+                );
+                (pending, Err(unconfirmed.into()))
+            } else {
+                self.send_current().await?
             };
-            self.report.progress.transaction = TransactionProgress::Prepared(pending.signature);
-            let recovery_commit_nonces = recovery_commit_nonces(&self.current.tasks);
-            ctx.outbox_client
-                .set_intent_execution_stage(
-                    self.intent_id,
-                    PendingExecution {
-                        transaction: pending,
-                        confirmed_commit,
-                        has_follow_up,
-                    }
-                    .into_stage(),
-                    recovery_commit_nonces,
-                )
-                .await?;
-
-            // Now record locally signature of tx we about to send
-            // Precaution for timeout in between
-            self.pending_transaction = Some(pending);
-            self.report.progress.transaction = TransactionProgress::Submitted(pending.signature);
             let signature = &pending.signature;
 
-            // Send signed tx
-            let execution_result = ctx
-                .intent_client
-                .send_signed_tx_with_retries(&prepared_transaction, &self.current.tasks)
-                .await;
-
-            // Result returned, cleanup pending signature
-            self.pending_transaction = None;
+            let mut expired = false;
+            let execution_result = match sent {
+                Err(err) if err.is_unconfirmed() => {
+                    warn!(%signature, error = ?err, "Resolving unconfirmed transaction");
+                    match resolve_pending_signature(&ctx.intent_client, &pending, slot).await? {
+                        Some(result) => result.map_err(|err| {
+                            TransactionExecutionError::landed(err, *signature, Some(&self.current))
+                        }),
+                        None => {
+                            expired = true;
+                            Err(err)
+                        }
+                    }
+                }
+                result => result,
+            };
 
             let execution_err = match execution_result {
                 Ok(()) => {
@@ -261,14 +242,15 @@ impl<'a> TransactionExecutor<'a> {
                 }
                 Err(err) => err,
             };
-            if execution_err.is_rejected() {
+            if expired || execution_err.is_rejected() {
                 self.report.progress.transaction = TransactionProgress::Rejected(*signature);
             }
-            let flow = self.recover(&execution_err).await?;
-            if flow.is_break() {
+            let stop = !expired && self.recover(&execution_err).await?.is_break();
+            // Keep the signature if the callback deadline interrupts recovery.
+            self.pending_transaction = None;
+            if stop {
                 return Ok(Err(execution_err));
             }
-            ctx.intent_client.invalidate_cached_blockhash().await;
 
             if let Some(commit_signature) = confirmed_commit
                 && self.current.tasks.is_empty()
@@ -285,30 +267,68 @@ impl<'a> TransactionExecutor<'a> {
             if self.current_attempt >= TRANSACTION_LOOP_CEILING {
                 error!("CRITICAL! Recursion ceiling reached");
                 return Ok(Err(execution_err));
-            } else {
-                self.report.add_patched_error(execution_err);
             }
+            self.report.add_patched_error(execution_err);
+            ctx.intent_client.invalidate_cached_blockhash().await;
         }
     }
 
-    async fn recover_pending_from_outbox(&self) -> Option<PendingTransaction> {
-        match self.ctx.outbox_client.fetch_outbox_intent(self.intent_id).await {
-            Ok(Some(bundle)) => PendingExecution::from_status(bundle.status())
-                .filter(|pending| {
-                    pending.has_follow_up == self.follow_up.is_some()
-                        && pending.confirmed_commit.is_some()
-                            == self.report.progress.confirmed_commit.is_some()
-                })
-                .map(|pending| pending.transaction),
-            Ok(None) => None,
-            Err(_) => {
-                warn!(
-                    intent_id = self.intent_id,
-                    "Failed to reconcile pending transaction from outbox"
-                );
-                None
-            }
-        }
+    async fn send_current(
+        &mut self,
+    ) -> IntentExecutorResult<(PendingTransaction, Result<(), TransactionExecutionError>)> {
+        let ctx = self.ctx;
+        // Keep this attempt's resources outside the cancellable preparation future.
+        let cleanup = self.report.cleanup.push_mut(CleanupResources::default());
+        let tx = prepare_transaction(
+            &ctx.intent_client,
+            ctx.signer(),
+            ctx.transaction_preparator.as_ref(),
+            &self.current,
+            cleanup,
+        )
+        .await
+        .map_err(IntentExecutorError::FailedPreparation)?;
+
+        let pending = PendingTransaction {
+            signature: *tx.get_signature(),
+            blockhash: *tx.get_recent_blockhash(),
+        };
+        self.report.progress.transaction = TransactionProgress::Prepared(pending.signature);
+        // Record the signature and blockhash before sending so they survive a restart.
+        ctx.outbox_client
+            .set_intent_execution_stage(
+                self.intent_id,
+                PendingExecution {
+                    transaction: pending,
+                    confirmed_commit: self.report.progress.confirmed_commit,
+                    has_follow_up: self.follow_up.is_some(),
+                }
+                .into_stage(),
+                recovery_commit_nonces(&self.current.tasks),
+            )
+            .await?;
+
+        // Keep the same signature in memory if the callback deadline interrupts the send.
+        self.pending_transaction = Some(pending);
+        self.report.progress.transaction = TransactionProgress::Submitted(pending.signature);
+        self.current_attempt += 1;
+        let result = ctx.intent_client.send_signed_tx_with_retries(&tx, &self.current.tasks).await;
+        Ok((pending, result))
+    }
+
+    async fn recover_pending_from_outbox(
+        &self,
+    ) -> IntentExecutorResult<Option<PendingTransaction>> {
+        let bundle = self.ctx.outbox_client.fetch_outbox_intent(self.intent_id).await?;
+        Ok(bundle
+            .and_then(|bundle| PendingExecution::from_status(bundle.status()))
+            .filter(|pending| {
+                pending.has_follow_up == self.follow_up.is_some()
+                    && pending.confirmed_commit == self.report.progress.confirmed_commit
+                    && self.report.progress.transaction
+                        != TransactionProgress::Rejected(pending.transaction.signature)
+            })
+            .map(|pending| pending.transaction))
     }
 
     fn execute_callbacks(&mut self, signature: Option<Signature>, result: Result<(), ActionError>) {
@@ -336,11 +356,24 @@ impl<'a> TransactionExecutor<'a> {
         self.follow_up.is_none() && self.report.progress.confirmed_commit.is_none()
     }
 
-    fn has_tasks_after_commit(&self) -> bool {
-        self.current
-            .tasks
-            .iter()
-            .rposition(|task| matches!(task, Task::CommitFinalize(_)))
-            .is_some_and(|index| index + 1 < self.current.tasks.len())
+    pub(super) fn can_split(&self, err: &TransactionExecutionError) -> bool {
+        err.is_recoverable_by_splitting()
+            && self.is_combined()
+            && !self.committed_pubkeys.is_empty()
+            && self
+                .current
+                .tasks
+                .iter()
+                .rposition(|task| matches!(task, Task::CommitFinalize(_)))
+                .is_some_and(|index| index + 1 < self.current.tasks.len())
+    }
+
+    pub(super) fn split(&mut self, err: TransactionExecutionError) {
+        let (current, follow_up) =
+            split_for_follow_up(&self.ctx.signer().pubkey(), mem::take(&mut self.current));
+        self.current = current;
+        self.follow_up = Some(follow_up);
+        self.current_attempt = 0;
+        self.report.add_patched_error(err);
     }
 }

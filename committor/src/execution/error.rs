@@ -4,6 +4,7 @@ use rpc_client::MagicBlockRpcClientError;
 use solana_message::CompileError;
 use solana_signature::Signature;
 use solana_signer::SignerError;
+use solana_transaction_error::TransactionError;
 
 use crate::{
     execution::{
@@ -50,6 +51,8 @@ impl InternalError {
 
 #[derive(thiserror::Error, Debug)]
 pub enum IntentExecutorError {
+    #[error("Shutdown interrupted pending signature resolution")]
+    Shutdown,
     #[error("Intent scheduler state is inconsistent: {0}")]
     SchedulerError(#[from] IntentSchedulerError),
     #[error("EmptyIntentError")]
@@ -71,6 +74,8 @@ pub enum IntentExecutorError {
     GetPendingSignatureStatusError(#[source] MagicBlockRpcClientError),
     #[error("Failed to resolve pending signature: {0}")]
     PendingSignatureResolutionError(Signature),
+    #[error("Could not verify the transaction plan for {0}: {1}")]
+    UnverifiedOutboxFailure(Signature, #[source] TransactionError),
     #[error("TaskBuilderError: {0}")]
     TaskBuilderError(#[from] TaskBuilderError),
     #[error("Transaction execution failed: {0}")]
@@ -99,7 +104,8 @@ impl IntentExecutorError {
             Self::FailedExecution(err) => err.signature(),
             Self::FailedPreparation(err) => err.signature(),
             Self::TaskBuilderError(err) => err.signature(),
-            Self::PendingSignatureResolutionError(signature) => Some(*signature),
+            Self::PendingSignatureResolutionError(signature)
+            | Self::UnverifiedOutboxFailure(signature, _) => Some(*signature),
             _ => None,
         }
     }

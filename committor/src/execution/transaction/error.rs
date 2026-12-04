@@ -1,12 +1,18 @@
 use mbv_core::traits::ActionError;
 use metrics::metrics;
-use rpc_client::{MagicBlockRpcClientError, utils::TransactionErrorMapper};
+use rpc_client::{
+    MagicBlockRpcClientError,
+    utils::{TransactionErrorMapper, decide_rpc_native_flow},
+};
 use solana_instruction::error::InstructionError;
 use solana_signature::Signature;
 use solana_transaction_error::TransactionError;
 use tracing::error;
 
-use crate::{execution::error::InternalError, shared::tasks::Task};
+use crate::{
+    execution::error::InternalError,
+    shared::tasks::{Task, task_strategist::TransactionStrategy},
+};
 
 /// Errors from a settlement transaction on the base layer.
 #[derive(thiserror::Error, Debug)]
@@ -38,6 +44,19 @@ impl From<MagicBlockRpcClientError> for TransactionExecutionError {
 }
 
 impl TransactionExecutionError {
+    pub(in crate::execution) fn landed(
+        err: TransactionError,
+        signature: Signature,
+        sent: Option<&TransactionStrategy>,
+    ) -> Self {
+        let (tasks, offset) = sent.map_or((&[][..], 0), |s| {
+            (s.tasks.as_slice(), s.task_instruction_offset())
+        });
+        Self::try_from_transaction_error(err, Some(signature), tasks, offset).unwrap_or_else(
+            |err| MagicBlockRpcClientError::SentTransactionError(err, signature).into(),
+        )
+    }
+
     /// Domain errors and reported on-chain failures have a definitive outcome.
     /// A transport error alone does not establish whether the transaction landed.
     pub fn is_rejected(&self) -> bool {
@@ -58,6 +77,20 @@ impl TransactionExecutionError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::InternalError(err) => err.is_transient(),
+            _ => false,
+        }
+    }
+
+    pub fn is_unconfirmed(&self) -> bool {
+        let Self::InternalError(InternalError::MagicBlockRpcClientError(err)) = self else {
+            return false;
+        };
+        match err.as_ref() {
+            MagicBlockRpcClientError::CannotGetTransactionSignatureStatus(..)
+            | MagicBlockRpcClientError::CannotConfirmTransactionSignatureStatus(..) => true,
+            MagicBlockRpcClientError::SendTransaction(err) => {
+                decide_rpc_native_flow(err).is_continue()
+            }
             _ => false,
         }
     }

@@ -15,6 +15,7 @@ accountsdb = { workspace = true }
 async-trait = { workspace = true }
 engine = { workspace = true }
 futures-util = { workspace = true }
+json = { workspace = true }
 lru = { workspace = true }
 chainlink = { workspace = true }
 committor-interface = { workspace = true }
@@ -41,7 +42,7 @@ solana-program = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-rpc-client = { workspace = true }
 solana-rpc-client-api = { workspace = true }
-solana-signature = { workspace = true }
+solana-signature = { workspace = true, features = ["verify"] }
 solana-signer = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-transaction = { workspace = true, features = ["wincode"] }
