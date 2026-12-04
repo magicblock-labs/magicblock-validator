@@ -2,8 +2,8 @@
 use crate::http::Outcome;
 use crate::websocket::Error as WebSocketError;
 use nucleus::metrics::{
-    IntCounterVec, MetricOperation, MetricSpec, OperationCounters, OperationTimer, counter_vec,
-    with_metrics,
+    IntCounterVec, IntGaugeVec, MetricOperation, MetricSpec, OperationCounters, OperationTimer,
+    counter_vec, gauge_value, gauge_vec, with_metrics,
 };
 use std::sync::OnceLock;
 static METRICS: OnceLock<Metrics> = OnceLock::new();
@@ -41,6 +41,7 @@ struct Metrics {
     http: IntCounterVec,
     transport: IntCounterVec,
     ws_subscription_rejections: IntCounterVec,
+    grpc_clock_slot: IntGaugeVec,
 }
 pub(crate) fn init() {
     METRICS.get_or_init(|| Metrics {
@@ -65,6 +66,13 @@ pub(crate) fn init() {
                 "WebSocket subscription admission rejections",
             ),
             &["reason"],
+        ),
+        grpc_clock_slot: gauge_vec(
+            spec(
+                "chainsync_grpc_clock_slot",
+                "Last confirmed Clock slot received per configured gRPC stream",
+            ),
+            &["stream"],
         ),
     });
 }
@@ -94,6 +102,16 @@ pub(crate) fn ws_subscription_rejected(error: &WebSocketError) {
     };
     with_metrics(&METRICS, |metrics| {
         metrics.ws_subscription_rejections.with_label_values(&[reason]).inc();
+    });
+}
+
+/// Records the received slot, which can move backward during replay.
+pub(crate) fn grpc_clock_slot(stream: usize, slot: u64) {
+    with_metrics(&METRICS, |metrics| {
+        metrics
+            .grpc_clock_slot
+            .with_label_values(&[&stream.to_string()])
+            .set(gauge_value(slot));
     });
 }
 

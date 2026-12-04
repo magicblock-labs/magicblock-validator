@@ -357,6 +357,7 @@ impl Session {
         if key == clock::ID {
             // Clock is not transaction-written; its context slot is the confirmed watermark.
             self.engine.accounts().advance_chain_slot(slot);
+            metrics::grpc_clock_slot(self.id, slot);
         }
         let candidate = account.owner == delegation_program_api::id().as_ref();
         if let Some(desired) = self.desired.get(&key).filter(|_| self.retained_filter.contains(key))
