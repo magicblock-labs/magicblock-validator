@@ -80,11 +80,6 @@ impl Accounts {
     }
 }
 
-/// Match validated filters without decoding their bytes for each account.
-pub(crate) fn matches_filters(filters: &[PreparedFilter], data: &[u8]) -> bool {
-    filters.iter().all(|filter| filter.matches(data))
-}
-
 /// The upstream program config, with filters decoded during parameter parsing.
 #[derive(Deserialize, Default)]
 pub(crate) struct ProgramConfig {
