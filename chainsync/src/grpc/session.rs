@@ -138,7 +138,7 @@ impl Session {
         loop {
             let Err(error) = self.subscribe(&mut commands).await else { return Ok(()) };
             let retryable = recoverable(&error);
-            metrics::transport(Transport::Grpc);
+            metrics::transport_failed(Transport::Grpc);
             let provider = self.config.endpoint.host_str();
             error!(provider, retryable, %error, "gRPC session failed");
             let _ = self.events.send(Event::Lost(self.id)).await;
