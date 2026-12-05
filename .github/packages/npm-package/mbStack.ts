@@ -12,6 +12,7 @@
 // It spawns the existing sibling wrapper scripts (mbTestValidator.js,
 // ephemeralValidator.js, queryFilteringService.js, hydraCranker.js).
 //
+import fs from "fs";
 import { spawn, ChildProcess } from "child_process";
 import { mkdtemp, rm, writeFile } from "fs/promises";
 import http from "http";
@@ -39,15 +40,31 @@ const BASE_PORT = port("MB_STACK_BASE_PORT", 8899);
 // The cranker exposes no RPC — this is its Prometheus/health port, which is also
 // what readiness is gated on.
 const CRANKER_PORT = port("MB_STACK_CRANKER_PORT", 9797);
-
-// Which base chain the ephemeral-validator clones from / commits to. Defaults to
-// the local mb-test-validator; override (comma-separated remotes, e.g.
-// MB_STACK_ER_REMOTES=devnet) to point the ER at a real provisioned base.
-const EXTERNAL_REMOTES = process.env.MB_STACK_ER_REMOTES;
-const ER_REMOTES = EXTERNAL_REMOTES
-  ? EXTERNAL_REMOTES.split(",").map((remote) => remote.trim()).filter(Boolean)
-  : [`http://${HOST}:${BASE_PORT}`, `ws://${HOST}:${BASE_PORT + 1}`];
 const ER_LISTEN = `${HOST}:${ER_PORT}`;
+const EXTERNAL_REMOTES = process.env.MB_STACK_ER_REMOTES;
+const EXTERNAL_BASE = Boolean(EXTERNAL_REMOTES || process.env.MBV_CHAINSYNC__HTTP);
+
+// Explicit transport settings override the local base endpoints.
+function chainSyncEnv() {
+  const remotes = (EXTERNAL_REMOTES ?? "")
+    .split(",").map((value) => value.trim()).filter(Boolean).map((value) => new URL(value));
+  const http = remotes.filter((url) => ["http:", "https:"].includes(url.protocol));
+  const websocket = remotes.filter((url) => ["ws:", "wss:"].includes(url.protocol));
+  if (EXTERNAL_BASE &&
+      ((!http.length && !process.env.MBV_CHAINSYNC__HTTP) ||
+       (!websocket.length && !process.env.MBV_CHAINSYNC__WEBSOCKET) || !process.env.MBV_CHAINSYNC__GRPC)) {
+    throw new Error("External base requires HTTP/WS URLs in MB_STACK_ER_REMOTES and MBV_CHAINSYNC__GRPC");
+  }
+  return {
+    MBV_CHAINSYNC__HTTP: process.env.MBV_CHAINSYNC__HTTP ?? JSON.stringify(
+      http.length ? http.map(String) : [`http://${HOST}:${BASE_PORT}`]),
+    MBV_CHAINSYNC__WEBSOCKET: process.env.MBV_CHAINSYNC__WEBSOCKET ?? JSON.stringify(
+      (websocket.length ? websocket.map(String) : [`ws://${HOST}:${BASE_PORT + 1}`])
+        .map((url) => ({ url, "max-connections": 4, "subs-per-connection": 1024 }))),
+    MBV_CHAINSYNC__GRPC: process.env.MBV_CHAINSYNC__GRPC ?? JSON.stringify([
+      { endpoint: `http://${HOST}:${BASE_PORT + 2}`, "duplication-delay": "1s" }]),
+  };
+}
 
 interface Service {
   name: string;
@@ -132,7 +149,7 @@ const SERVICES: Service[] = [
   {
     name: "ephemeral-validator",
     script: "ephemeralValidator.js",
-    args: ["--listen", ER_LISTEN, ...ER_REMOTES.flatMap((remote) => ["--remotes", remote])],
+    args: ["--listen", ER_LISTEN],
     healthPort: ER_PORT,
     tag: "er",
     color: "\x1b[32m", // green
@@ -412,13 +429,13 @@ function startService(svc: Service): ChildProcess {
   return child;
 }
 
-async function setupLocalValidator(): Promise<void> {
+async function setupLocalValidator(chainsync: NodeJS.ProcessEnv): Promise<void> {
   const bin = findNativeBinary("magicblock");
   const dir = await mkdtemp(path.join(tmpdir(), "mb-stack-"));
-  const env = { ...process.env };
-  // Match the leader's explicit CLI overrides without changing its identity overrides.
+  const env = { ...process.env, ...chainsync };
+  // Match the leader's explicit listen flag without changing its identity overrides.
   for (const key of Object.keys(env)) {
-    if (["MBV_REMOTES", "MBV_APERTURE__LISTEN"].includes(key.toUpperCase())) {
+    if (key.toUpperCase() === "MBV_APERTURE__LISTEN") {
       delete env[key];
     }
   }
@@ -426,7 +443,7 @@ async function setupLocalValidator(): Promise<void> {
     const config = path.join(dir, "leader.toml");
     await writeFile(
       config,
-      `remotes = ${JSON.stringify(ER_REMOTES)}\n[aperture]\nlisten = ${JSON.stringify(ER_LISTEN)}\n`,
+      `[aperture]\nlisten = ${JSON.stringify(ER_LISTEN)}\n`,
     );
     if (shuttingDown) return;
     const child = spawn(bin, ["setup-validator", "--config", config], {
@@ -454,8 +471,8 @@ async function setupLocalValidator(): Promise<void> {
 function printSummary(): void {
   console.log("");
   console.log(color("MagicBlock stack is ready.", `${BOLD}`));
-  if (EXTERNAL_REMOTES) {
-    console.log(`${color("Base chain:", CYAN)}             ${EXTERNAL_REMOTES}`);
+  if (EXTERNAL_BASE) {
+    console.log(`${color("Base chain:", CYAN)}             ${EXTERNAL_REMOTES ?? process.env.MBV_CHAINSYNC__HTTP}`);
   }
   if (WITH_CRANKER) {
     console.log(
@@ -470,13 +487,22 @@ async function main(): Promise<void> {
   process.on("SIGINT", () => shutdown(0));
   process.on("SIGTERM", () => shutdown(0));
 
+  const chainsync = chainSyncEnv();
+  const baseRemotes = EXTERNAL_BASE
+    ? [
+        ...JSON.parse(chainsync.MBV_CHAINSYNC__HTTP),
+        ...JSON.parse(chainsync.MBV_CHAINSYNC__WEBSOCKET).map(
+          (provider: { url: string }) => provider.url,
+        ),
+      ].join(",")
+    : undefined;
   const vrfServices: Service[] = vrfServiceConfigs(
     enableVrf,
     enableErVrf,
     HOST,
     BASE_PORT,
     ER_PORT,
-    EXTERNAL_REMOTES,
+    baseRemotes,
   ).map((service) => ({
     ...service,
     script: "vrfOracle.js",
@@ -487,10 +513,25 @@ async function main(): Promise<void> {
   // skip it so we don't boot an idle validator.
   const coreServices = SERVICES.filter((s) => {
     if (s.script === "mbTestValidator.js")
-      return !EXTERNAL_REMOTES;
+      return !EXTERNAL_BASE;
     if (s.script === "hydraCranker.js") return WITH_CRANKER;
     return true;
   });
+  const er = coreServices.find((service) => service.script === "ephemeralValidator.js")!;
+  er.extraEnv = { ...er.extraEnv, ...chainsync };
+  const base = coreServices.find((service) => service.script === "mbTestValidator.js");
+  let pluginDir: string | undefined;
+  if (base) {
+    const libpath = process.env.MB_STACK_GEYSER_PLUGIN;
+    if (!libpath || !fs.existsSync(libpath)) {
+      throw new Error("Local base requires MB_STACK_GEYSER_PLUGIN pointing to an Agave 4.2.2 Yellowstone plugin");
+    }
+    pluginDir = fs.mkdtempSync(path.join(tmpdir(), "mb-stack-"));
+    const config = path.join(pluginDir, "geyser.json");
+    fs.writeFileSync(config, JSON.stringify({ libpath: path.resolve(libpath), grpc: { listen: [{ address: `${HOST}:${BASE_PORT + 2}` }] } }));
+    base.args.push("--geyser-plugin-config", config);
+    process.on("exit", () => fs.rmSync(pluginDir!, { recursive: true, force: true }));
+  }
   const services = [
     ...coreServices.slice(0, -1),
     ...vrfServices,
@@ -498,8 +539,8 @@ async function main(): Promise<void> {
   ];
 
   for (const svc of services) {
-    if (svc.script === "ephemeralValidator.js" && !EXTERNAL_REMOTES) {
-      await setupLocalValidator();
+    if (svc.script === "ephemeralValidator.js" && !EXTERNAL_BASE) {
+      await setupLocalValidator(chainsync);
       if (shuttingDown) return;
     }
     startService(svc);

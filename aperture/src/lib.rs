@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 use account::Accounts;
-use chainlink::ProdChainlink;
+use chainsync::ChainSync;
 use engine::Engine;
 use nucleus::shutdown::{ShutdownHandle, ShutdownReason};
 use requests::http::RpcHandlers;
@@ -35,7 +35,7 @@ impl Aperture {
     pub async fn bind(
         config: &ApertureConfig,
         engine: Engine,
-        chainlink: Arc<ProdChainlink>,
+        chainsync: Arc<ChainSync>,
         blocktime: Duration,
     ) -> ApertureResult<Self> {
         let cancel = CancellationToken::new();
@@ -63,7 +63,7 @@ impl Aperture {
         let ws_addr = ws.local_addr()?;
 
         let websocket = WebsocketServer::new(ws, engine.clone(), cancel.clone());
-        let accounts = Accounts::new(engine.clone(), chainlink);
+        let accounts = Accounts::new(engine.clone(), chainsync);
         let handlers = RpcHandlers::new(engine.clone(), accounts, blocktime);
         let http = HttpServer::new(http, handlers.clone(), cancel.clone());
         let yellowstone = match config.yellowstone_listen {

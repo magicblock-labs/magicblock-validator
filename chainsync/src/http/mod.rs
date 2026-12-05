@@ -29,6 +29,8 @@ pub enum Error {
     Request(#[from] reqwest::Error),
     #[error("{0} timed out")]
     Timeout(&'static str),
+    #[error("response context slot {slot} is below the required slot {min_context_slot}")]
+    StaleContext { slot: u64, min_context_slot: u64 },
     #[error("invalid provider message: {0}")]
     Protocol(&'static str),
     #[error(transparent)]
@@ -51,7 +53,7 @@ impl Error {
             Self::Request(error) if error.is_timeout() => Outcome::Timeout,
             Self::Status(status) if status.as_u16() == 408 => Outcome::Timeout,
             Self::Status(status) if status.as_u16() == 429 => Outcome::RateLimited,
-            Self::Rpc(RpcError { code: -32016, .. }) => Outcome::Behind,
+            Self::StaleContext { .. } | Self::Rpc(RpcError { code: -32016, .. }) => Outcome::Behind,
             Self::Rpc(RpcError { code: -32005, .. }) => Outcome::Unavailable,
             Self::Status(status) if status.is_server_error() => Outcome::Unavailable,
             Self::Request(error) if !error.is_builder() && !error.is_decode() => {

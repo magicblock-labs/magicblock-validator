@@ -1,4 +1,3 @@
-use ::metrics::metrics::AccountFetchEntrypoint;
 use solana_account::{AccountSharedData, ReadableAccount};
 use solana_account_decoder::parse_token::{is_known_spl_token_id, token_amount_to_ui_amount_v3};
 use solana_pubkey::Pubkey;
@@ -19,7 +18,7 @@ impl RpcHandlers {
     pub(crate) async fn get_token_account_balance(
         &self,
         request: &JsonRequest,
-        claims: &mut u64,
+        fetches: &mut u64,
     ) -> HandlerResult {
         let pubkey: Pubkey = request.required::<Serde32Bytes>(0)?.into();
         let reader = |account: &AccountSharedData| {
@@ -34,15 +33,7 @@ impl RpcHandlers {
             Ok((*account.owner(), token.base.mint, token.base.amount))
         };
 
-        let token_account = self
-            .accounts
-            .read(
-                &pubkey,
-                AccountFetchEntrypoint::RpcGetAccount,
-                claims,
-                reader,
-            )
-            .await;
+        let token_account = self.accounts.read(&pubkey, fetches, reader).await;
         let (token_owner, mint, amount) =
             token_account.ok_or_else(|| RpcError::invalid_params("token account not found"))??;
         let token_mint = TokenMint::new(token_owner, mint);
@@ -59,7 +50,7 @@ impl RpcHandlers {
                 };
 
                 self.accounts
-                    .read(&mint, AccountFetchEntrypoint::RpcGetAccount, claims, reader)
+                    .read(&mint, fetches, reader)
                     .await
                     .ok_or_else(|| RpcError::invalid_params("mint account not found"))??
             }

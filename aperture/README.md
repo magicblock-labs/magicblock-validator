@@ -4,7 +4,7 @@ Serves the leader's Solana-style HTTP RPC, WebSocket subscriptions, and optional
 Applications use Aperture to submit transactions, read accounts and history,
 and follow live updates.
 
-It works with [Chainlink](../chainlink/README.md) to load accounts and
+It works with [ChainSync](../chainsync/README.md) to load accounts and
 Engine to execute transactions. Verifiers do not run this service.
 
 Bind the configured listeners with `Aperture::bind`; the consuming `run` owns
