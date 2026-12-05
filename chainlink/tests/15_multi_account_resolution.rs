@@ -147,6 +147,7 @@ async fn resolves_mixed_dlp_records_across_rpc_batch_boundary() {
                 rent_reserve_lamports: lamports,
                 last_commit_seq: i as u32,
                 undelegation_requester: 0,
+                resize_args: None,
             };
             ctx.rpc_client.add_account(
                 state_key,
