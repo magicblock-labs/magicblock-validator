@@ -1,11 +1,7 @@
 use std::sync::{Arc, atomic::AtomicU64};
 
 use aperture::Aperture;
-use chainlink::{
-    ProdChainlink,
-    errors::ChainlinkError,
-    remote_account_provider::{Endpoints, config::RemoteAccountProviderConfig},
-};
+use chainsync::ChainSync;
 use committor::{CommittorConfig, CommittorService, ComputeBudgetConfig, DEFAULT_ACTIONS_TIMEOUT};
 use config::LeaderParams;
 use engine::Engine;
@@ -16,10 +12,7 @@ use nucleus::{
 };
 use replicator::ReplicationDispatcher;
 use runtime::keeper_builder;
-use services::{
-    actions_callback_service::ActionsCallbackService,
-    undelegation_request_service::UndelegationRequestService,
-};
+use services::actions_callback_service::ActionsCallbackService;
 use solana_commitment_config::CommitmentConfig;
 use solana_program::{rent::Rent, sysvar};
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
@@ -82,17 +75,9 @@ impl Leader {
 
         let shared_chain_slot = Arc::<AtomicU64>::default();
 
-        let chainlink =
-            Arc::new(Self::init_chainlink(config, engine, shared_chain_slot.clone()).await?);
-        let chain_sync = chainlink.clone();
-        shutdown.spawn_async(Service::ChainSyncWorker, |stop| async move {
-            stop.signalled().await;
-            chain_sync.shutdown().await;
-            ShutdownReason::Signalled
-        });
-        timer.record("Chainlink initialized");
+        let chainsync = ChainSync::new(engine.clone(), config.chainsync.clone(), shutdown)?;
 
-        let committor = Self::init_committor(config, engine, chainlink.clone(), shared_chain_slot);
+        let committor = Self::init_committor(config, engine, shared_chain_slot);
         timer.record("Committor service initialized");
 
         let metrics = MetricsService::bind(config.metrics.address.0)
@@ -100,15 +85,10 @@ impl Leader {
             .map_err(ApiError::FailedToStartMetricsService)?;
         timer.record("Metrics service bound");
 
-        let undelegation_request_service = UndelegationRequestService::new(
-            chainlink.clone(),
-            engine.clone(),
-            config.chainlink.undelegation_request_poll_interval,
-        );
         let rpc = Aperture::bind(
             &config.aperture,
             engine.clone(),
-            chainlink,
+            chainsync,
             config.engine.blockstore.blocktime,
         )
         .await?;
@@ -127,10 +107,6 @@ impl Leader {
 
         let mut timer = EventTimer::new("startup");
         shutdown.spawn_async(Service::Rpc, |stop| rpc.run(stop));
-        shutdown.spawn_async(Service::UndelegationRequests, |stop| {
-            undelegation_request_service.run(stop)
-        });
-        timer.record("Undelegation request service started");
         shutdown.spawn_async(Service::IntentExecution, |stop| committor.run(stop));
         timer.record("Intent execution service started");
         shutdown.spawn_async(Service::TaskScheduler, |stop| task_scheduler.run(stop));
@@ -146,7 +122,6 @@ impl Leader {
     fn init_committor(
         config: &LeaderParams,
         engine: &Engine,
-        chainlink: Arc<ProdChainlink>,
         chain_slot: Arc<AtomicU64>,
     ) -> CommittorService {
         let er_rpc = Arc::new(RpcClient::new(config.aperture.listen.http()));
@@ -162,34 +137,8 @@ impl Leader {
             },
             chain_slot,
             engine.clone(),
-            chainlink,
             callbacks,
         )
-    }
-
-    #[instrument(skip_all)]
-    async fn init_chainlink(
-        config: &LeaderParams,
-        engine: &Engine,
-        chain_slot: Arc<AtomicU64>,
-    ) -> ApiResult<ProdChainlink> {
-        let endpoints =
-            Endpoints::try_from(config.remotes.as_slice()).map_err(ChainlinkError::from)?;
-
-        let provider_config = RemoteAccountProviderConfig::default()
-            .with_resubscription_delay(config.chainlink.resubscription_delay)
-            .map_err(ChainlinkError::from)?
-            .with_grpc(config.grpc.clone());
-        ProdChainlink::try_new_from_endpoints(
-            &endpoints,
-            CommitmentConfig::confirmed(),
-            engine.clone(),
-            provider_config,
-            &config.chainlink,
-            chain_slot,
-        )
-        .await
-        .map_err(ApiError::from)
     }
 
     // -----------------

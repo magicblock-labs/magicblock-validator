@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 use account::Accounts;
-use chainlink::ProdChainlink;
+use chainsync::ChainSync;
 use engine::Engine;
 use nucleus::shutdown::{ShutdownHandle, ShutdownReason};
 use requests::http::RpcHandlers;
@@ -36,7 +36,7 @@ impl Aperture {
     pub async fn bind(
         config: &ApertureConfig,
         engine: Engine,
-        chainlink: Arc<ProdChainlink>,
+        chainsync: Arc<ChainSync>,
         blocktime: Duration,
     ) -> ApertureResult<Self> {
         let cancel = CancellationToken::new();
@@ -67,7 +67,7 @@ impl Aperture {
         // Initialize HTTP and Websocket servers before starting any background
         // delivery tasks, so a bind failure cannot leak engine subscriptions.
         let websocket = WebsocketServer::new(ws, engine.clone(), cancel.clone());
-        let accounts = Accounts::new(engine.clone(), chainlink);
+        let accounts = Accounts::new(engine.clone(), chainsync);
         let handlers = RpcHandlers::new(engine.clone(), accounts, blocktime);
         let http = HttpServer::new(http, handlers.clone(), cancel.clone());
         let geyser = GeyserPluginManager::load(&config.geyser_plugins).prepare(&engine).await?;

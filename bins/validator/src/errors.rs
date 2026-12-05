@@ -1,7 +1,7 @@
 use std::io;
 
 use aperture::ApertureError;
-use chainlink::errors::ChainlinkError;
+use chainsync::Error as ChainSyncError;
 use engine::EngineError;
 use replicator::ReplicationError;
 use runtime::Error as RuntimeError;
@@ -28,8 +28,8 @@ pub(crate) enum ApiError {
     #[error("Runtime image error: {0}")]
     Runtime(#[from] RuntimeError),
 
-    #[error("Chainlink error: {0}")]
-    ChainlinkError(Box<ChainlinkError>),
+    #[error("ChainSync error: {0}")]
+    ChainSyncError(Box<ChainSyncError>),
 
     #[error("Failed to sync rent sysvar from base chain: {0}")]
     FailedToSyncBaseChainRent(String),
@@ -44,9 +44,9 @@ pub(crate) enum ApiError {
     FailedToSanitizeTransaction(#[from] TransactionError),
 }
 
-impl From<ChainlinkError> for ApiError {
-    fn from(e: ChainlinkError) -> Self {
-        Self::ChainlinkError(Box::new(e))
+impl From<ChainSyncError> for ApiError {
+    fn from(e: ChainSyncError) -> Self {
+        Self::ChainSyncError(Box::new(e))
     }
 }
 
