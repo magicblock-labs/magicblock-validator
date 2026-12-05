@@ -2,8 +2,8 @@
 use crate::http::Outcome;
 use crate::websocket::Error as WebSocketError;
 use nucleus::metrics::{
-    IntCounterVec, MetricOperation, MetricSpec, OperationCounters, OperationTimer, counter_vec,
-    with_metrics,
+    IntCounterVec, IntGaugeVec, MetricOperation, MetricSpec, OperationCounters, OperationTimer,
+    counter_vec, gauge_value, gauge_vec, with_metrics,
 };
 use std::sync::OnceLock;
 static METRICS: OnceLock<Metrics> = OnceLock::new();
@@ -41,6 +41,7 @@ struct Metrics {
     http: IntCounterVec,
     transport: IntCounterVec,
     ws_subscription_rejections: IntCounterVec,
+    grpc_clock_slot: IntGaugeVec,
 }
 pub(crate) fn init() {
     METRICS.get_or_init(|| Metrics {
@@ -53,7 +54,10 @@ pub(crate) fn init() {
             &["outcome"],
         ),
         transport: counter_vec(
-            spec("chainsync_transport_failures", "WebSocket attempt failures"),
+            spec(
+                "chainsync_transport_failures",
+                "WS attempt and gRPC outer-session failures",
+            ),
             &["transport"],
         ),
         ws_subscription_rejections: counter_vec(
@@ -62,6 +66,13 @@ pub(crate) fn init() {
                 "WebSocket subscription admission rejections",
             ),
             &["reason"],
+        ),
+        grpc_clock_slot: gauge_vec(
+            spec(
+                "chainsync_grpc_clock_slot",
+                "Last confirmed Clock slot received per configured gRPC stream",
+            ),
+            &["stream"],
         ),
     });
 }
@@ -74,7 +85,8 @@ pub(crate) fn time(op: Op) -> OperationTimer<'static> {
     op.time(METRICS.get().map(|metrics| &metrics.durations))
 }
 
-/// Counts one failed WebSocket attempt.
+/// Counts one failed WS attempt or gRPC outer session by transport.
+/// Yellowstone's internal reconnects do not enter this boundary.
 pub(crate) fn transport(transport: Transport) {
     with_metrics(&METRICS, |metrics| {
         metrics.transport.with_label_values(&[transport.label()]).inc();
@@ -90,6 +102,16 @@ pub(crate) fn ws_subscription_rejected(error: &WebSocketError) {
     };
     with_metrics(&METRICS, |metrics| {
         metrics.ws_subscription_rejections.with_label_values(&[reason]).inc();
+    });
+}
+
+/// Records the received slot, which can move backward during replay.
+pub(crate) fn grpc_clock_slot(stream: usize, slot: u64) {
+    with_metrics(&METRICS, |metrics| {
+        metrics
+            .grpc_clock_slot
+            .with_label_values(&[&stream.to_string()])
+            .set(gauge_value(slot));
     });
 }
 
