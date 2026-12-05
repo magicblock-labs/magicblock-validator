@@ -1,5 +1,6 @@
 //! Process-wide snapshot and transport metrics.
 use crate::http::Outcome;
+use crate::websocket::Error as WebSocketError;
 use nucleus::metrics::{
     IntCounterVec, MetricOperation, MetricSpec, OperationCounters, OperationTimer, counter_vec,
     with_metrics,
@@ -19,9 +20,27 @@ impl MetricOperation for Op {
         }
     }
 }
+/// Subscription source and transport-failure label shared by the workers.
+#[derive(Clone, Copy)]
+pub(crate) enum Transport {
+    WebSocket,
+    Grpc,
+}
+
+impl Transport {
+    fn label(self) -> &'static str {
+        match self {
+            Self::WebSocket => "ws",
+            Self::Grpc => "grpc",
+        }
+    }
+}
+
 struct Metrics {
     durations: OperationCounters,
     http: IntCounterVec,
+    transport: IntCounterVec,
+    ws_subscription_rejections: IntCounterVec,
 }
 pub(crate) fn init() {
     METRICS.get_or_init(|| Metrics {
@@ -33,6 +52,17 @@ pub(crate) fn init() {
             spec("chainsync_http_attempts", "HTTP attempt results"),
             &["outcome"],
         ),
+        transport: counter_vec(
+            spec("chainsync_transport_failures", "WebSocket attempt failures"),
+            &["transport"],
+        ),
+        ws_subscription_rejections: counter_vec(
+            spec(
+                "chainsync_ws_subscription_rejections",
+                "WebSocket subscription admission rejections",
+            ),
+            &["reason"],
+        ),
     });
 }
 fn spec(name: &'static str, help: &'static str) -> MetricSpec {
@@ -42,6 +72,25 @@ fn spec(name: &'static str, help: &'static str) -> MetricSpec {
 /// Records elapsed microseconds on drop; a no-op before initialization.
 pub(crate) fn time(op: Op) -> OperationTimer<'static> {
     op.time(METRICS.get().map(|metrics| &metrics.durations))
+}
+
+/// Counts one failed WebSocket attempt.
+pub(crate) fn transport(transport: Transport) {
+    with_metrics(&METRICS, |metrics| {
+        metrics.transport.with_label_values(&[transport.label()]).inc();
+    });
+}
+
+pub(crate) fn ws_subscription_rejected(error: &WebSocketError) {
+    let reason = match error {
+        WebSocketError::Capacity => "capacity",
+        WebSocketError::Unavailable => "unavailable",
+        WebSocketError::RouteBusy => "route_busy",
+        _ => return,
+    };
+    with_metrics(&METRICS, |metrics| {
+        metrics.ws_subscription_rejections.with_label_values(&[reason]).inc();
+    });
 }
 
 /// Counts a completed HTTP attempt using the retry policy's error categories.
