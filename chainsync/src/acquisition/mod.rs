@@ -17,6 +17,7 @@ use self::{plan::FetchPlan, resolve::prepare_programs};
 use crate::{
     AccountSubscription, ChainSync, ChainSyncAccount, Error, Result, SyncTarget,
     delegation::Delegation,
+    http::BatchKind,
     metrics::{self, Op},
     websocket::{Reference, Retention},
 };
@@ -37,6 +38,8 @@ pub(super) struct Acquisition<'engine> {
     floor: Option<u64>,
     /// HTTP entries fetched, including companions, nulls, and repeated primary fetches.
     count: u64,
+    /// Primary passes entered across dependency waves, including passes that fail.
+    rounds: usize,
 }
 
 /// Results accumulated across all batches and companion retries in one dependency wave.
@@ -61,15 +64,19 @@ impl<'engine> Acquisition<'engine> {
             release_on_activation: AHashSet::new(),
             floor,
             count: 0,
+            rounds: 0,
         }
     }
 
     /// Releases unfinished references on failure without retiring completed mirrors.
-    pub(super) async fn run(mut self, targets: Vec<SyncTarget<'engine>>) -> Result<u64> {
+    pub(super) async fn run(mut self, targets: Vec<SyncTarget<'engine>>) -> (Result<u64>, usize) {
+        if targets.is_empty() {
+            return (Ok(0), 0);
+        }
         let _timer = metrics::time(Op::Acquisition);
         let result = self.acquire_waves(targets).await;
         self.sync.unsubscribe(self.failure_cleanup).await;
-        result.map(|()| self.count)
+        (result.map(|()| self.count), self.rounds)
     }
 
     /// Acquires dependency waves in discovery order, then finalizes delegations deepest first.
@@ -119,6 +126,7 @@ impl<'engine> Acquisition<'engine> {
     ) -> Result<Vec<Delegation>> {
         let mut wave = Wave::default();
         while !targets.is_empty() {
+            self.rounds += 1;
             let mut inputs = targets.into_iter().peekable();
             while inputs.peek().is_some() {
                 self.fetch_batch(FetchPlan::next(&mut inputs), &mut wave).await?;
@@ -143,7 +151,7 @@ impl<'engine> Acquisition<'engine> {
     ) -> Result<()> {
         let sync = self.sync;
         self.failure_cleanup.extend(sync.subscribe(&plan.subscriptions).await?);
-        let mut fetched = sync.fetcher.fetch(&plan.keys, self.floor).await?;
+        let mut fetched = sync.fetcher.fetch(BatchKind::Primary, &plan.keys, self.floor).await?;
         self.count += plan.keys.len() as u64;
         let prune = prepare_programs(&plan, &mut fetched, &sync.engine.rent())?;
         let projected =

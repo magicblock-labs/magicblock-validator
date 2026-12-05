@@ -17,7 +17,6 @@ chainsync = { workspace = true }
 committor = { workspace = true }
 config = { workspace = true }
 mbv-core = { workspace = true }
-metrics = { workspace = true }
 program = { workspace = true }
 runtime = { workspace = true }
 services = { workspace = true }

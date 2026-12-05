@@ -1102,3 +1102,5 @@ mod tests {
         assert_eq!(sends.load(Ordering::Relaxed), 1);
     }
 }
+
+mod metrics;

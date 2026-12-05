@@ -10,6 +10,8 @@ use yellowstone_grpc_proto::prelude::{
     Message, SubscribeUpdateTransactionInfo, TransactionStatusMeta,
 };
 
+use crate::metrics;
+
 type UndelegatedAccounts = SmallVec<[UndelegatedAccount; 1]>;
 
 /// Finds distinct undelegated accounts in a successful transaction and its CPIs.
@@ -32,7 +34,7 @@ pub(super) fn undelegated_accounts(
 }
 
 /// Temporary compatibility with the committor's v0 ALT fallback. Remove this path
-/// when that fallback is retired.
+/// and its counter when that fallback is retired.
 fn decode_alt_undelegations(
     message: &Message,
     meta: &TransactionStatusMeta,
@@ -54,7 +56,11 @@ fn decode_alt_undelegations(
         meta.loaded_writable_addresses.as_slice(),
         meta.loaded_readonly_addresses.as_slice(),
     ];
-    decode_undelegations(message, meta, authority, &segments)
+    let accounts = decode_undelegations(message, meta, authority, &segments)?;
+    if !accounts.is_empty() {
+        metrics::alt_undelegation_transaction();
+    }
+    Ok(accounts)
 }
 
 /// Decodes undelegations and attaches projection identity using execution-order key segments.

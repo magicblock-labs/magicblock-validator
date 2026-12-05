@@ -17,7 +17,8 @@ hyper-util = { workspace = true, features = ["http1", "http2", "server"] }
 # runtime
 futures = { workspace = true }
 libloading = { workspace = true }
-tokio = { workspace = true }
+num_cpus = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-util = { workspace = true, features = ["rt"] }
 
 # magicblock
@@ -27,8 +28,8 @@ ledger = { workspace = true }
 chainsync = { workspace = true }
 config = { workspace = true }
 mbv-core = { workspace = true }
-metrics = { workspace = true }
-nucleus = { workspace = true, features = ["runtime"] }
+prometheus = { workspace = true }
+nucleus = { workspace = true, features = ["metrics", "runtime"] }
 
 # solana
 agave-geyser-plugin-interface = { workspace = true }
