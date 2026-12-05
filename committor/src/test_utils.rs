@@ -13,6 +13,7 @@ use crate::shared::account_state::{
 #[derive(Default)]
 pub(crate) struct MockInfoProvider {
     pub delegation_info: HashMap<Pubkey, (UndelegationRequester, Pubkey)>,
+    pub delegation_versions: HashMap<Pubkey, DelegationVersion>,
     /// `None` allows a lookup that intentionally returns no account.
     pub base_accounts: HashMap<Pubkey, Option<Account>>,
 }
@@ -36,7 +37,11 @@ impl TaskInfoProvider for MockInfoProvider {
                     *pubkey,
                     DelegationInfo {
                         undelegation_requester,
-                        version: DelegationVersion::Legacy,
+                        version: self
+                            .delegation_versions
+                            .get(pubkey)
+                            .copied()
+                            .unwrap_or(DelegationVersion::Legacy),
                         rent_payer,
                     },
                 )
@@ -54,8 +59,8 @@ impl TaskInfoProvider for MockInfoProvider {
             .filter_map(|pubkey| {
                 self.base_accounts
                     .get(pubkey)
-                    .expect("unexpected base-account request")
-                    .clone()
+                    .cloned()
+                    .flatten()
                     .map(|account| (*pubkey, account))
             })
             .collect())

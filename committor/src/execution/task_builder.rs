@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use delegation_program_interface::UndelegationRequester;
+use delegation_program_interface::{self as dpi, UndelegationRequester};
 use mbv_core::intent::{CommitAndUndelegate, CommitType, UndelegateType, types::CommittedAccount};
 use program::magic_scheduled_base_intent::ScheduledIntentBundle;
 use solana_account::Account;
@@ -8,10 +8,11 @@ use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 
 use crate::shared::{
-    account_state::{DelegationInfo, TaskInfoProvider, TaskInfoProviderError},
+    account_state::{DelegationInfo, DelegationVersion, TaskInfoProvider, TaskInfoProviderError},
     tasks::{
-        Task, UndelegateTask,
-        utils::{COMMIT_STATE_SIZE_THRESHOLD, create_action_tasks, create_commit_finalize_task},
+        Task, UndelegateTask, checked_v2_commit_seq,
+        commit_delivery::CommitDelivery,
+        utils::{create_action_tasks, create_commit_finalize_task},
     },
 };
 
@@ -57,24 +58,31 @@ impl TaskBuilder {
             .iter()
             .map(|account| (account.pubkey, account.remote_slot))
             .collect::<Vec<_>>();
-        let diffable_pubkeys = all_committed_accounts
-            .iter()
-            .filter(|account| account.account.data.len() > COMMIT_STATE_SIZE_THRESHOLD)
-            .map(|account| account.pubkey)
-            .collect::<Vec<_>>();
+        // V2 account growth needs the exact current base-layer length even
+        // when the new state is small or will be sent without a diff.
+        let base_pubkeys =
+            all_committed_accounts.iter().map(|account| account.pubkey).collect::<Vec<_>>();
         let (base_accounts, delegation_info) = tokio::join!(
-            task_info_provider.get_base_accounts(&diffable_pubkeys, min_context_slot),
+            task_info_provider.get_base_accounts(&base_pubkeys, min_context_slot),
             task_info_provider.fetch_delegation_info(&committed_accounts, min_context_slot)
         );
-        let base_accounts = base_accounts.unwrap_or_else(|err| {
-            tracing::warn!(intent_id = intent_bundle.intent_id, error = ?err, "Failed to fetch base accounts, falling back to full-state CommitFinalize");
-            Default::default()
-        });
+        let delegation_info = delegation_info.map_err(TaskBuilderError::CommitTasksBuildError)?;
+        let base_accounts = match base_accounts {
+            Ok(accounts) => accounts,
+            Err(err)
+                if delegation_info
+                    .values()
+                    .any(|info| matches!(info.version, DelegationVersion::V2 { .. })) =>
+            {
+                return Err(TaskBuilderError::CommitTasksBuildError(err));
+            }
+            Err(err) => {
+                tracing::warn!(intent_id = intent_bundle.intent_id, error = ?err, "Failed to fetch base accounts, falling back to full-state CommitFinalize");
+                Default::default()
+            }
+        };
 
-        Ok(CommitInputs {
-            base_accounts,
-            delegation_info: delegation_info.map_err(TaskBuilderError::CommitTasksBuildError)?,
-        })
+        Ok(CommitInputs { base_accounts, delegation_info })
     }
 
     /// Builds commits and actions that can run before the follow-up transaction.
@@ -143,17 +151,30 @@ impl TaskBuilder {
         intent_bundle: &ScheduledIntentBundle,
     ) -> TaskBuilderResult<Vec<Task>> {
         // Helper to create an undelegate task
-        fn undelegate_task(account: &CommittedAccount, metadata: &DelegationInfo) -> Task {
-            UndelegateTask {
+        fn undelegate_task(
+            account: &CommittedAccount,
+            metadata: &DelegationInfo,
+        ) -> TaskBuilderResult<Task> {
+            let state_buffer_commit_seq = match metadata.version {
+                DelegationVersion::V2 { .. }
+                    if account.account.data.len()
+                        > dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE =>
+                {
+                    Some(checked_v2_commit_seq(account.commit_id)?)
+                }
+                _ => None,
+            };
+            Ok(UndelegateTask {
                 version: metadata.version,
                 delegated_account: account.pubkey,
                 owner_program: account.account.owner,
                 rent_reimbursement: metadata.rent_payer,
                 settlement_lamports: account.account.lamports,
+                state_buffer_commit_seq,
                 include_undelegation_request: metadata.undelegation_requester
                     == UndelegationRequester::OwnerProgram,
             }
-            .into()
+            .into())
         }
 
         // Helper to process commit types
@@ -178,7 +199,7 @@ impl TaskBuilder {
                 .iter()
                 .map(|account| {
                     let metadata = delegation_info_for_pubkey(account.pubkey, delegation_info)?;
-                    Ok(undelegate_task(account, metadata))
+                    undelegate_task(account, metadata)
                 })
                 .collect::<TaskBuilderResult<Vec<_>>>()?;
 
@@ -234,6 +255,14 @@ fn build_commit_tasks(
         let mut task =
             create_commit_finalize_task(nonce, allow_undelegation, account.clone(), base);
         task.version = metadata.version;
+        if allow_undelegation
+            && matches!(metadata.version, DelegationVersion::V2 { .. })
+            && account.account.data.len() > dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE
+        {
+            // Large undelegation reuses this finalized full-state buffer as
+            // the owner callback source, so a diff buffer is not sufficient.
+            task.delivery = CommitDelivery::StateInBuffer;
+        }
         tasks.extend(task.resize_tasks()?);
         tasks.push(task.into());
     }

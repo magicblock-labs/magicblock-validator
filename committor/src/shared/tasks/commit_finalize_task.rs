@@ -39,8 +39,7 @@ pub struct CommitFinalizeTask {
 pub struct ResizeDelegatedAccountTask {
     pub(crate) cluster: Pubkey,
     pub(crate) delegated_account: Pubkey,
-    pub(crate) commit_seq: u32,
-    pub(crate) target_data_len: u32,
+    pub(crate) args: Option<dpi::ResizeDelegatedAccountArgs>,
 }
 
 impl CommitFinalizeTask {
@@ -50,19 +49,20 @@ impl CommitFinalizeTask {
         };
         let target_data_len = u32::try_from(self.committed_account.account.data.len())
             .map_err(|_| DataLayoutError::InvalidDataLength)?;
+        let current_data_len = self.current_data_len.ok_or(DataLayoutError::InvalidDataLength)?;
         let step_count = dpi::instruction_builder::resize_delegated_account_step_count(
-            self.current_data_len.unwrap_or_default(),
+            current_data_len,
             target_data_len as usize,
         );
         let commit_seq = checked_v2_commit_seq(self.commit_id)?;
 
         Ok((0..step_count)
-            .map(|_| {
+            .map(|index| {
                 ResizeDelegatedAccountTask {
                     cluster,
                     delegated_account: self.committed_account.pubkey,
-                    commit_seq,
-                    target_data_len,
+                    args: (index == 0)
+                        .then_some(dpi::ResizeDelegatedAccountArgs { commit_seq, target_data_len }),
                 }
                 .into()
             })
@@ -247,10 +247,7 @@ impl ResizeDelegatedAccountTask {
             *validator,
             self.cluster,
             self.delegated_account,
-            dpi::ResizeDelegatedAccountArgs {
-                commit_seq: self.commit_seq,
-                target_data_len: self.target_data_len,
-            },
+            self.args.clone(),
         )
     }
 }
@@ -292,7 +289,22 @@ mod tests {
             delivery: CommitDelivery::StateInArgs,
         };
 
-        assert_eq!(task.resize_tasks().unwrap().len(), 3);
+        let tasks = task.resize_tasks().unwrap();
+        assert_eq!(tasks.len(), 3);
+        let Task::ResizeDelegatedAccount(first) = &tasks[0] else {
+            panic!("expected resize task");
+        };
+        assert_eq!(
+            first.args,
+            Some(dpi::ResizeDelegatedAccountArgs {
+                commit_seq: 1,
+                target_data_len: 20_481,
+            })
+        );
+        assert!(tasks[1..].iter().all(|task| matches!(
+            task,
+            Task::ResizeDelegatedAccount(task) if task.args.is_none()
+        )));
 
         task.current_data_len = Some(10_241);
         assert_eq!(task.resize_tasks().unwrap().len(), 1);
