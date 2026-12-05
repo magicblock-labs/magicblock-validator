@@ -400,7 +400,7 @@ impl Registry {
             }
             Notice::Dropped { connection, error } => {
                 let provider = self.config.0[connection.provider].url.host_str();
-                metrics::transport(Transport::WebSocket);
+                metrics::transport_failed(Transport::WebSocket);
                 let socket = &mut self.sockets[connection.index];
                 self.occupied -= socket.accounts.len();
                 let delay =

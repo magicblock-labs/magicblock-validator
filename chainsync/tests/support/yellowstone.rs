@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use engine::testkit::TestEngine;
+use mbv_core::token_programs::EATA_PROGRAM_ID;
 use nucleus::testkit::V42_ID;
 use serde_json::json;
 use solana_account::{AccountMode, AccountSharedData, ReadableAccount};
@@ -164,35 +165,56 @@ impl Server {
     }
 
     /// Successful outer and CPI releases from one authority exercise decoding and deduplication.
-    pub(crate) fn undelegated(&self, slot: u64, key: Pubkey, authority: Pubkey) {
-        use delegation_program_api::discriminator::DlpDiscriminator;
+    pub(crate) fn undelegated(
+        &self,
+        slot: u64,
+        key: Pubkey,
+        authority: Pubkey,
+        callback_seeds: Option<[Pubkey; 2]>,
+    ) {
+        use delegation_program_api::{
+            consts::EXTERNAL_UNDELEGATE_DISCRIMINATOR, discriminator::DlpDiscriminator,
+        };
         let release = CompiledInstruction {
             program_id_index: 0,
             accounts: vec![2, 1],
             data: DlpDiscriminator::Undelegate.to_vec(),
         };
+        let mut instructions = vec![InnerInstruction {
+            program_id_index: release.program_id_index,
+            accounts: release.accounts.clone(),
+            data: release.data.clone(),
+            ..Default::default()
+        }];
+        let mut account_keys = vec![
+            delegation_program_api::id().to_bytes().to_vec(),
+            key.to_bytes().to_vec(),
+            authority.to_bytes().to_vec(),
+        ];
+        if let Some(seeds) = callback_seeds {
+            let seeds: Vec<_> = seeds.iter().map(|seed| seed.as_ref().to_vec()).collect();
+            instructions.push(InnerInstruction {
+                program_id_index: account_keys.len() as u32,
+                accounts: vec![1],
+                data: [
+                    EXTERNAL_UNDELEGATE_DISCRIMINATOR.as_slice(),
+                    &borsh::to_vec(&seeds).unwrap(),
+                ]
+                .concat(),
+                ..Default::default()
+            });
+            account_keys.push(EATA_PROGRAM_ID.to_bytes().to_vec());
+        }
         let transaction = Transaction {
             message: Some(TransactionMessage {
-                account_keys: vec![
-                    delegation_program_api::id().to_bytes().to_vec(),
-                    key.to_bytes().to_vec(),
-                    authority.to_bytes().to_vec(),
-                ],
-                instructions: vec![release.clone()],
+                account_keys,
+                instructions: vec![release],
                 ..Default::default()
             }),
             ..Default::default()
         };
         let meta = TransactionStatusMeta {
-            inner_instructions: vec![InnerInstructions {
-                index: 0,
-                instructions: vec![InnerInstruction {
-                    program_id_index: release.program_id_index,
-                    accounts: release.accounts,
-                    data: release.data,
-                    ..Default::default()
-                }],
-            }],
+            inner_instructions: vec![InnerInstructions { index: 0, instructions }],
             ..Default::default()
         };
         self.broadcast(vec![Self::transaction(slot, transaction, meta)]);
