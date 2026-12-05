@@ -12,8 +12,8 @@ use crate::{
     AccountProperty, ChainSyncAccount, Error, Result, SyncTarget, ata,
     delegation::{self, Delegation},
     grpc::UndelegatedAccount,
-    http,
-    metrics::{self, Op},
+    http::{self, BatchKind},
+    metrics::{self, EnsureCaller, Op},
 };
 
 impl<'a> Operations<'a> {
@@ -60,7 +60,8 @@ impl<'a> Operations<'a> {
         let mut dependencies = BTreeMap::new();
         let prepared = self.sync.prepare_delegation(delegation, &mut dependencies).await?;
         self.sync
-            .ensure(
+            .ensure_for(
+                EnsureCaller::Lifecycle,
                 dependencies
                     .into_iter()
                     .map(|(pubkey, property)| ChainSyncAccount { pubkey, property }),
@@ -144,7 +145,7 @@ impl<'a> Operations<'a> {
             .collect();
         // Read the layout and backing in the same bank. A late notification
         // must not project a delegation that has since ended or changed hands.
-        let fetched = self.sync.fetcher.fetch(&keys, Some(slot)).await?;
+        let fetched = self.sync.fetcher.fetch(BatchKind::Lifecycle, &keys, Some(slot)).await?;
         if fetched.context_slot < slot {
             return Err(
                 http::Error::Protocol("ATA projection response predates delegation").into(),
@@ -246,7 +247,7 @@ impl<'a> Operations<'a> {
         if let Some(candidates) = resident {
             return Ok(candidates);
         }
-        let fetched = self.sync.fetcher.fetch(&[pubkey], Some(slot)).await?;
+        let fetched = self.sync.fetcher.fetch(BatchKind::Lifecycle, &[pubkey], Some(slot)).await?;
         let Some(account) = fetched.accounts.into_iter().next().flatten() else {
             return Ok(None);
         };
