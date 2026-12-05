@@ -33,8 +33,8 @@ runs:
       uses: actions/checkout@v5
       with:
         repository: magicblock-labs/redsuite
-        # Matching buffered-settlement lifecycle: magicblock-labs/redsuite#369.
-        ref: 5df29bf006d1d8ffc062e790f9d6931859ad546b
+        # Matching surplus-vault lifecycle: magicblock-labs/redsuite#380.
+        ref: 5f3ffa108c382675fd9327a349983a82ed48c426
         path: redsuite
         persist-credentials: false
 

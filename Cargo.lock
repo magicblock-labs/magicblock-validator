@@ -4037,7 +4037,7 @@ dependencies = [
 [[package]]
 name = "magicblock-delegation-program-interface"
 version = "0.1.0"
-source = "git+https://github.com/magicblock-labs/delegation-program.git?branch=snawaz%2Fcomplete-buffered-settlement#4f7f30056de590c8f46d887da9c7cd0ea6745621"
+source = "git+https://github.com/magicblock-labs/delegation-program.git?branch=snawaz%2Fhold-surplus-in-cluster-vault#80e788b04ffa6655a6968f21e9ada61538bb97af"
 dependencies = [
  "bincode",
  "borsh",
@@ -10197,7 +10197,7 @@ dependencies = [
 [[package]]
 name = "wheels"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/magicblock-labs/magicblock-wheels?branch=snawaz%2Ffast-key-require#62b9c8d14097ae47de20f6a1f0345905413807ed"
+source = "git+https://github.com/magicblock-labs/magicblock-wheels?branch=snawaz%2Ffast-key-require#9b1735002b6e8e4f9ada9b501abff33c63a641a3"
 dependencies = [
  "bytemuck",
  "pinocchio 0.10.2",
@@ -10209,7 +10209,7 @@ dependencies = [
 [[package]]
 name = "wheels-macros"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/magicblock-labs/magicblock-wheels?branch=snawaz%2Ffast-key-require#62b9c8d14097ae47de20f6a1f0345905413807ed"
+source = "git+https://github.com/magicblock-labs/magicblock-wheels?branch=snawaz%2Ffast-key-require#9b1735002b6e8e4f9ada9b501abff33c63a641a3"
 dependencies = [
  "proc-macro2",
  "quote",

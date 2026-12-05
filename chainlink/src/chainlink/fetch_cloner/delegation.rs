@@ -87,7 +87,7 @@ pub(super) async fn parse_v2_delegation_record<T: ChainRpcClient, U: ChainPubsub
     let (owner, delegation_slot, lamports, cluster_pubkey) = (
         *state.original_owner(),
         state.delegation_slot(),
-        state.lamports(),
+        state.delegated_lamports(),
         *state.delegation_cluster(),
     );
     if state.discriminator() != DelegationState::DISCRIMINATOR

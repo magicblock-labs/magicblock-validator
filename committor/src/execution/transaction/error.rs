@@ -144,13 +144,13 @@ impl TransactionExecutionError {
 
                 match (task, instruction_err) {
                     (
-                        Task::PrepareCommitFinalize(_),
+                        Task::ResizeDelegatedAccount(_),
                         InstructionError::Custom(NONCE_OUT_OF_ORDER),
                     ) => Ok(TransactionExecutionError::CommitIDError(
                         tx_err_helper(InstructionError::Custom(NONCE_OUT_OF_ORDER)),
                         signature,
                     )),
-                    (Task::PrepareCommitFinalize(_), err) => Err(tx_err_helper(err)),
+                    (Task::ResizeDelegatedAccount(_), err) => Err(tx_err_helper(err)),
                     (Task::CommitFinalize(_), instruction_err) => match instruction_err {
                         InstructionError::Custom(NONCE_OUT_OF_ORDER) => {
                             Ok(TransactionExecutionError::CommitIDError(
