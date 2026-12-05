@@ -10,7 +10,7 @@ use futures::{
     Stream, StreamExt,
     stream::{Fuse, FusedStream},
 };
-use metrics::metrics::YELLOWSTONE_ACTIVE_SUBSCRIPTIONS;
+use crate::metrics;
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{Instant, MissedTickBehavior, interval_at},
@@ -92,7 +92,7 @@ impl Geyser for Yellowstone {
             disconnected: self.disconnected.clone(),
             _permit: permit,
         };
-        YELLOWSTONE_ACTIVE_SUBSCRIPTIONS.inc();
+        metrics::yellowstone().active_subscriptions.inc();
         let (opened, id) = oneshot::channel();
         self.commands
             .send(Command::Open(client, opened))
@@ -285,7 +285,7 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        YELLOWSTONE_ACTIVE_SUBSCRIPTIONS.dec();
+        metrics::yellowstone().active_subscriptions.dec();
         self.updates.close();
         self.disconnected.notify_one();
     }

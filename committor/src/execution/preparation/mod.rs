@@ -1,5 +1,5 @@
+use crate::metrics;
 use async_trait::async_trait;
-use metrics::metrics;
 use solana_keypair::Keypair;
 use solana_message::VersionedMessage;
 
@@ -48,7 +48,7 @@ impl TransactionPreparator for Preparator {
         cleanup: &mut CleanupResources,
     ) -> PreparatorResult<VersionedMessage> {
         let uses_alts = tx_strategy.uses_alts();
-        metrics::inc_committor_settlement_preparation_attempts(uses_alts);
+        metrics::settlement::preparation_attempt(uses_alts);
 
         // Check that the transaction fits before creating buffers or reserving tables.
         let native_message = if uses_alts {
@@ -73,7 +73,7 @@ impl TransactionPreparator for Preparator {
         };
 
         let lookup_tables = self.prepare_for_delivery(authority, tx_strategy, cleanup).await?;
-        metrics::observe_committor_intent_alt_count(lookup_tables.len());
+        metrics::lookup_tables(lookup_tables.len());
         if let Some(message) = native_message {
             return Ok(message);
         }

@@ -38,6 +38,7 @@ impl Listener {
         let socket = TcpListener::bind(addr).await?;
         let addr = socket.local_addr()?;
         let feed = engine.open_feed()?;
+        crate::metrics::yellowstone();
         Ok(Self { socket, addr, engine, feed })
     }
 

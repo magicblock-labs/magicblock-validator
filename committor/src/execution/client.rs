@@ -1,6 +1,6 @@
 use std::{ops::ControlFlow, time::Duration};
 
-use ::metrics::metrics::{self, settlement};
+use crate::metrics::{self, settlement};
 use delegation_program_api::pda::commit_record_pda_from_delegated_account;
 use rpc_client::{
     MagicBlockRpcClientError, MagicBlockRpcClientResult, MagicBlockSendTransactionConfig,
@@ -152,7 +152,7 @@ impl IntentExecutionClient {
         &self,
         signatures: &[Signature],
     ) -> MagicBlockRpcClientResult<Vec<Option<TransactionStatus>>> {
-        let _timer = metrics::start_rpc_client_signature_history_timer();
+        let _timer = metrics::time_history();
         let response = self
             .rpc_client
             .get_inner()
@@ -211,7 +211,7 @@ impl IntentExecutionClient {
                 }
             }
         }
-        metrics::set_commmittor_intent_cu_usage(i64::try_from(total).unwrap_or(i64::MAX));
+        metrics::compute_units(total);
     }
 }
 

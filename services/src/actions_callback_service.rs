@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -15,7 +15,7 @@ use mbv_core::{
     intent::BaseActionCallback,
     traits::{ActionError, ActionResult, ActionsCallbackScheduler, CallbackScheduleError},
 };
-use metrics::metrics::settlement::{self, Callback};
+use nucleus::metrics::{IntCounterVec, Opts, counter_vec};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_message::{Message, VersionedMessage};
 use solana_pubkey::Pubkey;
@@ -32,6 +32,7 @@ pub struct ActionsCallbackService {
 
 impl ActionsCallbackService {
     pub fn new(rpc_client: Arc<RpcClient>, engine: Engine) -> Self {
+        callback_metrics();
         Self { rpc_client, engine }
     }
 
@@ -158,7 +159,7 @@ impl ActionsCallbackScheduler for ActionsCallbackService {
             Err(ActionError::TimeoutError) => Callback::Timeout,
             Err(_) => Callback::Error,
         };
-        settlement::callback(event, callbacks.len() as u64);
+        record_callback(event, callbacks.len() as u64);
         let transactions_result = self.build_transactions(callbacks, signature, result);
 
         let mut valid_transactions = vec![];
@@ -166,13 +167,13 @@ impl ActionsCallbackScheduler for ActionsCallbackService {
             .into_iter()
             .map(|el| match el {
                 Ok(tx) => {
-                    settlement::callback(Callback::Built, 1);
+                    record_callback(Callback::Built, 1);
                     let signature = *tx.get_signature();
                     valid_transactions.push(tx);
                     Ok(signature)
                 }
                 Err(err) => {
-                    settlement::callback(Callback::BuildFailed, 1);
+                    record_callback(Callback::BuildFailed, 1);
                     Err(err)
                 }
             })
@@ -184,7 +185,7 @@ impl ActionsCallbackScheduler for ActionsCallbackService {
                 let send_futs = valid_transactions.iter().map(|tx| rpc_client.send_transaction(tx));
                 join_all(send_futs).await.into_iter().enumerate().for_each(|(i, result)| {
                     if let Err(err) = result {
-                        settlement::callback(Callback::RpcFailed, 1);
+                        record_callback(Callback::RpcFailed, 1);
                         let signature = valid_transactions[i].get_signature();
                         info!(
                             error = ?err,
@@ -192,7 +193,7 @@ impl ActionsCallbackScheduler for ActionsCallbackService {
                             "Failed to send action callback transaction"
                         );
                     } else {
-                        settlement::callback(Callback::RpcAccepted, 1);
+                        record_callback(Callback::RpcAccepted, 1);
                     }
                 });
             });
@@ -200,4 +201,59 @@ impl ActionsCallbackScheduler for ActionsCallbackService {
 
         signatures
     }
+}
+
+#[derive(Clone, Copy)]
+enum Callback {
+    Success,
+    Error,
+    Timeout,
+    Built,
+    BuildFailed,
+    RpcAccepted,
+    RpcFailed,
+}
+
+impl Callback {
+    const ALL: &[Self] = &[
+        Self::Success,
+        Self::Error,
+        Self::Timeout,
+        Self::Built,
+        Self::BuildFailed,
+        Self::RpcAccepted,
+        Self::RpcFailed,
+    ];
+
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Success => ("reported_result", "success"),
+            Self::Error => ("reported_result", "error"),
+            Self::Timeout => ("reported_result", "timeout"),
+            Self::Built => ("build", "signed"),
+            Self::BuildFailed => ("build", "failed"),
+            Self::RpcAccepted => ("submission", "rpc_accepted"),
+            Self::RpcFailed => ("submission", "rpc_failed"),
+        }
+    }
+}
+
+fn callback_metrics() -> &'static IntCounterVec {
+    static CALLBACKS: OnceLock<IntCounterVec> = OnceLock::new();
+    CALLBACKS.get_or_init(|| {
+        let callbacks = counter_vec(
+            Opts::new("mbv_committor_action_callbacks_total", "Action callback events by local lifecycle phase"),
+            &["phase", "outcome"],
+        );
+        for &event in Callback::ALL {
+            let (phase, outcome) = event.labels();
+            callbacks.with_label_values(&[phase, outcome]);
+        }
+        callbacks
+    })
+}
+
+fn record_callback(event: Callback, count: u64) {
+    let (phase, outcome) = event.labels();
+    callback_metrics().with_label_values(&[phase, outcome]).inc_by(count);
 }

@@ -1,6 +1,5 @@
 use std::{future::Future, ops::ControlFlow, time::Duration};
 
-use metrics::metrics::settlement::SendRetry;
 use solana_rpc_client_api::{
     client_error::ErrorKind, custom_error::JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY, request::RpcError,
 };
@@ -234,6 +233,14 @@ pub fn decide_rpc_native_flow(
         Some(_) => ControlFlow::Continue(Duration::from_millis(500)),
         None => ControlFlow::Break(()),
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SendRetry {
+    Transport,
+    ServerError,
+    RateLimited,
+    UnhealthyRpc,
 }
 
 pub fn native_send_retry(err: &solana_rpc_client_api::client_error::Error) -> Option<SendRetry> {

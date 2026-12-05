@@ -4,7 +4,7 @@ use mbv_core::{
     intent::BaseActionCallback,
     traits::{ActionError, ActionResult, ActionsCallbackScheduler},
 };
-use metrics::metrics::settlement::{self, Resolution};
+use crate::metrics::settlement::{self, Resolution};
 use program::outbox::PendingTransaction;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;

@@ -1,8 +1,5 @@
 use crate::{execution::queue::IntentQueue, shared::outbox::outbox_client::InternalOutboxClient};
-use ::metrics::metrics::{
-    self,
-    settlement::{self, Placement},
-};
+use crate::metrics::{self, settlement::{self, Placement}};
 use mbv_core::intent::outbox::outbox_intent_pda_with_bump;
 use mbv_core::intent::{BaseAction, CommitType, MagicIntentBundle, UndelegateType};
 use program::outbox_intent_bundles::OutboxIntentBundle;
@@ -34,7 +31,7 @@ impl IntentIntake {
                     OutboxIntentBundle::accepted(bundle, bump)
                 })
                 .collect::<Vec<_>>();
-            metrics::inc_committor_intents_count_by(intent_bundles.len() as u64);
+            metrics::scheduled(intent_bundles.len());
             if let Err(err) = self.queue.schedule(intent_bundles) {
                 error!("Failed to schedule intent execution: {}", err);
             }

@@ -3830,9 +3830,9 @@ dependencies = [
  "magicblock-engine-nucleus",
  "magicblock-keeper",
  "magicblock-ledger",
- "magicblock-metrics",
  "magicblock-program",
  "parking_lot",
+ "prometheus",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -3964,7 +3964,6 @@ dependencies = [
  "magicblock-delegation-program-api",
  "magicblock-engine",
  "magicblock-engine-nucleus",
- "magicblock-metrics",
  "magicblock-program",
  "magicblock-rpc-client",
  "magicblock-table-mania",
@@ -4234,21 +4233,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "magicblock-metrics"
-version = "2.1.3"
-dependencies = [
- "http-body-util",
- "hyper",
- "hyper-util",
- "lazy_static",
- "magicblock-engine-nucleus",
- "prometheus",
- "solana-signature",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "magicblock-processor"
 version = "0.30.1"
 source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.30.1#1262cd8f904b3cc70f15a6f87a30215b4f8c4f4d"
@@ -4355,7 +4339,7 @@ version = "2.1.3"
 dependencies = [
  "async-trait",
  "futures-util",
- "magicblock-metrics",
+ "magicblock-engine-nucleus",
  "parking_lot",
  "serde",
  "serde_json",
@@ -4426,7 +4410,7 @@ dependencies = [
 name = "magicblock-table-mania"
 version = "2.1.3"
 dependencies = [
- "magicblock-metrics",
+ "magicblock-engine-nucleus",
  "magicblock-rpc-client",
  "parking_lot",
  "sha3",
@@ -4487,7 +4471,7 @@ dependencies = [
  "magicblock-core",
  "magicblock-engine",
  "magicblock-engine-nucleus",
- "magicblock-metrics",
+ "magicblock-program",
  "magicblock-replicator",
  "magicblock-runtime",
  "magicblock-services",
@@ -4529,11 +4513,11 @@ name = "magicblock-verifier"
 version = "2.1.3"
 dependencies = [
  "anyhow",
+ "magicblock-aperture",
  "magicblock-config",
  "magicblock-core",
  "magicblock-engine",
  "magicblock-engine-nucleus",
- "magicblock-metrics",
  "magicblock-replicator",
  "magicblock-runtime",
  "mimalloc",

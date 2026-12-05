@@ -20,7 +20,7 @@ yellowstone-grpc-proto = { workspace = true, features = ["account-data-as-bytes"
 
 # runtime
 futures = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["rt"] }
 
@@ -31,8 +31,8 @@ ledger = { workspace = true }
 chainsync = { workspace = true }
 config = { workspace = true }
 mbv-core = { workspace = true }
-metrics = { workspace = true }
-nucleus = { workspace = true, features = ["runtime"] }
+prometheus = { workspace = true }
+nucleus = { workspace = true, features = ["metrics", "runtime"] }
 
 # solana
 agave-transaction-view = { workspace = true }

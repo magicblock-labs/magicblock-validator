@@ -5,7 +5,7 @@ use engine::{
     feed::{self, Event, Feed, Interest, Update},
 };
 use keeper::error::{KeeperError, Result};
-use metrics::metrics::{YELLOWSTONE_FEED_UPDATES, YELLOWSTONE_SLOW_SUBSCRIBER_DISCONNECTS};
+use crate::metrics;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tracing::warn;
 
@@ -96,7 +96,7 @@ impl Output {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if self.disconnect(Disconnect::SubscriberFellBehind) {
-                    YELLOWSTONE_SLOW_SUBSCRIBER_DISCONNECTS.inc();
+                    metrics::yellowstone().slow_subscriber_disconnects.inc();
                 }
                 false
             }
@@ -237,7 +237,7 @@ impl Broker {
 
     /// Return whether a client fell behind or closed while routing this event.
     fn dispatch(&mut self, event: Event) -> bool {
-        YELLOWSTONE_FEED_UPDATES.inc();
+        metrics::yellowstone().feed_updates.inc();
         let created_at = SystemTime::now();
         let generation = event.generation;
         let mut prune = false;

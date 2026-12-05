@@ -2,7 +2,6 @@ use std::{collections::HashSet, ops::ControlFlow, time::Duration};
 
 use committor_interface::instruction_chunks::chunk_realloc_ixs;
 use futures_util::future::{join, join_all, try_join_all};
-use metrics::metrics;
 use rpc_client::{
     MagicBlockRpcClientError, MagicBlockSendTransactionConfig, MagicBlockSendTransactionOutcome,
     MagicblockRpcClient,
@@ -25,7 +24,7 @@ use table_mania::{TableMania, error::TableManiaError};
 use tracing::{error, info};
 
 use crate::{
-    ComputeBudgetConfig,
+    ComputeBudgetConfig, metrics,
     execution::preparation::cleanup_resources::CleanupResources,
     shared::tasks::{
         Task,
@@ -74,15 +73,19 @@ impl Preparator {
                 _ => None,
             })
             .collect();
-        let tasks = strategy
-            .tasks
-            .iter()
-            .map(|task| self.prepare_task(authority, task, strategy.uniqueness_nonce));
-        let tables = self.prepare_lookup_tables(
-            authority,
-            &strategy.lookup_tables_keys,
-            &mut cleanup.alt_reservation,
-        );
+        let tasks = strategy.tasks.iter().map(|task| async move {
+            let _timer = metrics::time_task(task);
+            self.prepare_task(authority, task, strategy.uniqueness_nonce).await
+        });
+        let tables = async {
+            let _timer = metrics::time_alt();
+            self.prepare_lookup_tables(
+                authority,
+                &strategy.lookup_tables_keys,
+                &mut cleanup.alt_reservation,
+            )
+            .await
+        };
 
         let (tasks, tables) = join(join_all(tasks), tables).await;
         tasks

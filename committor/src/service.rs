@@ -48,6 +48,7 @@ impl CommittorService {
         engine: Engine,
         callbacks: Arc<dyn ActionsCallbackScheduler>,
     ) -> Self {
+        crate::metrics::settlement::init();
         let rpc = MagicblockRpcClient::new_with_chain_slot_and_websocket(
             Arc::new(RpcClient::new_with_commitment(
                 config.rpc_uri,

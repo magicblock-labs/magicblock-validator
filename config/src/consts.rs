@@ -48,6 +48,3 @@ pub const DEFAULT_REPLICATION_BIND_ADDRESS: &str = "127.0.0.1:10000";
 /// Metrics Defaults
 /// Default address for the metrics endpoint (Prometheus format)
 pub const DEFAULT_METRICS_ADDR: &str = "0.0.0.0:9000";
-
-/// Default frequency of metrics collection in seconds
-pub const DEFAULT_METRICS_COLLECT_FREQUENCY_SEC: u64 = 30;

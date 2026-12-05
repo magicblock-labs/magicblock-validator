@@ -14,7 +14,7 @@ futures-util = { workspace = true }
 mbv-core = { workspace = true }
 magic-program-api = { workspace = true }
 program = { workspace = true }
-nucleus = { workspace = true }
+nucleus = { workspace = true, features = ["metrics"] }
 solana-account = { workspace = true }
 solana-instruction = { workspace = true, features = ["wincode"] }
 solana-message = { workspace = true }
