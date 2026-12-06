@@ -863,8 +863,11 @@ mod tests {
             panic!("expected one undelegation task");
         };
         assert_eq!(task.state_buffer_commit_seq, Some(41));
-        let instruction = task.instruction(&Pubkey::new_unique()).unwrap();
-        assert_eq!(instruction.accounts.len(), 8);
+        let validator = Pubkey::new_unique();
+        let instruction = task.instruction(&validator).unwrap();
+        assert_eq!(instruction.accounts.len(), 9);
+        assert_eq!(instruction.accounts[8].pubkey, validator);
+        assert!(instruction.accounts[8].is_writable);
         assert_eq!(
             dpi::UndelegateArgs::decode(&instruction.data[1..])
                 .unwrap()

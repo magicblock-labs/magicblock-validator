@@ -123,6 +123,9 @@ impl UndelegateTask {
                 self.owner_program,
                 cluster,
                 self.rent_reimbursement,
+                // V2 StateBuffers are written with the validator as both payer
+                // and authority.
+                self.state_buffer_commit_seq.map(|_| *validator),
                 dpi::UndelegateArgs {
                     settlement_lamports: self.settlement_lamports,
                     state_buffer_commit_seq: self.state_buffer_commit_seq,

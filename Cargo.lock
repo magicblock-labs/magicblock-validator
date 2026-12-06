@@ -4037,7 +4037,7 @@ dependencies = [
 [[package]]
 name = "magicblock-delegation-program-interface"
 version = "0.1.0"
-source = "git+https://github.com/magicblock-labs/delegation-program.git?branch=snawaz%2Foptimize-delegate#dd5397eb7dc93f4d38b796a449edab6238a7eb14"
+source = "git+https://github.com/magicblock-labs/delegation-program.git?branch=dlp-v2#1d8ef1688f96a648aa97b4e39d2691a32c15bb76"
 dependencies = [
  "bincode",
  "borsh",
