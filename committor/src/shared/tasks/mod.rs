@@ -1,7 +1,7 @@
 use ::metrics::metrics::LabelValue;
 use delegation_program_interface::{
     self as dpi,
-    legacy::{AccountSizeClass, args::CallHandlerArgs},
+    legacy::{AccountSizeClass, DLP_PROGRAM_DATA_SIZE_CLASS, args::CallHandlerArgs},
 };
 use mbv_core::intent::{BaseAction, BaseActionCallback};
 use solana_instruction::{AccountMeta, Instruction};
@@ -15,7 +15,8 @@ pub(crate) mod task_strategist;
 pub(crate) mod utils;
 
 use crate::shared::{
-    account_state::DelegationVersion, tasks::commit_finalize_task::CommitFinalizeTask,
+    account_state::DelegationVersion,
+    tasks::commit_finalize_task::{CommitFinalizeTask, PrepareCommitFinalizeTask},
 };
 
 /// DLP v2 uses `u32` sequences while the validator's shared intent model uses `u64` IDs.
@@ -27,6 +28,7 @@ pub(crate) fn checked_v2_commit_seq(commit_id: u64) -> Result<u32, DataLayoutErr
 #[derive(Clone, Debug)]
 pub enum Task {
     CommitFinalize(CommitFinalizeTask),
+    PrepareCommitFinalize(PrepareCommitFinalizeTask),
     Undelegate(UndelegateTask),
     BaseAction(BaseActionTask),
 }
@@ -39,6 +41,7 @@ impl Task {
     pub fn instruction(&self, validator: &Pubkey) -> Result<Instruction, DataLayoutError> {
         match self {
             Self::CommitFinalize(value) => value.instruction(validator),
+            Self::PrepareCommitFinalize(value) => value.instruction(validator),
             Self::Undelegate(value) => value.instruction(validator),
             Self::BaseAction(value) => Ok(value.instruction(validator)),
         }
@@ -48,6 +51,7 @@ impl Task {
     pub fn try_use_buffer(&mut self) -> bool {
         match self {
             Self::CommitFinalize(value) => value.try_use_buffer(),
+            Self::PrepareCommitFinalize(_) => false,
             _ => false,
         }
     }
@@ -55,6 +59,7 @@ impl Task {
     pub fn compute_units(&self) -> u32 {
         match self {
             Self::CommitFinalize(value) => value.compute_units(),
+            Self::PrepareCommitFinalize(_) => PrepareCommitFinalizeTask::COMPUTE_UNITS,
             Self::BaseAction(value) => value.compute_units(),
             Self::Undelegate(_) => 120_000,
         }
@@ -63,6 +68,9 @@ impl Task {
     pub fn accounts_size_budget(&self) -> u32 {
         match self {
             Self::CommitFinalize(value) => value.accounts_size_budget(),
+            // Preparation always precedes a CommitFinalize task with the same
+            // accounts, so only its already-deduplicated program budget is new.
+            Self::PrepareCommitFinalize(_) => DLP_PROGRAM_DATA_SIZE_CLASS.size_budget(),
             Self::BaseAction(value) => value.accounts_size_budget(),
             Self::Undelegate(value) => {
                 if value.include_undelegation_request {
@@ -87,6 +95,7 @@ impl LabelValue for Task {
                     "args_commit_finalize"
                 }
             }
+            Self::PrepareCommitFinalize(_) => "prepare_commit_finalize",
             Self::Undelegate(_) => "args_undelegate",
             Self::BaseAction(BaseActionTask::V1(_)) => "args_action",
             Self::BaseAction(BaseActionTask::V2(_)) => "args_action_v2",

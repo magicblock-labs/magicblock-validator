@@ -57,6 +57,7 @@ pub(crate) fn create_commit_finalize_task(
     account: CommittedAccount,
     base_account: Option<Account>,
 ) -> CommitFinalizeTask {
+    let current_data_len = base_account.as_ref().map(|account| account.data.len());
     let delivery_details = commit_delivery(&account, base_account);
 
     CommitFinalizeTask {
@@ -64,6 +65,7 @@ pub(crate) fn create_commit_finalize_task(
         commit_id,
         allow_undelegation,
         committed_account: account,
+        current_data_len,
         delivery: delivery_details,
     }
 }

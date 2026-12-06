@@ -31,10 +31,44 @@ pub struct CommitFinalizeTask {
     pub commit_id: u64,
     pub allow_undelegation: bool,
     pub committed_account: CommittedAccount,
+    pub(crate) current_data_len: Option<usize>,
     pub delivery: CommitDelivery,
 }
 
+#[derive(Clone, Debug)]
+pub struct PrepareCommitFinalizeTask {
+    pub(crate) cluster: Pubkey,
+    pub(crate) delegated_account: Pubkey,
+    pub(crate) commit_seq: u32,
+    pub(crate) target_data_len: u32,
+}
+
 impl CommitFinalizeTask {
+    pub(crate) fn preparation_tasks(&self) -> Result<Vec<Task>, DataLayoutError> {
+        let DelegationVersion::V2 { cluster } = self.version else {
+            return Ok(Vec::new());
+        };
+        let target_data_len = u32::try_from(self.committed_account.account.data.len())
+            .map_err(|_| DataLayoutError::InvalidDataLength)?;
+        let step_count = dpi::instruction_builder::prepare_commit_finalize_step_count(
+            self.current_data_len.unwrap_or_default(),
+            target_data_len as usize,
+        );
+        let commit_seq = checked_v2_commit_seq(self.commit_id)?;
+
+        Ok((0..step_count)
+            .map(|_| {
+                PrepareCommitFinalizeTask {
+                    cluster,
+                    delegated_account: self.committed_account.pubkey,
+                    commit_seq,
+                    target_data_len,
+                }
+                .into()
+            })
+            .collect())
+    }
+
     #[inline(always)]
     fn commit_finalize_ix(
         &self,
@@ -59,7 +93,6 @@ impl CommitFinalizeTask {
                 dpi::CommitFinalizeArgs {
                     commit_seq,
                     lamports: self.committed_account.account.lamports,
-                    owner: self.committed_account.account.owner,
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if data_is_diff {
                         dpi::CommitPayloadKind::Diff
@@ -67,7 +100,6 @@ impl CommitFinalizeTask {
                         dpi::CommitPayloadKind::FullData
                     }
                     .value(),
-                    payload_alignment_padding: 0,
                     payload: data,
                 },
             );
@@ -105,7 +137,6 @@ impl CommitFinalizeTask {
                 dpi::CommitFinalizeFromBufferArgs {
                     commit_seq,
                     lamports: self.committed_account.account.lamports,
-                    owner: self.committed_account.account.owner,
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if base_account.is_some() {
                         dpi::CommitPayloadKind::Diff
@@ -210,8 +241,65 @@ impl CommitFinalizeTask {
     }
 }
 
+impl PrepareCommitFinalizeTask {
+    pub(crate) const COMPUTE_UNITS: u32 = 30_000;
+
+    pub(crate) fn instruction(&self, validator: &Pubkey) -> Result<Instruction, DataLayoutError> {
+        dpi::instruction_builder::prepare_commit_finalize(
+            *validator,
+            self.cluster,
+            self.delegated_account,
+            dpi::PrepareCommitFinalizeArgs {
+                commit_seq: self.commit_seq,
+                target_data_len: self.target_data_len,
+            },
+        )
+    }
+}
+
 impl From<CommitFinalizeTask> for Task {
     fn from(value: CommitFinalizeTask) -> Self {
         Self::CommitFinalize(value)
+    }
+}
+
+impl From<PrepareCommitFinalizeTask> for Task {
+    fn from(value: PrepareCommitFinalizeTask) -> Self {
+        Self::PrepareCommitFinalize(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use solana_account::Account;
+
+    use super::*;
+
+    #[test]
+    fn v2_preparation_leaves_one_growth_step_for_finalization() {
+        let mut task = CommitFinalizeTask {
+            version: DelegationVersion::V2 { cluster: Pubkey::new_unique() },
+            commit_id: 1,
+            allow_undelegation: false,
+            committed_account: CommittedAccount {
+                pubkey: Pubkey::new_unique(),
+                account: Account {
+                    data: vec![0; 20_481],
+                    ..Account::default()
+                },
+                remote_slot: 0,
+                commit_id: 1,
+            },
+            current_data_len: Some(0),
+            delivery: CommitDelivery::StateInArgs,
+        };
+
+        assert_eq!(task.preparation_tasks().unwrap().len(), 2);
+
+        task.current_data_len = Some(10_241);
+        assert!(task.preparation_tasks().unwrap().is_empty());
+
+        task.current_data_len = Some(30_000);
+        assert!(task.preparation_tasks().unwrap().is_empty());
     }
 }
