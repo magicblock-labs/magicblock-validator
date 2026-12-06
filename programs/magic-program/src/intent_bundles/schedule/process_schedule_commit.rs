@@ -5,7 +5,6 @@ use mbv_core::intent::{
     outbox::outbox_intent_pda, types::CommittedAccount,
 };
 use solana_account::{AccountMode, ReadableAccount, WritableAccount};
-use solana_account_info::MAX_PERMITTED_DATA_INCREASE;
 use solana_instruction::error::InstructionError;
 use solana_log_collector::ic_msg;
 use solana_program_runtime::invoke_context::InvokeContext;
@@ -100,16 +99,6 @@ pub(crate) fn process_schedule_commit(
             ic_msg!(
                 invoke_context,
                 "ScheduleCommit ERR: account {} is local-only and cannot be committed to base chain",
-                acc_pubkey
-            );
-            return Err(InstructionError::InvalidAccountData);
-        }
-
-        // Accounts larger than 10_240 bytes cannot currently be committed.
-        if acc.borrow()?.data().len() > MAX_PERMITTED_DATA_INCREASE {
-            ic_msg!(
-                invoke_context,
-                "ScheduleCommit ERR: account {} is too large to be committed",
                 acc_pubkey
             );
             return Err(InstructionError::InvalidAccountData);

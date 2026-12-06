@@ -33,9 +33,16 @@ runs:
       uses: actions/checkout@v5
       with:
         repository: magicblock-labs/redsuite
-        # Matching surplus-vault lifecycle: magicblock-labs/redsuite#380.
-        ref: 5f3ffa108c382675fd9327a349983a82ed48c426
+        ref: dlp-v2
         path: redsuite
+        persist-credentials: false
+
+    - name: Checkout matching ER SDK source
+      uses: actions/checkout@v5
+      with:
+        repository: magicblock-labs/ephemeral-rollups-sdk
+        ref: dlp-v2
+        path: ephemeral-rollups-sdk
         persist-credentials: false
 
     - uses: ./magicblock-validator/.github/actions/build-redsuite

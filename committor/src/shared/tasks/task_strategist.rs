@@ -379,15 +379,19 @@ mod tests {
     use program::args::ShortAccountMeta;
     use solana_account::Account;
     use solana_pubkey::Pubkey;
+    use wheels::layout::Decodable;
 
     use super::*;
     use crate::{
         execution::{scheduler::create_test_intent_bundle, task_builder::TaskBuilder},
-        shared::tasks::{
-            BaseActionTask, BaseActionTaskV1, UndelegateTask,
-            commit_delivery::CommitDelivery,
-            commit_finalize_task::CommitFinalizeTask,
-            utils::{COMMIT_STATE_SIZE_THRESHOLD, create_commit_finalize_task},
+        shared::{
+            account_state::DelegationVersion,
+            tasks::{
+                BaseActionTask, BaseActionTaskV1, UndelegateTask,
+                commit_delivery::CommitDelivery,
+                commit_finalize_task::CommitFinalizeTask,
+                utils::{COMMIT_STATE_SIZE_THRESHOLD, create_commit_finalize_task},
+            },
         },
         test_utils::{self, MockInfoProvider},
     };
@@ -459,6 +463,7 @@ mod tests {
             owner_program: Pubkey::default(),
             rent_reimbursement: Pubkey::new_unique(),
             settlement_lamports: 0,
+            state_buffer_commit_seq: None,
             include_undelegation_request: false,
         }
     }
@@ -822,6 +827,50 @@ mod tests {
         assert_eq!(task.delegated_account, delegated_account);
         assert_eq!(task.rent_reimbursement, delegated_account);
         assert!(task.include_undelegation_request);
+    }
+
+    #[tokio::test]
+    async fn test_large_v2_undelegation_reuses_full_state_buffer() {
+        let pubkey = Pubkey::new_unique();
+        let cluster = Pubkey::new_unique();
+        let mut intent = create_test_intent_bundle(0, &[], &[pubkey]).inner;
+        let account = &mut intent
+            .intent_bundle
+            .commit_and_undelegate
+            .as_mut()
+            .unwrap()
+            .commit_action
+            .get_committed_accounts_mut()[0];
+        account.commit_id = 41;
+        account.account.data = vec![1; 20_481];
+        let mut base = account.account.clone();
+        base.data[0] = 0;
+        let provider = Arc::new(MockInfoProvider {
+            delegation_versions: HashMap::from([(pubkey, DelegationVersion::V2 { cluster })]),
+            base_accounts: HashMap::from([(pubkey, Some(base))]),
+            ..Default::default()
+        });
+
+        let commits = TaskBuilder::commit_tasks(&provider, &intent).await.unwrap();
+        assert!(matches!(
+            commits.as_slice(),
+            [Task::CommitFinalize(task)]
+                if matches!(task.delivery, CommitDelivery::StateInBuffer)
+        ));
+
+        let follow_ups = TaskBuilder::follow_up_tasks(&provider, &intent).await.unwrap();
+        let [Task::Undelegate(task)] = follow_ups.as_slice() else {
+            panic!("expected one undelegation task");
+        };
+        assert_eq!(task.state_buffer_commit_seq, Some(41));
+        let instruction = task.instruction(&Pubkey::new_unique()).unwrap();
+        assert_eq!(instruction.accounts.len(), 8);
+        assert_eq!(
+            dpi::UndelegateArgs::decode(&instruction.data[1..])
+                .unwrap()
+                .state_buffer_commit_seq(),
+            Some(41)
+        );
     }
 
     #[tokio::test]

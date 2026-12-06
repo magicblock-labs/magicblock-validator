@@ -110,6 +110,7 @@ pub struct UndelegateTask {
     pub owner_program: Pubkey,
     pub rent_reimbursement: Pubkey,
     pub settlement_lamports: u64,
+    pub state_buffer_commit_seq: Option<u32>,
     pub include_undelegation_request: bool,
 }
 
@@ -124,6 +125,7 @@ impl UndelegateTask {
                 self.rent_reimbursement,
                 dpi::UndelegateArgs {
                     settlement_lamports: self.settlement_lamports,
+                    state_buffer_commit_seq: self.state_buffer_commit_seq,
                 },
             );
         }
@@ -390,6 +392,7 @@ mod tests {
             owner_program: Pubkey::new_unique(),
             rent_reimbursement: Pubkey::new_unique(),
             settlement_lamports: 0,
+            state_buffer_commit_seq: None,
             include_undelegation_request: true,
         }
         .instruction(&Pubkey::new_unique())
