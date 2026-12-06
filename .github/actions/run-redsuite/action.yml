@@ -33,8 +33,7 @@ runs:
       uses: actions/checkout@v5
       with:
         repository: magicblock-labs/redsuite
-        # Matching large-account lifecycle: magicblock-labs/redsuite#383.
-        ref: 7b9abe13c25a47f8bd8afea364c4d5526d882f95
+        ref: dlp-v2
         path: redsuite
         persist-credentials: false
 
