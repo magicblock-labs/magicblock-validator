@@ -42,7 +42,7 @@ runs:
       uses: actions/checkout@v5
       with:
         repository: magicblock-labs/ephemeral-rollups-sdk
-        ref: 75902ff8bdb9667813962ee82a9e4752e77a7f87
+        ref: dlp-v2
         path: ephemeral-rollups-sdk
         persist-credentials: false
 
