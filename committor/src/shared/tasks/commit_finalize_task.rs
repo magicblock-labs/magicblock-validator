@@ -36,7 +36,7 @@ pub struct CommitFinalizeTask {
 }
 
 #[derive(Clone, Debug)]
-pub struct PrepareCommitFinalizeTask {
+pub struct ResizeDelegatedAccountTask {
     pub(crate) cluster: Pubkey,
     pub(crate) delegated_account: Pubkey,
     pub(crate) commit_seq: u32,
@@ -44,13 +44,13 @@ pub struct PrepareCommitFinalizeTask {
 }
 
 impl CommitFinalizeTask {
-    pub(crate) fn preparation_tasks(&self) -> Result<Vec<Task>, DataLayoutError> {
+    pub(crate) fn resize_tasks(&self) -> Result<Vec<Task>, DataLayoutError> {
         let DelegationVersion::V2 { cluster } = self.version else {
             return Ok(Vec::new());
         };
         let target_data_len = u32::try_from(self.committed_account.account.data.len())
             .map_err(|_| DataLayoutError::InvalidDataLength)?;
-        let step_count = dpi::instruction_builder::prepare_commit_finalize_step_count(
+        let step_count = dpi::instruction_builder::resize_delegated_account_step_count(
             self.current_data_len.unwrap_or_default(),
             target_data_len as usize,
         );
@@ -58,7 +58,7 @@ impl CommitFinalizeTask {
 
         Ok((0..step_count)
             .map(|_| {
-                PrepareCommitFinalizeTask {
+                ResizeDelegatedAccountTask {
                     cluster,
                     delegated_account: self.committed_account.pubkey,
                     commit_seq,
@@ -92,7 +92,6 @@ impl CommitFinalizeTask {
                 self.committed_account.pubkey,
                 dpi::CommitFinalizeArgs {
                     commit_seq,
-                    lamports: self.committed_account.account.lamports,
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if data_is_diff {
                         dpi::CommitPayloadKind::Diff
@@ -136,7 +135,6 @@ impl CommitFinalizeTask {
                 self.committed_account.pubkey,
                 dpi::CommitFinalizeFromBufferArgs {
                     commit_seq,
-                    lamports: self.committed_account.account.lamports,
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if base_account.is_some() {
                         dpi::CommitPayloadKind::Diff
@@ -241,15 +239,15 @@ impl CommitFinalizeTask {
     }
 }
 
-impl PrepareCommitFinalizeTask {
+impl ResizeDelegatedAccountTask {
     pub(crate) const COMPUTE_UNITS: u32 = 30_000;
 
     pub(crate) fn instruction(&self, validator: &Pubkey) -> Result<Instruction, DataLayoutError> {
-        dpi::instruction_builder::prepare_commit_finalize(
+        dpi::instruction_builder::resize_delegated_account(
             *validator,
             self.cluster,
             self.delegated_account,
-            dpi::PrepareCommitFinalizeArgs {
+            dpi::ResizeDelegatedAccountArgs {
                 commit_seq: self.commit_seq,
                 target_data_len: self.target_data_len,
             },
@@ -263,9 +261,9 @@ impl From<CommitFinalizeTask> for Task {
     }
 }
 
-impl From<PrepareCommitFinalizeTask> for Task {
-    fn from(value: PrepareCommitFinalizeTask) -> Self {
-        Self::PrepareCommitFinalize(value)
+impl From<ResizeDelegatedAccountTask> for Task {
+    fn from(value: ResizeDelegatedAccountTask) -> Self {
+        Self::ResizeDelegatedAccount(value)
     }
 }
 
@@ -276,7 +274,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v2_preparation_leaves_one_growth_step_for_finalization() {
+    fn v2_resize_funds_rent_for_any_growth() {
         let mut task = CommitFinalizeTask {
             version: DelegationVersion::V2 { cluster: Pubkey::new_unique() },
             commit_id: 1,
@@ -294,12 +292,12 @@ mod tests {
             delivery: CommitDelivery::StateInArgs,
         };
 
-        assert_eq!(task.preparation_tasks().unwrap().len(), 2);
+        assert_eq!(task.resize_tasks().unwrap().len(), 3);
 
         task.current_data_len = Some(10_241);
-        assert!(task.preparation_tasks().unwrap().is_empty());
+        assert_eq!(task.resize_tasks().unwrap().len(), 1);
 
         task.current_data_len = Some(30_000);
-        assert!(task.preparation_tasks().unwrap().is_empty());
+        assert_eq!(task.resize_tasks().unwrap().len(), 1);
     }
 }

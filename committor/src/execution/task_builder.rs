@@ -149,6 +149,7 @@ impl TaskBuilder {
                 delegated_account: account.pubkey,
                 owner_program: account.account.owner,
                 rent_reimbursement: metadata.rent_payer,
+                settlement_lamports: account.account.lamports,
                 include_undelegation_request: metadata.undelegation_requester
                     == UndelegationRequester::OwnerProgram,
             }
@@ -233,7 +234,7 @@ fn build_commit_tasks(
         let mut task =
             create_commit_finalize_task(nonce, allow_undelegation, account.clone(), base);
         task.version = metadata.version;
-        tasks.extend(task.preparation_tasks()?);
+        tasks.extend(task.resize_tasks()?);
         tasks.push(task.into());
     }
     Ok(tasks)
@@ -256,7 +257,7 @@ pub enum TaskBuilderError {
     FollowUpTasksBuildError(#[source] TaskInfoProviderError),
     #[error("Missing delegation metadata for {0}")]
     MissingDelegationInfo(Pubkey),
-    #[error("Failed to build DLP preparation task: {0}")]
+    #[error("Failed to build DLP resize task: {0}")]
     InstructionEncoding(#[from] wheels::DataLayoutError),
 }
 

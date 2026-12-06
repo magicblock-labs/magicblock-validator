@@ -69,7 +69,7 @@ chainlink = { package = "magicblock-chainlink", path = "chainlink" }
 committor = { package = "magicblock-committor-service", path = "committor" }
 committor-interface = { package = "magicblock-committor-interface", path = "programs/committor-interface" }
 config = { package = "magicblock-config", path = "config" }
-magicblock-delegation-program-interface = { git = "https://github.com/magicblock-labs/delegation-program.git", branch = "snawaz/complete-buffered-settlement" }
+magicblock-delegation-program-interface = { git = "https://github.com/magicblock-labs/delegation-program.git", branch = "snawaz/hold-surplus-in-cluster-vault" }
 wheels = { git = "https://github.com/magicblock-labs/magicblock-wheels", branch = "snawaz/fast-key-require" }
 ledger-deprecated = { package = "magicblock-ledger-deprecated", path = "ledger" }
 magic-program-api = { package = "magicblock-magic-program-api", path = "programs/magic-interface" }

@@ -43,6 +43,7 @@ fn undelegate() -> Task {
         delegated_account: ACCOUNT,
         owner_program: Pubkey::new_unique(),
         rent_reimbursement: Pubkey::new_unique(),
+        settlement_lamports: 0,
         include_undelegation_request: false,
     })
 }
