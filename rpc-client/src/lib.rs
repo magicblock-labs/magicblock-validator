@@ -168,6 +168,8 @@ pub enum MagicBlockSendTransactionConfig {
 // I verified that it actually takes this long for the transaction to become available
 // in the explorer. Power settings on my machine actually affect this behavior.
 const DEFAULT_MAX_TIME_TO_PROCESSED: Duration = Duration::from_millis(50_000);
+/// How often a sent transaction is resent while its outcome is awaited.
+const REBROADCAST_INTERVAL: Duration = Duration::from_secs(2);
 
 impl MagicBlockSendTransactionConfig {
     // This will be used if we change the strategy for reallocs or writes
@@ -644,6 +646,26 @@ impl MagicblockRpcClient {
         tx: &impl SerializableTransaction,
         config: &MagicBlockSendTransactionConfig,
     ) -> MagicBlockRpcClientResult<MagicBlockSendTransactionOutcome> {
+        // An RPC node forwards a transaction to the upcoming leaders once, so one that
+        // meets skipped slots is lost. Resend the signed bytes until the outcome is
+        // known: they keep their signature, so the transaction executes at most once.
+        let rebroadcast = async {
+            loop {
+                tokio::time::sleep(REBROADCAST_INTERVAL).await;
+                let _ = self.client.send_transaction_with_config(tx, SEND_TRANSACTION_CONFIG).await;
+            }
+        };
+        tokio::select! {
+            outcome = self.send_transaction_once(tx, config) => outcome,
+            () = rebroadcast => unreachable!("rebroadcast only ends when dropped"),
+        }
+    }
+
+    async fn send_transaction_once(
+        &self,
+        tx: &impl SerializableTransaction,
+        config: &MagicBlockSendTransactionConfig,
+    ) -> MagicBlockRpcClientResult<MagicBlockSendTransactionOutcome> {
         let sig = self
             .client
             .send_transaction_with_config(tx, SEND_TRANSACTION_CONFIG)
@@ -828,5 +850,62 @@ impl MagicblockRpcClient {
 
     pub fn get_inner(&self) -> &Arc<RpcClient> {
         &self.client
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use async_trait::async_trait;
+    use solana_rpc_client::{
+        rpc_client::RpcClientConfig,
+        rpc_sender::{RpcSender, RpcTransportStats},
+    };
+    use solana_rpc_client_api::client_error::Result as RpcResult;
+    use solana_transaction::Transaction;
+
+    use super::*;
+
+    /// Loses the first submission: the transaction lands only once it is resent.
+    struct DroppingRpc(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl RpcSender for DroppingRpc {
+        async fn send(&self, request: RpcRequest, _: json::Value) -> RpcResult<json::Value> {
+            if request == RpcRequest::SendTransaction {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                return Ok(json!(Signature::default().to_string()));
+            }
+            let landed = (self.0.load(Ordering::Relaxed) > 1).then(|| {
+                json!({ "slot": 1, "confirmations": null, "err": null, "status": { "Ok": null } })
+            });
+            Ok(json!({ "context": { "slot": 1 }, "value": [landed] }))
+        }
+
+        fn get_transport_stats(&self) -> RpcTransportStats {
+            RpcTransportStats::default()
+        }
+
+        fn url(&self) -> String {
+            "dropping".to_string()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resends_until_the_transaction_lands() {
+        let sends = Arc::new(AtomicUsize::new(0));
+        let rpc = RpcClient::new_sender(DroppingRpc(sends.clone()), RpcClientConfig::default());
+        let tx = Transaction {
+            signatures: vec![Signature::default()],
+            ..Transaction::default()
+        };
+
+        MagicblockRpcClient::from(rpc)
+            .send_transaction(&tx, &MagicBlockSendTransactionConfig::ensure_committed())
+            .await
+            .unwrap();
+
+        assert_eq!(sends.load(Ordering::Relaxed), 2);
     }
 }

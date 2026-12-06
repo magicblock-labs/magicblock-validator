@@ -35,7 +35,8 @@ tracing = { workspace = true }
 [dev-dependencies]
 parking_lot = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt"] }
+solana-transaction = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true
