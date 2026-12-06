@@ -37,6 +37,7 @@ parking_lot = { workspace = true }
 async-trait = { workspace = true }
 solana-transaction = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio-tungstenite = { workspace = true }
 
 [lints]
 workspace = true

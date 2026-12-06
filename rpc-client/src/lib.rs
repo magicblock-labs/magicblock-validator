@@ -224,6 +224,20 @@ impl MagicBlockSendTransactionConfig {
             SendAndConfirm { wait_for_commitment_level, .. } => wait_for_commitment_level.is_some(),
         }
     }
+
+    /// The combined processed and commitment waits bound resends after the initial send succeeds.
+    fn total_timeout(&self) -> Duration {
+        match self {
+            Self::Send => Duration::ZERO,
+            Self::SendAndConfirm {
+                wait_for_processed_level,
+                wait_for_commitment_level,
+                ..
+            } => wait_for_processed_level
+                .unwrap_or_default()
+                .saturating_add(wait_for_commitment_level.unwrap_or_default()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -653,10 +667,12 @@ impl MagicblockRpcClient {
             .map_err(|e| MagicBlockRpcClientError::SendTransaction(Box::new(e)))?;
 
         // An RPC node may forward a transaction to the upcoming leaders only once, so
-        // one that meets skipped slots is lost. Once the node has accepted it, resend
-        // the signed bytes until the outcome is known: they keep their signature, so
-        // the transaction executes at most once. An unanswered or failed send is not
-        // resent here: some callers answer a failed send by signing a new transaction.
+        // a transaction can be lost if those slots are skipped. After acceptance,
+        // resend the same signed bytes within the configured confirmation window.
+        // Some callers handle a failed initial send by signing a new transaction.
+        let deadline = tokio::time::sleep(config.total_timeout());
+        let outcome = self.await_outcome(sig, tx, config);
+        tokio::pin!(outcome);
         let rebroadcast = async {
             loop {
                 tokio::time::sleep(REBROADCAST_INTERVAL).await;
@@ -664,7 +680,10 @@ impl MagicblockRpcClient {
             }
         };
         tokio::select! {
-            outcome = self.await_outcome(sig, tx, config) => outcome,
+            biased;
+            result = &mut outcome => result,
+            // Stop resending while the confirmer finishes reporting its result.
+            () = deadline => outcome.await,
             () = rebroadcast => unreachable!("rebroadcast only ends when dropped"),
         }
     }
@@ -861,12 +880,15 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use async_trait::async_trait;
+    use futures_util::{SinkExt, StreamExt};
     use solana_rpc_client::{
         rpc_client::RpcClientConfig,
         rpc_sender::{RpcSender, RpcTransportStats},
     };
     use solana_rpc_client_api::client_error::Result as RpcResult;
     use solana_transaction::Transaction;
+    use tokio::{net::TcpListener, time::timeout};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
 
     use super::*;
 
@@ -900,8 +922,11 @@ mod tests {
         }
     }
 
-    /// Sends one transaction to confirmation and returns how often it was submitted.
-    async fn submissions(hold: Duration, lands_on: usize) -> usize {
+    fn counting_client(
+        hold: Duration,
+        lands_on: usize,
+        websocket_url: Option<String>,
+    ) -> (MagicblockRpcClient, Transaction, Arc<AtomicUsize>) {
         let sends = Arc::new(AtomicUsize::new(0));
         let sender = CountingRpc {
             sends: sends.clone(),
@@ -914,7 +939,17 @@ mod tests {
             ..Transaction::default()
         };
 
-        MagicblockRpcClient::from(rpc)
+        (
+            MagicblockRpcClient::new_with_websocket(Arc::new(rpc), websocket_url),
+            tx,
+            sends,
+        )
+    }
+
+    /// Sends one transaction to confirmation and returns how often it was submitted.
+    async fn submissions(hold: Duration, lands_on: usize) -> usize {
+        let (client, tx, sends) = counting_client(hold, lands_on, None);
+        client
             .send_transaction(&tx, &MagicBlockSendTransactionConfig::ensure_committed())
             .await
             .unwrap();
@@ -930,5 +965,76 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn does_not_resend_while_the_first_send_is_in_flight() {
         assert_eq!(submissions(Duration::from_secs(10), 1).await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stops_resending_at_the_deadline_while_the_outcome_is_pending() {
+        let (client, tx, sends) = counting_client(Duration::ZERO, usize::MAX, None);
+        let config = MagicBlockSendTransactionConfig::SendAndConfirm {
+            wait_for_processed_level: Some(Duration::from_secs(3)),
+            check_for_processed_interval: None,
+            wait_for_commitment_level: None,
+            check_for_commitment_interval: None,
+            wait_for_blockhash_to_become_valid: None,
+        };
+        // After the processed timeout, the client reads this cache to report the error.
+        let cache = client.cache.clone();
+        let guard = cache.blockhash.lock().await;
+        let send = tokio::spawn(async move { client.send_transaction(&tx, &config).await });
+
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(sends.load(Ordering::Relaxed), 2);
+        tokio::time::sleep(3 * REBROADCAST_INTERVAL).await;
+        assert_eq!(sends.load(Ordering::Relaxed), 2);
+        assert!(!send.is_finished());
+
+        drop(guard);
+        assert!(matches!(
+            send.await.unwrap(),
+            Err(MagicBlockRpcClientError::CannotGetTransactionSignatureStatus(sig, _))
+                if sig == Signature::default()
+        ));
+    }
+
+    #[tokio::test]
+    async fn returns_websocket_confirmation_without_an_unsubscribe_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (client, tx, sends) = counting_client(Duration::ZERO, usize::MAX, Some(url));
+        let config = MagicBlockSendTransactionConfig::ensure_committed();
+
+        let confirm = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let message = socket.next().await.unwrap().unwrap();
+            let request: json::Value = json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(request["method"], "signatureSubscribe");
+            let subscribed = json!({"jsonrpc": "2.0", "id": request["id"], "result": 1});
+            let notification = json!({
+                "jsonrpc": "2.0",
+                "method": "signatureNotification",
+                "params": {
+                    "subscription": 1,
+                    "result": {"context": {"slot": 1}, "value": {"err": null}}
+                }
+            });
+            for response in [subscribed, notification] {
+                socket.send(Message::text(response.to_string())).await.unwrap();
+            }
+            socket // Keep the connection open without acknowledging the unsubscribe.
+        };
+        let (outcome, mut socket) = timeout(REBROADCAST_INTERVAL, async {
+            tokio::join!(client.send_transaction(&tx, &config), confirm)
+        })
+        .await
+        .expect("confirmation should return before the first resend");
+        assert_eq!(outcome.unwrap().into_signature(), Signature::default());
+
+        let message = timeout(REBROADCAST_INTERVAL, socket.next()).await.unwrap().unwrap().unwrap();
+        let request: json::Value = json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(request["method"], "signatureUnsubscribe");
+        tokio::time::pause();
+        tokio::time::sleep(2 * REBROADCAST_INTERVAL).await;
+        assert_eq!(sends.load(Ordering::Relaxed), 1);
     }
 }

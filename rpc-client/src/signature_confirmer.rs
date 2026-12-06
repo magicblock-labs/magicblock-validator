@@ -25,6 +25,7 @@ use tracing::*;
 const DEFAULT_SIGNATURE_STATUS_BATCH_SIZE: usize = 256;
 const DEFAULT_STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_WS_FALLBACK_DELAY: Duration = Duration::from_secs(2);
+const WS_UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_POLL_COALESCE_DELAY: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Debug)]
@@ -187,7 +188,12 @@ impl SignatureConfirmer {
                     .await;
             }
         };
-        let mut unsubscribe = Some(unsubscribe);
+        // The server may never acknowledge cleanup. Return the status or start polling immediately.
+        let unsubscribe_in_background = move || {
+            tokio::spawn(async move {
+                let _ = timeout(WS_UNSUBSCRIBE_TIMEOUT, unsubscribe()).await;
+            });
+        };
         metrics::inc_rpc_client_signature_ws_subscribe_count();
 
         let fallback_delay = fallback_delay.saturating_sub(start.elapsed());
@@ -206,17 +212,13 @@ impl SignatureConfirmer {
                     match notification {
                         Some(notification) => {
                             if let Some(status) = Self::status_from_websocket_notification(notification.value) {
-                                if let Some(unsubscribe) = unsubscribe.take() {
-                                    unsubscribe().await;
-                                }
+                                unsubscribe_in_background();
                                 metrics::inc_rpc_client_signature_ws_notification_count();
                                 return Some(status);
                             }
                         }
                         None => {
-                            if let Some(unsubscribe) = unsubscribe.take() {
-                                unsubscribe().await;
-                            }
+                            unsubscribe_in_background();
                             let remaining = timeout_duration.saturating_sub(start.elapsed());
                             return self
                                 .wait_with_batched_polling(
@@ -230,9 +232,7 @@ impl SignatureConfirmer {
                     }
                 }
                 status = &mut fallback => {
-                    if let Some(unsubscribe) = unsubscribe.take() {
-                        unsubscribe().await;
-                    }
+                    unsubscribe_in_background();
                     return status;
                 }
             }
