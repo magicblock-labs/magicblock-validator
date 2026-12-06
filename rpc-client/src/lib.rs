@@ -646,9 +646,17 @@ impl MagicblockRpcClient {
         tx: &impl SerializableTransaction,
         config: &MagicBlockSendTransactionConfig,
     ) -> MagicBlockRpcClientResult<MagicBlockSendTransactionOutcome> {
-        // An RPC node forwards a transaction to the upcoming leaders once, so one that
-        // meets skipped slots is lost. Resend the signed bytes until the outcome is
-        // known: they keep their signature, so the transaction executes at most once.
+        let sig = self
+            .client
+            .send_transaction_with_config(tx, SEND_TRANSACTION_CONFIG)
+            .await
+            .map_err(|e| MagicBlockRpcClientError::SendTransaction(Box::new(e)))?;
+
+        // An RPC node may forward a transaction to the upcoming leaders only once, so
+        // one that meets skipped slots is lost. Once the node has accepted it, resend
+        // the signed bytes until the outcome is known: they keep their signature, so
+        // the transaction executes at most once. An unanswered or failed send is not
+        // resent here: some callers answer a failed send by signing a new transaction.
         let rebroadcast = async {
             loop {
                 tokio::time::sleep(REBROADCAST_INTERVAL).await;
@@ -656,22 +664,17 @@ impl MagicblockRpcClient {
             }
         };
         tokio::select! {
-            outcome = self.send_transaction_once(tx, config) => outcome,
+            outcome = self.await_outcome(sig, tx, config) => outcome,
             () = rebroadcast => unreachable!("rebroadcast only ends when dropped"),
         }
     }
 
-    async fn send_transaction_once(
+    async fn await_outcome(
         &self,
+        sig: Signature,
         tx: &impl SerializableTransaction,
         config: &MagicBlockSendTransactionConfig,
     ) -> MagicBlockRpcClientResult<MagicBlockSendTransactionOutcome> {
-        let sig = self
-            .client
-            .send_transaction_with_config(tx, SEND_TRANSACTION_CONFIG)
-            .await
-            .map_err(|e| MagicBlockRpcClientError::SendTransaction(Box::new(e)))?;
-
         let MagicBlockSendTransactionConfig::SendAndConfirm {
             wait_for_processed_level,
             check_for_processed_interval,
@@ -867,17 +870,22 @@ mod tests {
 
     use super::*;
 
-    /// Loses the first submission: the transaction lands only once it is resent.
-    struct DroppingRpc(Arc<AtomicUsize>);
+    /// Answers each submission after `hold`; the transaction lands on submission `lands_on`.
+    struct CountingRpc {
+        sends: Arc<AtomicUsize>,
+        hold: Duration,
+        lands_on: usize,
+    }
 
     #[async_trait]
-    impl RpcSender for DroppingRpc {
+    impl RpcSender for CountingRpc {
         async fn send(&self, request: RpcRequest, _: json::Value) -> RpcResult<json::Value> {
             if request == RpcRequest::SendTransaction {
-                self.0.fetch_add(1, Ordering::Relaxed);
+                self.sends.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(self.hold).await;
                 return Ok(json!(Signature::default().to_string()));
             }
-            let landed = (self.0.load(Ordering::Relaxed) > 1).then(|| {
+            let landed = (self.sends.load(Ordering::Relaxed) >= self.lands_on).then(|| {
                 json!({ "slot": 1, "confirmations": null, "err": null, "status": { "Ok": null } })
             });
             Ok(json!({ "context": { "slot": 1 }, "value": [landed] }))
@@ -888,14 +896,19 @@ mod tests {
         }
 
         fn url(&self) -> String {
-            "dropping".to_string()
+            "counting".to_string()
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn resends_until_the_transaction_lands() {
+    /// Sends one transaction to confirmation and returns how often it was submitted.
+    async fn submissions(hold: Duration, lands_on: usize) -> usize {
         let sends = Arc::new(AtomicUsize::new(0));
-        let rpc = RpcClient::new_sender(DroppingRpc(sends.clone()), RpcClientConfig::default());
+        let sender = CountingRpc {
+            sends: sends.clone(),
+            hold,
+            lands_on,
+        };
+        let rpc = RpcClient::new_sender(sender, RpcClientConfig::default());
         let tx = Transaction {
             signatures: vec![Signature::default()],
             ..Transaction::default()
@@ -906,6 +919,16 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(sends.load(Ordering::Relaxed), 2);
+        sends.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resends_until_the_transaction_lands() {
+        assert_eq!(submissions(Duration::ZERO, 2).await, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn does_not_resend_while_the_first_send_is_in_flight() {
+        assert_eq!(submissions(Duration::from_secs(10), 1).await, 1);
     }
 }
