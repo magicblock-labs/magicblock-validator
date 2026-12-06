@@ -297,6 +297,46 @@ async fn test_get_token_account_balance() {
     );
 }
 
+/// `getTokenAccountBalance` must apply the mint's UI amount extensions, as the
+/// parsed account encoding already does.
+#[tokio::test]
+async fn test_get_token_account_balance_applies_scaled_ui_amount() {
+    let env = RpcTestEnv::new().await;
+    let token_account = env.create_scaled_ui_token_account(Pubkey::new_unique(), 2.0);
+
+    let balance = env
+        .rpc
+        .get_token_account_balance(&token_account)
+        .await
+        .expect("failed to fetch balance for scaled ui amount token account");
+
+    assert_eq!(balance.amount, RpcTestEnv::TOKEN_AMOUNT.to_string());
+    assert_eq!(balance.decimals, 9);
+    assert_eq!(
+        balance.ui_amount,
+        Some(20.0),
+        "the mint's multiplier of 2.0 should scale a raw amount of 10 tokens to 20"
+    );
+}
+
+/// The native mint's decimals come from the protocol, so a wrapped SOL balance
+/// resolves without the mint being present locally.
+#[tokio::test]
+async fn test_get_token_account_balance_resolves_native_mint() {
+    let env = RpcTestEnv::new().await;
+    let token_account = env.create_native_token_account(Pubkey::new_unique());
+
+    let balance = env
+        .rpc
+        .get_token_account_balance(&token_account)
+        .await
+        .expect("failed to fetch balance for wrapped sol token account");
+
+    assert_eq!(balance.amount, RpcTestEnv::TOKEN_AMOUNT.to_string());
+    assert_eq!(balance.decimals, 9);
+    assert_eq!(balance.ui_amount, Some(10.0));
+}
+
 #[tokio::test]
 async fn test_get_token_account_balance_emits_remote_account_claims_header_zero_for_bank_hit() {
     let env = RpcTestEnv::new().await;

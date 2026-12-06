@@ -190,7 +190,11 @@ impl AccountEncoder {
 }
 
 impl TokenMint {
-    fn resolve(
+    pub(crate) fn new(program: Pubkey, address: Pubkey) -> Self {
+        Self { address, program }
+    }
+
+    pub(crate) fn resolve(
         self,
         load: impl FnOnce(Self) -> Option<SplTokenAdditionalDataV2>,
     ) -> Option<SplTokenAdditionalDataV2> {

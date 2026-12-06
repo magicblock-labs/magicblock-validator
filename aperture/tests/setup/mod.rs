@@ -17,13 +17,24 @@ use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_signature::Signature;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
-use spl_token_2022::state::{Account as TokenAccount, AccountState, Mint};
+use spl_token_2022::{
+    extension::{
+        BaseStateWithExtensionsMut, ExtensionType, PodStateWithExtensionsMut,
+        scaled_ui_amount::ScaledUiAmountConfig,
+    },
+    pod::PodMint,
+    state::{Account as TokenAccount, AccountState, Mint},
+};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use v42_calculator_interface::builder::Expr;
 
 pub(crate) const TOKEN_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+pub(crate) const TOKEN_2022_PROGRAM_ID: Pubkey =
+    Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+pub(crate) const NATIVE_MINT: Pubkey =
+    Pubkey::from_str_const("So11111111111111111111111111111111111111112");
 pub(crate) const PROGRAM_ID: Pubkey = V42_ID;
 pub(crate) const REMOTE_ACCOUNT_CLAIMS_HEADER: &str = "X-MB-Remote-Account-Claims";
 
@@ -182,6 +193,58 @@ impl RpcTestEnv {
         .expect("pack token account");
         let key = Pubkey::new_unique();
         self.store(key, TOKEN_PROGRAM_ID, data);
+        key
+    }
+
+    /// Stores a Token-2022 mint carrying a scaled UI amount multiplier, plus an
+    /// account holding [`Self::TOKEN_AMOUNT`] of it.
+    pub(crate) fn create_scaled_ui_token_account(&self, owner: Pubkey, multiplier: f64) -> Pubkey {
+        let mint = Pubkey::new_unique();
+        let len =
+            ExtensionType::try_calculate_account_len::<PodMint>(&[ExtensionType::ScaledUiAmount])
+                .expect("calculate scaled ui amount mint length");
+        let mut data = vec![0; len];
+        {
+            let mut state = PodStateWithExtensionsMut::<PodMint>::unpack_uninitialized(&mut data)
+                .expect("unpack uninitialized mint");
+            let config = state
+                .init_extension::<ScaledUiAmountConfig>(true)
+                .expect("init scaled ui amount extension");
+            config.multiplier = multiplier.into();
+            config.new_multiplier = multiplier.into();
+            state.base.decimals = 9;
+            state.base.is_initialized = true.into();
+            state.base.supply = Self::TOKEN_AMOUNT.into();
+            state.init_account_type().expect("init mint account type");
+        }
+        self.store(mint, TOKEN_2022_PROGRAM_ID, data);
+        self.store_token_account(mint, owner, TOKEN_2022_PROGRAM_ID)
+    }
+
+    /// Stores an account holding wrapped SOL without storing the native mint, which
+    /// the validator has no reason to clone.
+    pub(crate) fn create_native_token_account(&self, owner: Pubkey) -> Pubkey {
+        self.store_token_account(NATIVE_MINT, owner, TOKEN_PROGRAM_ID)
+    }
+
+    fn store_token_account(&self, mint: Pubkey, owner: Pubkey, program: Pubkey) -> Pubkey {
+        let mut data = vec![0; TokenAccount::LEN];
+        TokenAccount::pack(
+            TokenAccount {
+                mint,
+                owner,
+                amount: Self::TOKEN_AMOUNT,
+                delegate: None.into(),
+                state: AccountState::Initialized,
+                is_native: None.into(),
+                delegated_amount: 0,
+                close_authority: None.into(),
+            },
+            &mut data,
+        )
+        .expect("pack token account");
+        let key = Pubkey::new_unique();
+        self.store(key, program, data);
         key
     }
 
