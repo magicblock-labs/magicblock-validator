@@ -4240,10 +4240,12 @@ dependencies = [
  "solana-rpc-client",
  "solana-rpc-client-api",
  "solana-signature",
+ "solana-transaction",
  "solana-transaction-error",
  "solana-transaction-status-client-types",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 
