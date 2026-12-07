@@ -853,13 +853,13 @@ mod tests {
         let action_account = Pubkey::new_unique();
         let destination_program = Pubkey::new_unique();
 
-        let (mut accounts_data, mut transaction_accounts, _) =
-            prepare_schedule_accounts(&payer, false, false, None);
+        let (mut accounts_data, mut transaction_accounts, fee_vault) =
+            prepare_schedule_accounts(&payer, true, false, Some(true));
         let ix = schedule_action_only_bundle_instruction(
             &payer.pubkey(),
             action_account,
             destination_program,
-            None,
+            fee_vault,
         );
 
         extend_transaction_accounts_from_ix(&ix, &mut accounts_data, &mut transaction_accounts);
