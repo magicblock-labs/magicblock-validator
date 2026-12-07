@@ -16,41 +16,40 @@ Leaving the version empty promotes the current RC to stable, or selects the
 next patch for a stable version. The workflow rejects versions that are not
 newer, existing release branches, and existing tags.
 
-It opens a `release/v<version>` PR targeting the selected release line, aligns
-package versions, and updates local package versions in the Cargo lockfiles
-without re-resolving third-party dependencies. It builds the root workspace and
-`test-integration` when present, using `--locked`. These builds do not replace
-the PR's test gates. A version branch needs these workflows before it can cut
-a release.
+This is a shortcut for opening a `release/v<version>` PR on the selected
+release line. It aligns package versions and updates the workspace lockfiles,
+rejecting changes to third-party dependency pins. It does not compile or
+publish anything. A version branch needs these workflows before it can cut a
+release.
 
 Review the complete diff: version alignment also refreshes selected auxiliary
 npm dependencies.
 
 ## Validate and publish
 
-1. Wait for the PR checks, then merge the release PR into its release line.
-   The [tag workflow](../.github/workflows/release-tag.yml)
-   creates an annotated tag at the commit that introduced the version and opens
-   a draft GitHub Release. Do not create validator `v*` release tags manually.
-2. For a stable release, run the
+1. Wait for the PR checks, then merge the version bump as the tip of the release
+   line. After the merged commit passes CI, the
+   [staging workflow](../.github/workflows/release-tag.yml) builds and packages
+   a stable release from that exact commit. It creates the annotated tag and
+   attaches the binaries to a draft GitHub Release. Do not create validator
+   `v*` release tags manually. Testing-only RCs get a draft prerelease without
+   building or publishing packages.
+2. Review the staging results, draft assets, tag target, and release notes.
+   Keep the generated staging reference in the notes; it pins the exact npm
+   bundle. If packing the wrapper failed, the draft still gets the native
+   assets but isn't ready to publish. Rerun the failed jobs on the original
+   CI run to complete the bundle without rebuilding the native binaries.
+3. Click **Publish release** for a stable draft. The
    [package publishing workflow](../.github/workflows/publish-packages.yml)
-   from `master` or a matching version branch with `release_version` set to
-   the draft's tag, `v<version>`. It verifies the tagged version and branch
-   ancestry, then builds and dry-runs publication from the tagged commit.
-   Wait for the dry run to pass.
-3. Review the draft's tag target and release notes. Publish the stable release
-   to trigger actual distribution. Keep testing-only RCs as draft prereleases;
-   RC/prerelease builds do not publish binaries or npm packages.
-4. Verify successful jobs and expected versions in each destination: GitHub
+   verifies the staging run and publishes the same npm tarballs without
+   rebuilding. Rerunning a partial publication verifies any already published
+   package against its staged tarball before reusing it.
+4. Verify the results in each destination: GitHub
    binaries for the validator, verifier, operator CLI, and TUI, plus the
    platform-independent `v42_calculator_program.so`; platform and wrapper npm
    packages. A GitHub Release alone does not prove that every output published.
 
-Publication reuses the dry run's binaries for that exact tag commit and builds
-from the tag if the cache misses. Dispatching the dry run from `master` also
-warms its Cargo cache so later releases can reuse unchanged dependencies.
-
-The publishing workflow reuses or builds v42 from the Engine revision in the
+The staging workflow reuses or builds v42 from the Engine revision in the
 validator's `Cargo.lock`. Deployment hosts download the ELF from the same release
 as the native binaries; they do not need an SBF toolchain.
 
@@ -58,9 +57,6 @@ The highest published stable version uses npm `latest` and the latest GitHub
 Release designation. Older patch releases use an npm tag such as
 `release-2.0` without replacing `latest`. v1 releases use npm `legacy` and
 never replace the latest GitHub Release.
-
-Pushes to `release/v*` only run version-alignment validation; they do not run the
-package dry run or publish artifacts.
 
 ## Magic program API releases
 
@@ -87,6 +83,5 @@ manifest and template, and queries npm for the latest VRF oracle, RPC router,
 query-filtering service, and Hydra cranker packages. Failed queries retain existing versions.
 It does not generate crates or refresh Cargo lockfiles.
 
-**`--check` also writes files and queries npm** before checking manifest
-differences. A newly published auxiliary dependency can therefore cause the
-check to fail after preparation.
+`--check` only checks the committed validator package versions. It does not
+write files or contact npm.
