@@ -6,6 +6,8 @@ printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN:?missing npm t
 version="${RELEASE_VERSION#v}"
 result=0
 for package in "$@"; do
+    # npm can interpret a relative tarball path as a GitHub repository shorthand.
+    package="$(realpath -- "$package")"
     manifest="$(tar -xOzf "$package" package/package.json)"
     if ! spec="$(jq -er --arg version "$version" '
         select(.version == $version) | .name + "@" + .version
