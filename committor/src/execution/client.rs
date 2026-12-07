@@ -10,7 +10,6 @@ use rpc_client::{
         map_magicblock_client_error, send_transaction_with_retries,
     },
 };
-use solana_commitment_config::CommitmentConfig;
 use solana_hash::Hash;
 use solana_keypair::Keypair;
 use solana_message::VersionedMessage;
@@ -142,7 +141,7 @@ impl IntentExecutionClient {
     }
 
     /// Queries the full transaction history for the given signatures and
-    /// filters each result down to `commitment_config`.
+    /// filters each result down to the client's commitment.
     /// Each entry is `None` if the signature was never included in a block,
     /// or if it landed but hasn't yet reached the configured commitment
     /// level - callers must not treat such an entry as final, since a
@@ -152,7 +151,6 @@ impl IntentExecutionClient {
     pub(in crate::execution) async fn get_signature_statuses_with_history_at_commitment(
         &self,
         signatures: &[Signature],
-        commitment_config: CommitmentConfig,
     ) -> MagicBlockRpcClientResult<Vec<Option<Result<(), TransactionError>>>> {
         let _timer = metrics::start_rpc_client_signature_history_timer();
         let response = self
@@ -167,7 +165,7 @@ impl IntentExecutionClient {
             .map(|status| {
                 status.and_then(|status| {
                     status
-                        .satisfies_commitment(commitment_config)
+                        .satisfies_commitment(self.rpc_client.commitment())
                         .then(|| status.err.map_or(Ok(()), Err))
                 })
             })

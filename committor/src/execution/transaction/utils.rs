@@ -5,7 +5,6 @@ use mbv_core::{
     traits::{ActionError, ActionResult, ActionsCallbackScheduler},
 };
 use program::outbox::PendingTransaction;
-use solana_commitment_config::CommitmentConfig;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
@@ -107,10 +106,7 @@ pub(in crate::execution) async fn check_pending_signature(
         .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
 
     let statuses = client
-        .get_signature_statuses_with_history_at_commitment(
-            std::slice::from_ref(&pending.signature),
-            CommitmentConfig::finalized(),
-        )
+        .get_signature_statuses_with_history_at_commitment(std::slice::from_ref(&pending.signature))
         .await
         .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
 

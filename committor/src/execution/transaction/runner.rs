@@ -251,9 +251,6 @@ impl<'a> TransactionExecutor<'a> {
                 .send_signed_tx_with_retries(&prepared_transaction, &self.current.tasks)
                 .await;
 
-            // Result returned, cleanup pending signature
-            self.pending_transaction = None;
-
             let execution_err = match execution_result {
                 Ok(()) => {
                     self.report.progress.transaction = TransactionProgress::Confirmed(*signature);
@@ -261,8 +258,10 @@ impl<'a> TransactionExecutor<'a> {
                 }
                 Err(err) => err,
             };
+            // An unresolved signature stays pending: it is resolved before any resend.
             if execution_err.is_rejected() {
                 self.report.progress.transaction = TransactionProgress::Rejected(*signature);
+                self.pending_transaction = None;
             }
             let flow = self.recover(&execution_err).await?;
             if flow.is_break() {
