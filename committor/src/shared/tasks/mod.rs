@@ -117,7 +117,7 @@ pub struct UndelegateTask {
 impl UndelegateTask {
     pub fn instruction(&self, validator: &Pubkey) -> Result<Instruction, DataLayoutError> {
         if let DelegationVersion::V2 { cluster } = self.version {
-            return dpi::instruction_builder::undelegate(
+            return dpi::instruction::undelegate(
                 *validator,
                 self.delegated_account,
                 self.owner_program,
