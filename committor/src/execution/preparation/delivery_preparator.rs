@@ -754,7 +754,7 @@ mod tests {
                     );
                     upload.awaiting_confirmation = true;
                     match instruction.data[0] {
-                        tag if tag == dpi::DlpV2Instruction::WriteStateBuffer as u8 => {
+                        tag if tag == dpi::Instruction::WriteStateBuffer as u8 => {
                             let args =
                                 dpi::WriteStateBufferArgs::decode(&instruction.data[1..]).unwrap();
                             assert_eq!(args.offset() as usize, upload.buffer.payload.len());
@@ -765,7 +765,7 @@ mod tests {
                                 upload.buffer.payload.len() == args.total_len() as usize;
                             upload.present = true;
                         }
-                        tag if tag == dpi::DlpV2Instruction::CloseStateBuffer as u8 => {
+                        tag if tag == dpi::Instruction::CloseStateBuffer as u8 => {
                             let buffer = &upload.buffer;
                             assert_eq!(
                                 keys[instruction.accounts[1] as usize],

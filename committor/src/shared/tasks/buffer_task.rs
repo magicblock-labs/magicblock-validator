@@ -96,7 +96,7 @@ impl BufferPreparation {
                     data_chunk: chunk.to_vec(),
                     commit_id: self.commit_id,
                 })),
-                DelegationVersion::V2 { .. } => Ok(dpi::instruction_builder::write_state_buffer(
+                DelegationVersion::V2 { .. } => Ok(dpi::instruction::write_state_buffer(
                     *authority,
                     *authority,
                     self.pubkey,
@@ -152,7 +152,7 @@ impl BufferCleanup {
     pub(crate) fn instruction(&self, authority: &Pubkey) -> Result<Instruction, DataLayoutError> {
         if matches!(self.version, DelegationVersion::V2 { .. }) {
             // The committor funds its own buffers, so it is also the stored rent payer.
-            return dpi::instruction_builder::close_state_buffer(
+            return dpi::instruction::close_state_buffer(
                 *authority,
                 self.pubkey,
                 checked_v2_commit_seq(self.commit_id)?,

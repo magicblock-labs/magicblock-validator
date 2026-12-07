@@ -50,7 +50,7 @@ impl CommitFinalizeTask {
         let target_data_len = u32::try_from(self.committed_account.account.data.len())
             .map_err(|_| DataLayoutError::InvalidDataLength)?;
         let current_data_len = self.current_data_len.ok_or(DataLayoutError::InvalidDataLength)?;
-        let step_count = dpi::instruction_builder::resize_delegated_account_step_count(
+        let step_count = dpi::instruction::resize_delegated_account_step_count(
             current_data_len,
             target_data_len as usize,
         );
@@ -86,7 +86,7 @@ impl CommitFinalizeTask {
 
         if let DelegationVersion::V2 { cluster } = self.version {
             let commit_seq = checked_v2_commit_seq(self.commit_id)?;
-            return dpi::instruction_builder::commit_finalize(
+            return dpi::instruction::commit_finalize(
                 *validator,
                 cluster,
                 self.committed_account.pubkey,
@@ -129,7 +129,7 @@ impl CommitFinalizeTask {
     ) -> Result<Instruction, DataLayoutError> {
         if let DelegationVersion::V2 { cluster } = self.version {
             let commit_seq = checked_v2_commit_seq(self.commit_id)?;
-            return dpi::instruction_builder::commit_finalize_from_buffer(
+            return dpi::instruction::commit_finalize_from_buffer(
                 *validator,
                 cluster,
                 self.committed_account.pubkey,
@@ -243,7 +243,7 @@ impl ResizeDelegatedAccountTask {
     pub(crate) const COMPUTE_UNITS: u32 = 30_000;
 
     pub(crate) fn instruction(&self, validator: &Pubkey) -> Result<Instruction, DataLayoutError> {
-        dpi::instruction_builder::resize_delegated_account(
+        dpi::instruction::resize_delegated_account(
             *validator,
             self.cluster,
             self.delegated_account,
