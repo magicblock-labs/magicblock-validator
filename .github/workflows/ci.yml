@@ -23,20 +23,42 @@ concurrency:
 jobs:
   format:
     name: Formatting
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
+    outputs:
+      release-tag: ${{ steps.release.outputs.tag }}
     steps:
       - name: Checkout this magicblock-validator
         uses: actions/checkout@v5
         with:
           path: magicblock-validator
+          fetch-depth: 2
+          persist-credentials: false
 
       - name: Install Rust toolchain
         run: rustup toolchain install
 
       - run: cargo fmt --check
 
+      - name: Check package versions
+        run: .github/version-align.sh --check
+
+      - name: Detect a release version bump
+        id: release
+        if: github.event_name == 'push'
+        run: |
+          tag="v$(.github/scripts/workspace-version.sh)"
+          previous="$(.github/scripts/workspace-version.sh HEAD^)"
+          if [[ "$tag" == "v$previous" ]]; then
+            exit 0
+          fi
+          source .github/scripts/release-line.sh
+          release_branch_matches "$GITHUB_REF_NAME" "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   lint:
     name: Lint
+    if: github.event_name != 'release'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - name: Checkout this magicblock-validator
@@ -52,7 +74,7 @@ jobs:
 
       - uses: ./magicblock-validator/.github/actions/setup-solana
 
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
       - uses: ./magicblock-validator/.github/actions/save-build-cache
         with:
@@ -61,6 +83,7 @@ jobs:
 
   unit-tests:
     name: Unit tests
+    if: github.event_name != 'release'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - name: Checkout this magicblock-validator
@@ -87,7 +110,7 @@ jobs:
           sudo prlimit --pid $$ --nofile=1048576:1048576
           sudo sysctl fs.inotify.max_user_instances=1280
           sudo sysctl fs.inotify.max_user_watches=655360
-          cargo nextest run
+          cargo nextest run --locked
 
       - uses: ./magicblock-validator/.github/actions/save-build-cache
         with:
@@ -96,6 +119,7 @@ jobs:
 
   correctness:
     name: RedSuite correctness
+    if: github.event_name != 'release'
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
@@ -111,6 +135,7 @@ jobs:
 
   security:
     name: RedSuite security
+    if: github.event_name != 'release'
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
@@ -123,6 +148,17 @@ jobs:
         with:
           family: redhat
           clone-url: ${{ secrets.REDSUITE_CLONE_URL }}
+
+  stage-release:
+    name: Stage release
+    needs: [format, lint, unit-tests, correctness, security]
+    if: needs.format.outputs.release-tag != ''
+    uses: ./.github/workflows/release-tag.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.format.outputs.release-tag }}
+    secrets: inherit
 
   benchmarks:
     name: RedSuite benchmarks
