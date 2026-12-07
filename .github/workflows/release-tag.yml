@@ -1,35 +1,225 @@
-name: Tag release
+name: Stage release
 
-# Every workspace version is tagged once, on the release-branch push that introduces it,
-# with a draft release to publish. Release tags are never created by hand.
-
-"on":
-  push:
-    branches:
-      - master
-      - 'V[0-9]*'
-  workflow_dispatch:
-
-concurrency:
-  group: release-tag-${{ github.ref_name }}
-  cancel-in-progress: false
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Version tag for the validated release-line commit
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  RELEASE_BINARIES: magicblock-validator magicblock-verifier magicblock magicblock-validator-tui
 
 jobs:
-  tag-release:
-    name: Tag release
+  binaries:
+    name: Build release binaries
+    if: "!contains(inputs.tag, '-rc.')"
+    runs-on: ${{ matrix.build.OS }}
+    strategy:
+      fail-fast: false
+      matrix:
+        build:
+          - {
+            NAME: linux-x64-glibc,
+            OS: ubuntu-latest,
+            TARGET: x86_64-unknown-linux-gnu
+          }
+          - {
+            NAME: linux-arm64-glibc,
+            OS: arm64,
+            TARGET: aarch64-unknown-linux-gnu
+          }
+          - {
+            NAME: darwin-x64,
+            OS: macos-15-intel,
+            TARGET: x86_64-apple-darwin
+          }
+          - {
+            NAME: darwin-arm64,
+            OS: macos-latest,
+            TARGET: aarch64-apple-darwin
+          }
+
+    steps:
+      - name: Checkout this magicblock-validator
+        uses: actions/checkout@v5
+        with:
+          path: magicblock-validator
+          persist-credentials: false
+
+      - uses: ./magicblock-validator/.github/actions/build-release-binaries
+        with:
+          target: ${{ matrix.build.TARGET }}
+          runner-label: ${{ matrix.build.OS }}
+
+      - name: Package the native release
+        working-directory: magicblock-validator
+        shell: bash
+        env:
+          ASSET_SUFFIX: ${{ matrix.build.NAME }}
+        run: |
+          set -euo pipefail
+          bin="ephemeral-validator"
+          export node_os="${ASSET_SUFFIX%%-*}"
+          arch="${ASSET_SUFFIX#*-}"
+          export node_arch="${arch%%-*}"
+          export node_pkg="${bin}-${node_os}-${node_arch}"
+          mkdir -p "${node_pkg}/bin"
+          envsubst < .github/packages/npm-package/package.json.tmpl > "${node_pkg}/package.json"
+          cp "release-dist/magicblock-validator" "${node_pkg}/bin/${bin}"
+          mkdir -p ../release-binaries ../release-npm
+          for artifact in $RELEASE_BINARIES; do
+            cp "release-dist/$artifact" "../release-binaries/$artifact-$ASSET_SUFFIX"
+          done
+          npm pack "./$node_pkg" --pack-destination ../release-npm
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-platform-${{ matrix.build.NAME }}
+          path: |
+            release-binaries/
+            release-npm/*.tgz
+          if-no-files-found: error
+          compression-level: 1
+          overwrite: true
+
+  v42:
+    name: Build release v42 calculator
+    if: "!contains(inputs.tag, '-rc.')"
     runs-on: ubuntu-latest
     steps:
-      - name: Require branch ref
-        if: github.ref_type != 'branch'
+      - name: Checkout validator release
+        uses: actions/checkout@v5
+        with:
+          path: magicblock-validator
+          persist-credentials: false
+
+      - name: Resolve locked Engine revision
+        id: engine
+        working-directory: magicblock-validator
         shell: bash
         run: |
-          echo "::error::Tag releases from master or a version branch."
-          exit 1
+          set -euo pipefail
+          revision=$(python3 - <<'PY'
+          import tomllib
 
-      # A GitHub App token lets a tag ruleset restrict release tags to this workflow.
+          with open("Cargo.lock", "rb") as lockfile:
+              packages = tomllib.load(lockfile)["package"]
+          source = next(p["source"] for p in packages if p["name"] == "v42-calculator-interface")
+          print(source.rsplit("#", 1)[1])
+          PY
+          )
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      # Bump the format when the SBF build recipe changes.
+      - name: Restore release calculator
+        id: calculator
+        uses: actions/cache/restore@v6
+        with:
+          path: release-sbf/v42_calculator_program.so
+          key: >-
+            release-v42-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.engine.outputs.revision }}-${{
+              hashFiles('magicblock-validator/.github/actions/setup-solana/agave-version')
+            }}
+
+      - name: Check calculator
+        if: steps.calculator.outputs.cache-hit == 'true'
+        id: sbf
+        shell: bash
+        run: |
+          if [[ -s release-sbf/v42_calculator_program.so ]]; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Engine
+        if: steps.sbf.outputs.ready != 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: magicblock-labs/magicblock-engine
+          ref: ${{ steps.engine.outputs.revision }}
+          path: magicblock-engine
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        if: steps.sbf.outputs.ready != 'true'
+        working-directory: magicblock-engine
+        shell: bash
+        run: rustup toolchain install
+
+      - uses: ./magicblock-validator/.github/actions/setup-solana
+        if: steps.sbf.outputs.ready != 'true'
+
+      - name: Build v42 calculator
+        if: steps.sbf.outputs.ready != 'true'
+        working-directory: magicblock-engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          output="$GITHUB_WORKSPACE/release-sbf"
+          mkdir -p "$output"
+          env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo build-sbf \
+            --manifest-path programs/v42-calculator-program/Cargo.toml \
+            --arch v3 --sbf-out-dir "$output" -- --locked
+          test -s "$output/v42_calculator_program.so"
+
+      - name: Save release calculator
+        if: steps.sbf.outputs.ready != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: release-sbf/v42_calculator_program.so
+          key: ${{ steps.calculator.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-binaries-v42
+          path: release-sbf/v42_calculator_program.so
+          if-no-files-found: error
+          overwrite: true
+
+  wrapper:
+    name: Pack npm wrapper
+    if: "!contains(inputs.tag, '-rc.')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-solana
+        with:
+          sbf_tools: "false"
+
+      - name: Build and pack the npm wrapper
+        working-directory: .github/packages/npm-package
+        shell: bash
+        run: |
+          npm install --omit=optional
+          npm run build
+          npm pack ./lib --pack-destination "$RUNNER_TEMP"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-wrapper
+          path: ${{ runner.temp }}/magicblock-labs-ephemeral-validator-*.tgz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  draft:
+    name: Create release draft
+    needs: [binaries, v42, wrapper]
+    # A wrapper failure must remain visible without discarding the other outputs.
+    if: >-
+      ${{ !cancelled() && (contains(inputs.tag, '-rc.') ||
+          (needs.binaries.result == 'success' && needs.v42.result == 'success')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - name: Create release app token
         id: app-token
         if: vars.RELEASE_APP_ID != ''
@@ -39,57 +229,100 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
 
-      - name: Checkout release branch
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token || github.token }}
 
-      - name: Tag version and draft release
+      - uses: actions/download-artifact@v8
+        if: "!contains(inputs.tag, '-rc.')"
+        with:
+          pattern: release-platform-*
+          merge-multiple: true
+          path: release-stage
+
+      - uses: actions/download-artifact@v8
+        if: "!contains(inputs.tag, '-rc.')"
+        with:
+          name: release-binaries-v42
+          path: release-stage/release-binaries
+
+      - uses: actions/download-artifact@v8
+        if: needs.wrapper.result == 'success'
+        with:
+          name: release-wrapper
+          path: release-stage/release-npm/wrapper
+
+      - name: Save the npm bundle for publication
+        id: candidate
+        if: "!contains(inputs.tag, '-rc.')"
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-candidate-${{ github.run_attempt }}
+          path: release-stage/release-npm/
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Tag the validated commit and stage the draft
         shell: bash
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          TAG: ${{ inputs.tag }}
+          WRAPPER_RESULT: ${{ needs.wrapper.result }}
+          CANDIDATE_ID: ${{ steps.candidate.outputs.artifact-id }}
         run: |
           set -euo pipefail
+          source .github/scripts/release-line.sh
+          release_branch_matches "$GITHUB_REF_NAME" "$TAG"
+          [[ "v$(.github/scripts/workspace-version.sh)" == "$TAG" ]]
 
-          tag="v$(.github/scripts/workspace-version.sh)"
+          if tagged=$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}"); then
+            if [[ "$tagged" != "$GITHUB_SHA" ]]; then
+              echo "::error::$TAG already points to $tagged, not $GITHUB_SHA."
+              exit 1
+            fi
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag --annotate "$TAG" --message "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG"
+          fi
 
-          if [[ "$GITHUB_REF_NAME:$tag" == master:v1.* ]]; then
-            echo "Waiting for the first current-line release PR"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            options=(--draft --verify-tag --generate-notes)
+            if [[ "$TAG" == *-rc.* ]]; then
+              options+=(--prerelease)
+            fi
+            gh release create "$TAG" "${options[@]}" \
+              --target "$GITHUB_REF_NAME" --latest=false --title "$TAG"
+          fi
+          if [[ "$TAG" == *-rc.* ]]; then
             exit 0
           fi
-          source .github/scripts/release-line.sh
-          if ! release_branch_matches "$GITHUB_REF_NAME" "$tag"; then
-            echo "::error::Tag $tag does not match release branch $GITHUB_REF_NAME."
+
+          release=$(gh release view "$TAG" --json body,isDraft)
+          notes=$(jq -r .body <<< "$release")
+          if [[ "$notes" == *'<!-- release-ci: '* ]]; then
+            echo "$TAG already has a staged release candidate."
+            exit 0
+          fi
+          if [[ $(jq -r .isDraft <<< "$release") != true ]]; then
+            echo "::error::$TAG has already been published."
             exit 1
           fi
 
-          if tagged="$(git rev-parse --verify --quiet "refs/tags/${tag}^{commit}")"; then
-            if ! git merge-base --is-ancestor "$tagged" HEAD; then
-              echo "::error::${tag} points at ${tagged}, which is not on ${GITHUB_REF_NAME}. Move it to the release-branch commit that introduced ${tag}."
-              exit 1
-            fi
-            echo "${tag} is tagged at ${tagged}"
-          else
-            # Tag the commit that introduced the version, even when a later push
-            # is the first to get here.
-            introduced="$GITHUB_SHA"
-            while parent="$(git rev-parse --verify --quiet "${introduced}^")" &&
-              [[ "v$(.github/scripts/workspace-version.sh "$parent" 2> /dev/null)" == "$tag" ]]; do
-              introduced="$parent"
-            done
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag --annotate "$tag" --message "$tag" "$introduced"
-            git push origin "refs/tags/${tag}"
-            echo "Tagged ${tag} at ${introduced}" >> "$GITHUB_STEP_SUMMARY"
+          shopt -s nullglob
+          assets=(release-stage/release-binaries/*)
+          packages=(release-stage/release-npm/*.tgz)
+          if (( ${#assets[@]} != 17 || ${#packages[@]} != 4 )); then
+            echo "::error::Expected 17 GitHub assets and four platform npm packages."
+            exit 1
           fi
 
-          if ! gh release view "$tag" > /dev/null 2>&1; then
-            options=()
-            if [[ "$tag" == *-rc.* ]]; then
-              options+=(--prerelease)
-            fi
-            gh release create "$tag" --draft --verify-tag --generate-notes --target "$GITHUB_REF_NAME" --latest=false --title "$tag" "${options[@]}"
-            echo "Drafted release ${tag}; RC releases do not publish packages" >> "$GITHUB_STEP_SUMMARY"
+          gh release upload "$TAG" "${assets[@]}" --clobber
+          # Pin the immutable candidate ID; retryable build artifacts are not published directly.
+          printf '%s\n\n<!-- release-ci: %s %s -->\n' "$notes" "$GITHUB_RUN_ID" "${CANDIDATE_ID:?missing candidate}" |
+            gh release edit "$TAG" --notes-file -
+          if [[ "$WRAPPER_RESULT" != success ]]; then
+            echo "::warning::The npm wrapper was not staged. See the wrapper job before publishing."
           fi

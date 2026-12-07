@@ -19,9 +19,8 @@ permissions:
 jobs:
   prepare-release:
     name: Prepare release PR
-    runs-on: blacksmith-32vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     env:
-      HOST_CARGO_JOBS: "8"
       RELEASE_BASE_BRANCH: ${{ github.ref_name }}
     steps:
       - name: Require branch dispatch
@@ -36,7 +35,6 @@ jobs:
         uses: actions/checkout@v5
         with:
           path: magicblock-validator
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Determine release version
@@ -118,17 +116,11 @@ jobs:
 
           git switch --create "$release_branch"
           {
-            echo "CURRENT_VERSION=$current_version"
             echo "VERSION=$version"
             echo "RELEASE_BRANCH=$release_branch"
           } >> "$GITHUB_ENV"
 
           echo "Preparing v${version} from v${current_version} (base: ${RELEASE_BASE_BRANCH})" >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: ./magicblock-validator/.github/actions/setup-build-env
-        id: build-env
-        with:
-          cache-key: prepare-release
 
       - name: Set workspace version
         working-directory: magicblock-validator
@@ -159,62 +151,44 @@ jobs:
         shell: bash
         run: ./version-align.sh
 
-      # Re-resolving a lockfile can switch third-party versions (it paired five8 1.0.0
-      # with five8_core 0.1.2, which does not compile), so a release moves only the
-      # repository's own packages to the new version and builds the release branch.
-      - name: Set package versions in lockfiles
-        working-directory: magicblock-validator
-        shell: bash
-        run: |
-          set -euo pipefail
-          for lockfile in Cargo.lock test-integration/Cargo.lock; do
-            [[ -f "$lockfile" ]] || continue
-            awk -v from="$CURRENT_VERSION" -v to="$VERSION" '
-              BEGIN { RS = "" }
-              # First pass: local packages (no source) at the old version.
-              NR == FNR {
-                # The API version is independent, even when it matches the workspace.
-                if ($0 ~ /\nname = "magicblock-magic-program-api"\n/) next
-                if ($0 !~ /\nsource = / && index($0 "\n", "\nversion = \"" from "\"\n") && match($0, /\nname = "[^"]+"/))
-                  local[substr($0, RSTART + 9, RLENGTH - 10)] = 1
-                next
-              }
-              # Second pass: move them, and every reference pinned to them, to the new version.
-              {
-                block = $0
-                if (block !~ /\nsource = / && match(block, /\nname = "[^"]+"/) && substr(block, RSTART + 9, RLENGTH - 10) in local)
-                  block = swap(block, "\nversion = \"" from "\"", "\nversion = \"" to "\"")
-                for (name in local)
-                  block = swap(block, "\"" name " " from "\"", "\"" name " " to "\"")
-                printf "%s%s", (FNR > 1 ? "\n\n" : ""), block
-              }
-              END { print "" }
-              function swap(s, old, new,    i, out) {
-                out = ""
-                while ((i = index(s, old)) > 0) {
-                  out = out substr(s, 1, i - 1) new
-                  s = substr(s, i + length(old))
-                }
-                return out s
-              }
-            ' "$lockfile" "$lockfile" > "$lockfile.tmp"
-            mv "$lockfile.tmp" "$lockfile"
-          done
-
-      - name: Build workspaces
+      - name: Update workspace lockfiles
         working-directory: magicblock-validator
         shell: bash
         run: |
           set -euo pipefail
           for manifest in Cargo.toml test-integration/Cargo.toml; do
             [[ -f "$manifest" ]] || continue
-            cargo build --workspace --locked --manifest-path "$manifest" --jobs "$HOST_CARGO_JOBS"
-          done
+            cargo update --workspace --manifest-path "$manifest"
 
-      - uses: ./magicblock-validator/.github/actions/save-build-cache
-        with:
-          key: ${{ steps.build-env.outputs.save-key }}
-          path: ${{ steps.build-env.outputs.cache-paths }}
+            # Release preparation may bump local versions, but not dependency pins.
+            python3 - "$(dirname "$manifest")/Cargo.lock" <<'PYTHON'
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          lockfile = Path(sys.argv[1])
+
+          def external_pins(contents):
+              return {
+                  (p["name"], p["version"], p["source"], p.get("checksum", ""))
+                  for p in tomllib.loads(contents)["package"]
+                  if "source" in p
+              }
+
+          before = external_pins(subprocess.check_output(
+              ["git", "show", f"HEAD:{lockfile}"], text=True
+          ))
+          after = external_pins(lockfile.read_text())
+          if before != after:
+              print(f"{lockfile}: release bump changed external dependencies", file=sys.stderr)
+              for pin in sorted(before - after):
+                  print("-", *pin, file=sys.stderr)
+              for pin in sorted(after - before):
+                  print("+", *pin, file=sys.stderr)
+              sys.exit(1)
+          PYTHON
+          done
 
       - name: Commit and push release branch
         working-directory: magicblock-validator
