@@ -36,9 +36,9 @@ npm dependencies.
    building or publishing packages.
 2. Review the staging results, draft assets, tag target, and release notes.
    Keep the generated staging reference in the notes; it pins the exact npm
-   bundle. If staging failed before the draft was ready, rerun the failed jobs
-   on the original CI run. Review the wrapper result separately: if packing
-   the wrapper failed, the draft's bundle contains only the platform packages.
+   bundle. If packing the wrapper failed, the draft still gets the native
+   assets but isn't ready to publish. Rerun the failed jobs on the original
+   CI run to complete the bundle without rebuilding the native binaries.
 3. Click **Publish release** for a stable draft. The
    [package publishing workflow](../.github/workflows/publish-packages.yml)
    verifies the staging run and publishes the same npm tarballs without

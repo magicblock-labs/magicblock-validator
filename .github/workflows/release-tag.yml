@@ -255,7 +255,7 @@ jobs:
 
       - name: Save the npm bundle for publication
         id: candidate
-        if: "!contains(inputs.tag, '-rc.')"
+        if: needs.wrapper.result == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: release-candidate-${{ github.run_attempt }}
@@ -320,9 +320,16 @@ jobs:
           fi
 
           gh release upload "$TAG" "${assets[@]}" --clobber
-          # Pin the immutable candidate ID; retryable build artifacts are not published directly.
+          if [[ "$WRAPPER_RESULT" != success ]]; then
+            echo "::warning::Native assets are staged. Retry Pack npm wrapper before publishing."
+            exit 0
+          fi
+          wrapper=(release-stage/release-npm/wrapper/*.tgz)
+          if (( ${#wrapper[@]} != 1 )); then
+            echo "::error::Expected one staged wrapper package."
+            exit 1
+          fi
+
+          # Only a complete npm bundle is ready to publish.
           printf '%s\n\n<!-- release-ci: %s %s -->\n' "$notes" "$GITHUB_RUN_ID" "${CANDIDATE_ID:?missing candidate}" |
             gh release edit "$TAG" --notes-file -
-          if [[ "$WRAPPER_RESULT" != success ]]; then
-            echo "::warning::The npm wrapper was not staged. See the wrapper job before publishing."
-          fi

@@ -5,8 +5,8 @@ on:
     types: [published]
 
 concurrency:
-  group: publish-validator-${{ github.event.release.tag_name }}
-  cancel-in-progress: false
+  group: publish-validator
+  queue: max
 
 permissions:
   contents: read
@@ -95,6 +95,17 @@ jobs:
           artifact-ids: ${{ needs.verify-release.outputs.candidate }}
           path: release-npm
 
+      - name: Check staged npm packages
+        shell: bash
+        run: |
+          shopt -s nullglob
+          platforms=(release-npm/*.tgz)
+          wrapper=(release-npm/wrapper/*.tgz)
+          if (( ${#platforms[@]} != 4 || ${#wrapper[@]} != 1 )); then
+            echo "::error::Expected four platform packages and one wrapper in the staged bundle."
+            exit 1
+          fi
+
       - name: Resolve release channel
         shell: bash
         env:
@@ -119,23 +130,8 @@ jobs:
 
       - name: Publish platform packages
         shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          packages=(release-npm/*.tgz)
-          if (( ${#packages[@]} != 4 )); then
-            echo "::error::Expected four staged platform packages."
-            exit 1
-          fi
-          .github/scripts/publish-release-npm.sh "${packages[@]}"
+        run: .github/scripts/publish-release-npm.sh release-npm/*.tgz
 
       - name: Publish wrapper package
         shell: bash
-        run: |
-          shopt -s nullglob
-          packages=(release-npm/wrapper/*.tgz)
-          if (( ${#packages[@]} != 1 )); then
-            echo "::error::The wrapper was not staged. See Pack npm wrapper in the release CI run."
-            exit 1
-          fi
-          .github/scripts/publish-release-npm.sh "${packages[0]}"
+        run: .github/scripts/publish-release-npm.sh release-npm/wrapper/*.tgz
