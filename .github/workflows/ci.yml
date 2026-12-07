@@ -6,8 +6,27 @@ on:
   workflow_dispatch:
   push:
     branches: [master, 'V[0-9]*']
+    paths: &ci-inputs
+      - '**.rs'
+      - '**/Cargo.toml'
+      - Cargo.lock
+      - rust-toolchain.toml
+      - rustfmt.toml
+      - clippy.toml
+      - '.cargo/**'
+      - .config/nextest.toml
+      - 'config.*.example.toml'
+      - 'programs/**/*.so'
+      - '.github/actions/**'
+      - .github/scripts/release-line.sh
+      - .github/scripts/run-redsuite.sh
+      - .github/scripts/workspace-version.sh
+      - .github/version-align.sh
+      - .github/workflows/ci.yml
+      - .github/workflows/release-tag.yml
   pull_request:
     types: [opened, reopened, synchronize]
+    paths: *ci-inputs
 permissions:
   contents: read
 
