@@ -161,6 +161,18 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> SubscriptionGuard<'_, T, U> {
             ownership.recovered_at = None;
         }
     }
+
+    /// A completed redelegation is authoritative locally and does not need the cache watch.
+    pub(crate) async fn complete_redelegation(&self, watch: u64) {
+        self.provider
+            .forget_ownership_locked(&self.pubkey, |owner| {
+                if owner.undelegation_watch() == Some(watch) {
+                    owner.release_all(SubscriptionReason::DirectAccount);
+                    owner.release_all(SubscriptionReason::UndelegationTracking);
+                }
+            })
+            .await;
+    }
 }
 
 type ChainUpdatesPubsub = (Arc<ChainUpdatesClient>, mpsc::Receiver<()>);
@@ -2400,14 +2412,23 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         pubkey: &Pubkey,
         reason: SubscriptionReason,
     ) {
-        let subscription_key_lock = self.subscription_key_lock(pubkey).await;
-        let _subscription_guard = subscription_key_lock.lock().await;
+        let _subscription = self.lock_subscription(pubkey).await;
+        self.forget_ownership_locked(pubkey, |owner| owner.release(reason)).await;
+    }
+
+    // Forget desired ownership before trying the transport: if it fails,
+    // reconciliation must remove the leftover watch rather than restore it.
+    async fn forget_ownership_locked(
+        &self,
+        pubkey: &Pubkey,
+        release: impl FnOnce(&mut SubscriptionOwnership),
+    ) {
         let now_unowned = {
             let mut ownership = self.subscription_ownership.lock().await;
             let Some(existing) = ownership.get_mut(pubkey) else {
                 return;
             };
-            existing.release(reason);
+            release(existing);
             let empty = existing.is_empty();
             if empty {
                 ownership.remove(pubkey);

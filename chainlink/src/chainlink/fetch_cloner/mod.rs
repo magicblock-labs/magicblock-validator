@@ -78,7 +78,7 @@ use crate::{
     },
     remote_account_provider::{
         ChainPubsubClient, ChainRpcClient, ForwardedSubscriptionUpdate, MatchSlotsConfig,
-        RemoteAccount, RemoteAccountProvider, SubscriptionReason,
+        RemoteAccount, RemoteAccountProvider, SubscriptionGuard, SubscriptionReason,
         program_account::{
             LOADER_V3, LoadedProgram, RemoteProgramLoader, get_loaderv3_get_program_data_address,
         },
@@ -982,12 +982,14 @@ where
         self.clone_account_for_watch(request, fetch_context, None).await.map(drop)
     }
 
+    /// Returns the refresh guard so the caller can finish the watch handoff
+    /// without admitting a renewal between materialization and cleanup.
     async fn clone_account_for_watch(
         &self,
         mut request: AccountCloneRequest,
         fetch_context: AccountFetchContext,
         watch: Option<u64>,
-    ) -> ChainlinkResult<bool> {
+    ) -> ChainlinkResult<Option<SubscriptionGuard<'_, T, U>>> {
         if request.is_ata_projection() {
             request.account = normalize_native_token_account_for_local_clone(request.account)
                 .ok_or_else(|| {
@@ -1031,7 +1033,7 @@ where
         )
         .await?
         else {
-            return Ok(true);
+            return Ok(None);
         };
         if request.account.read().is(AccountMode::Delegated)
             && accessor
@@ -1048,7 +1050,7 @@ where
             // A refresh or eviction may have retired the watch during remote
             // resolution. Keep the registration stable until submission ends.
             let Some(guard) = lock_watch(watch).await else {
-                return Ok(false);
+                return Ok(None);
             };
             Some(guard)
         } else {
@@ -1056,7 +1058,7 @@ where
         };
         let Some((source_program, dependencies)) = activation else {
             self.submit_account(accessor, request, fetch_context, watch.is_none()).await?;
-            return Ok(true);
+            return Ok(watch_guard);
         };
         let actions = mem::replace(
             &mut request.post_delegation_mode,
@@ -1065,7 +1067,7 @@ where
         if let Err(err) = dependencies {
             drop(actions);
             self.rescue_failed_activation(accessor, request, fetch_context, err).await?;
-            return Ok(true);
+            return Ok(watch_guard);
         }
         // Retain the rescue request and share its account buffer; only the
         // original action bundle moves into the activation attempt.
@@ -1078,7 +1080,7 @@ where
             .submit_account(accessor, activation, fetch_context.clone(), watch.is_none())
             .await
         {
-            Ok(()) => return Ok(true),
+            Ok(()) => return Ok(watch_guard),
             Err(err) if err.allows_rescue() => err,
             Err(err) => return Err(err.into()),
         };
@@ -1094,11 +1096,11 @@ where
         )
         .await?
         else {
-            return Ok(true);
+            return Ok(None);
         };
-        let _watch_guard = if let Some(watch) = watch {
+        let watch_guard = if let Some(watch) = watch {
             let Some(guard) = lock_watch(watch).await else {
-                return Ok(false);
+                return Ok(None);
             };
             Some(guard)
         } else {
@@ -1106,7 +1108,7 @@ where
         };
         self.rescue_failed_activation(accessor, request, fetch_context, err.into())
             .await?;
-        Ok(true)
+        Ok(watch_guard)
     }
 
     async fn rescue_failed_activation(
@@ -1264,6 +1266,11 @@ where
             is_dlp_owned_update && is_internal_dlp_account_data(account.data());
         let is_undelegation_request = is_dlp_owned_update
             && delegation::parse_undelegation_request(pubkey, account.data()).is_some();
+        // Poll results recover the watched account, not program or sibling ATA
+        // discovery. Those writes have their own subscription lifecycles.
+        if watch.is_some() && is_undelegation_request {
+            return;
+        }
         let dlp_program_interest =
             if matches!(update_source, SubscriptionSource::Program) && is_dlp_owned_update {
                 Some(self.classify_dlp_program_update_interest(pubkey, &account).await)
@@ -1290,11 +1297,13 @@ where
         // delegation record, whose sighting routes the account update to
         // discovery — immediately when the record arrived first, or by
         // releasing the parked update once the record arrives later.
-        if !matches!(
-            dlp_program_interest,
-            Some(DlpProgramUpdateInterest::ProcessUndelegating)
-                | Some(DlpProgramUpdateInterest::ProcessAtaProjection)
-        ) && is_internal_dlp_update
+        if watch.is_none()
+            && !matches!(
+                dlp_program_interest,
+                Some(DlpProgramUpdateInterest::ProcessUndelegating)
+                    | Some(DlpProgramUpdateInterest::ProcessAtaProjection)
+            )
+            && is_internal_dlp_update
         {
             // Sight records from either source: SubMux dedup can
             // deliver a directly watched record account-sourced.
@@ -1312,7 +1321,8 @@ where
             }
         }
 
-        if !is_undelegation_request
+        if watch.is_none()
+            && !is_undelegation_request
             && self
                 .maybe_greedily_clone_discovered_delegated_account(pubkey, &account, update_source)
                 .await
@@ -1360,6 +1370,9 @@ where
 
         let routed_program_id = self.programdata_index.lock().get(&pubkey).copied();
         if let Some(program_id) = routed_program_id {
+            if watch.is_some() {
+                return;
+            }
             let program_account =
                 AccountBuilder::from(AccountSharedData::new(1, 0, &LOADER_V3)).slot(update_slot);
             self.handle_executable_sub_update(
@@ -1389,8 +1402,8 @@ where
         let account = resolved.account;
         let subscription_clone_context =
             AccountFetchContext::subscription_update(AccountFetchReason::SubscriptionUpdateClone);
-        let projected_ata_clone_request = self
-            .maybe_build_projected_ata_clone_request_from_subscription_update_with_source(
+        let projected_ata_clone_request = if watch.is_none() {
+            self.maybe_build_projected_ata_clone_request_from_subscription_update_with_source(
                 pubkey,
                 &account,
                 update_source,
@@ -1398,7 +1411,10 @@ where
                 delegation_actions.as_ref(),
                 &companion_fetch_log_context,
             )
-            .await;
+            .await
+        } else {
+            None
+        };
 
         let delegated = account.read().is(AccountMode::Delegated);
         let local_state = self.read_account(&pubkey, |local| (local.mode(), local.slot()));
@@ -1473,11 +1489,13 @@ where
 
         let slot = account.read().slot();
         if account.read().flags().contains(StateFlags::EXECUTABLE) {
+            if watch.is_some() {
+                return;
+            }
             self.cleanup_completed_subscription_update(
                 pubkey,
                 delegated,
                 undelegation_completed_on_chain,
-                watch,
             )
             .await;
             self.handle_executable_sub_update(pubkey, account, &companion_fetch_log_context)
@@ -1485,7 +1503,7 @@ where
             return;
         }
 
-        match self
+        let guard = match self
             .clone_account_for_watch(
                 AccountCloneRequest {
                     pubkey,
@@ -1499,30 +1517,43 @@ where
             )
             .await
         {
-            Ok(true) => {}
-            Ok(false) => return,
+            Ok(guard) if watch.is_none() || guard.is_some() => guard,
+            Ok(_) => return,
             Err(error) => {
                 error!(%pubkey, ?error, "Failed to clone account into bank");
                 return;
             }
-        }
+        };
 
         // A successful clone call can leave a rescued account Undelegating.
         // Retain recovery subscriptions until the local image actually
         // reflects completion, not merely a newer on-chain delegation.
         if self.read_account(&pubkey, |local| {
-            local.slot() >= slot
-                && !local.is(AccountMode::Undelegating)
-                && local.is(AccountMode::Delegated) == delegated
+            let completed = if watch.is_some() && !delegated {
+                local.is_any([AccountMode::Mirrored, AccountMode::Missing])
+            } else {
+                !local.is(AccountMode::Undelegating)
+                    && local.is(AccountMode::Delegated) == delegated
+            };
+            local.slot() >= slot && completed
         }) == Some(true)
         {
-            self.cleanup_completed_subscription_update(
-                pubkey,
-                delegated,
-                undelegation_completed_on_chain,
-                watch,
-            )
-            .await;
+            if let Some((guard, watch)) = guard.zip(watch) {
+                if undelegation_completed_on_chain {
+                    if delegated {
+                        guard.complete_redelegation(watch).await;
+                    } else {
+                        guard.complete_undelegation(watch).await;
+                    }
+                }
+            } else {
+                self.cleanup_completed_subscription_update(
+                    pubkey,
+                    delegated,
+                    undelegation_completed_on_chain,
+                )
+                .await;
+            }
         }
 
         if let Some(projected_ata_clone_request) = projected_ata_clone_request {
@@ -1970,24 +2001,15 @@ where
         pubkey: Pubkey,
         delegated: bool,
         undelegation_completed: bool,
-        watch: Option<u64>,
     ) {
         if delegated {
-            self.cleanup_direct_subscription_for_delegated_account(pubkey, watch).await;
+            self.cleanup_direct_subscription_for_delegated_account(pubkey, None).await;
         }
         if undelegation_completed {
             if !delegated {
-                if let Some(watch) = watch {
-                    self.remote_account_provider
-                        .lock_subscription(&pubkey)
-                        .await
-                        .complete_undelegation(watch)
-                        .await;
-                    return;
-                }
                 self.ensure_direct_subscription_for_completed_account(pubkey).await;
             }
-            self.cleanup_undelegation_tracking_for_completed_account(pubkey, watch).await;
+            self.cleanup_undelegation_tracking_for_completed_account(pubkey).await;
         }
     }
 
@@ -2005,17 +2027,13 @@ where
         }
     }
 
-    async fn cleanup_undelegation_tracking_for_completed_account(
-        &self,
-        pubkey: Pubkey,
-        watch: Option<u64>,
-    ) {
+    async fn cleanup_undelegation_tracking_for_completed_account(&self, pubkey: Pubkey) {
         if let Err(err) = self
             .remote_account_provider
             .release_subscription_reason_silently_for_delegated_account(
                 &pubkey,
                 SubscriptionReason::UndelegationTracking,
-                watch,
+                None,
             )
             .await
         {
