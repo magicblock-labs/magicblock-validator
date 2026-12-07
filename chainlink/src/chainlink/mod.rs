@@ -232,7 +232,7 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> InnerChainlink<T, U> {
 
         task::spawn(async move {
             while let Some(pubkey) = stale_accounts_rx.recv().await {
-                let subscription = remote_account_provider.lock_account_eviction(&pubkey).await;
+                let subscription = remote_account_provider.lock_subscription(&pubkey).await;
                 if subscription.is_watching() {
                     trace!(
                         pubkey = %pubkey,
@@ -297,7 +297,7 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> InnerChainlink<T, U> {
                         let remote_account_provider = remote_account_provider.clone();
                         pending.spawn(async move {
                             let subscription = remote_account_provider
-                                .lock_account_eviction(&pubkey)
+                                .lock_subscription(&pubkey)
                                 .await;
                             let (accessor, ata_info) = match cloner::claim_cached_account_eviction(
                                 &engine,
@@ -676,7 +676,7 @@ mod tests {
         let eviction_started_for_task = eviction_started.clone();
         let release_eviction_for_task = release_eviction.clone();
         let eviction_task = tokio::spawn(async move {
-            let _eviction = eviction_provider.lock_account_eviction(&eviction_pubkey).await;
+            let _eviction = eviction_provider.lock_subscription(&eviction_pubkey).await;
             eviction_started_for_task.notify_one();
             release_eviction_for_task.notified().await;
         });

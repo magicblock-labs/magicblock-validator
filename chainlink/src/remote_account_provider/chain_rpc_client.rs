@@ -2,6 +2,7 @@ use std::{str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use solana_account::Account;
+use solana_account_decoder_client_types::UiAccount;
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
@@ -58,6 +59,16 @@ impl ChainRpcClientImpl {
     }
 }
 
+fn decode_account(account: Option<UiAccount>) -> client_error::Result<Option<Account>> {
+    account
+        .map(|account| {
+            account.to_account().ok_or_else(|| {
+                client_error::ErrorKind::Custom("Failed to decode RPC account".to_string()).into()
+            })
+        })
+        .transpose()
+}
+
 #[async_trait]
 impl ChainRpcClient for ChainRpcClientImpl {
     fn commitment(&self) -> CommitmentConfig {
@@ -76,7 +87,7 @@ impl ChainRpcClient for ChainRpcClientImpl {
         let resp = self.rpc_client.get_ui_account_with_config(pubkey, config).await?;
         Ok(Response {
             context: resp.context,
-            value: resp.value.and_then(|ui| ui.to_account()),
+            value: decode_account(resp.value)?,
         })
     }
     async fn get_multiple_accounts_with_config(
@@ -87,7 +98,11 @@ impl ChainRpcClient for ChainRpcClientImpl {
         let resp = self.rpc_client.get_multiple_ui_accounts_with_config(pubkeys, config).await?;
         Ok(Response {
             context: resp.context,
-            value: resp.value.into_iter().map(|opt| opt.and_then(|ui| ui.to_account())).collect(),
+            value: resp
+                .value
+                .into_iter()
+                .map(decode_account)
+                .collect::<client_error::Result<_>>()?,
         })
     }
 
@@ -123,5 +138,27 @@ impl ChainRpcClient for ChainRpcClientImpl {
                 ))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use solana_account_decoder_client_types::UiAccountData;
+
+    use super::*;
+
+    /// An undecodable response must not be used as evidence of base absence.
+    #[test]
+    fn malformed_rpc_account_is_not_a_missing_account() {
+        let malformed = UiAccount {
+            lamports: 1,
+            data: UiAccountData::LegacyBinary("not base58".to_string()),
+            owner: Pubkey::default().to_string(),
+            executable: false,
+            rent_epoch: 0,
+            space: None,
+        };
+        assert!(decode_account(Some(malformed)).is_err());
+        assert!(decode_account(None).unwrap().is_none());
     }
 }

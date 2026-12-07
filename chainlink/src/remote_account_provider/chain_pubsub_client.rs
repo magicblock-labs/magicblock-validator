@@ -408,9 +408,7 @@ pub mod mock {
 
     use parking_lot::Mutex;
     use solana_account::Account;
-    use solana_account_decoder::{UiAccountEncoding, encode_ui_account};
     use solana_program::clock::Slot;
-    use solana_rpc_client_api::response::{Response as RpcResponse, RpcResponseContext};
     use tokio::sync::Notify;
     use tracing::*;
 
@@ -530,17 +528,13 @@ pub mod mock {
         }
 
         pub async fn send_account_update(&self, pubkey: Pubkey, slot: Slot, account: &Account) {
-            let ui_acc = encode_ui_account(&pubkey, account, UiAccountEncoding::Base58, None, None);
-            let rpc_response = RpcResponse {
-                context: RpcResponseContext { slot, api_version: None },
-                value: ui_acc,
-            };
-            let update = SubscriptionUpdate::from_rpc_response(
+            self.send(SubscriptionUpdate {
                 pubkey,
-                rpc_response,
-                SubscriptionSource::Account,
-            );
-            self.send(update).await;
+                slot,
+                account: account.clone(),
+                source: SubscriptionSource::Account,
+            })
+            .await;
         }
 
         pub fn disable_reconnect(&self) {

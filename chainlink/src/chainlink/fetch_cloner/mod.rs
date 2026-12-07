@@ -74,7 +74,7 @@ use crate::{
     },
     cloner::{
         self, AccountCloneRequest, ClonePostDelegationMode, CloneSourceSlots, DelegationActions,
-        errors::ClonerResult,
+        errors::{ClonerError, ClonerResult},
     },
     remote_account_provider::{
         ChainPubsubClient, ChainRpcClient, ForwardedSubscriptionUpdate, MatchSlotsConfig,
@@ -244,12 +244,12 @@ impl DlpCollisionTracker {
         true
     }
 
-    fn check_or_park(&mut self, update: &ForwardedSubscriptionUpdate) -> bool {
-        let record_pubkey = delegation_record_pda_from_delegated_account(&update.pubkey);
+    fn check_or_park(&mut self, pubkey: Pubkey, slot: u64) -> bool {
+        let record_pubkey = delegation_record_pda_from_delegated_account(&pubkey);
         let sighted = self
             .record_slots
             .get(&record_pubkey)
-            .is_some_and(|&record_slot| record_slot >= update.account.slot());
+            .is_some_and(|&record_slot| record_slot >= slot);
         if !sighted {
             if !self.parked.contains(&record_pubkey)
                 && self.parked.len() >= PARKED_COLLISION_UPDATES_CAPACITY.get()
@@ -257,12 +257,10 @@ impl DlpCollisionTracker {
                 return false;
             }
 
-            let parked =
-                self.parked.get_or_insert_mut(record_pubkey, || ParkedCollisionCandidate {
-                    pubkey: update.pubkey,
-                    slot: update.account.slot(),
-                });
-            parked.slot = parked.slot.max(update.account.slot());
+            let parked = self
+                .parked
+                .get_or_insert_mut(record_pubkey, || ParkedCollisionCandidate { pubkey, slot });
+            parked.slot = parked.slot.max(slot);
         }
         sighted
     }
@@ -691,6 +689,7 @@ where
         accessor: AccountAccessor<'_>,
         request: AccountCloneRequest,
         fetch_context: AccountFetchContext,
+        retry_lifecycle_conflicts: bool,
     ) -> ClonerResult<()> {
         let remote_result = Self::clone_remote_result_for_request(&request);
         let clone_intent = Self::clone_intent_for_request(&request);
@@ -707,7 +706,8 @@ where
             ChainlinkEmptyPlaceholderStage::CloneSubmitted,
             Outcome::Success,
         );
-        let result = cloner::clone_account(&self.engine, accessor, request).await;
+        let result =
+            cloner::clone_account(&self.engine, accessor, request, retry_lifecycle_conflicts).await;
         metrics::inc_chainlink_clone_accounts_total_with_context(
             fetch_context.clone(),
             remote_result,
@@ -976,9 +976,18 @@ where
 
     async fn clone_account(
         &self,
-        mut request: AccountCloneRequest,
+        request: AccountCloneRequest,
         fetch_context: AccountFetchContext,
     ) -> ChainlinkResult<()> {
+        self.clone_account_for_watch(request, fetch_context, None).await.map(drop)
+    }
+
+    async fn clone_account_for_watch(
+        &self,
+        mut request: AccountCloneRequest,
+        fetch_context: AccountFetchContext,
+        watch: Option<u64>,
+    ) -> ChainlinkResult<bool> {
         if request.is_ata_projection() {
             request.account = normalize_native_token_account_for_local_clone(request.account)
                 .ok_or_else(|| {
@@ -1022,7 +1031,7 @@ where
         )
         .await?
         else {
-            return Ok(());
+            return Ok(true);
         };
         if request.account.read().is(AccountMode::Delegated)
             && accessor
@@ -1033,8 +1042,21 @@ where
                 delegation::initial_commit_id(self, &request, fetch_context.clone()).await?;
             request.account = request.account.commit_seq(commit_seq);
         }
+        let pubkey = request.pubkey;
+        let lock_watch = |watch| self.remote_account_provider.try_lock_undelegation(&pubkey, watch);
+        let watch_guard = if let Some(watch) = watch {
+            // A refresh or eviction may have retired the watch during remote
+            // resolution. Keep the registration stable until submission ends.
+            let Some(guard) = lock_watch(watch).await else {
+                return Ok(false);
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let Some((source_program, dependencies)) = activation else {
-            return self.submit_account(accessor, request, fetch_context).await.map_err(Into::into);
+            self.submit_account(accessor, request, fetch_context, watch.is_none()).await?;
+            return Ok(true);
         };
         let actions = mem::replace(
             &mut request.post_delegation_mode,
@@ -1042,7 +1064,8 @@ where
         );
         if let Err(err) = dependencies {
             drop(actions);
-            return self.rescue_failed_activation(accessor, request, fetch_context, err).await;
+            self.rescue_failed_activation(accessor, request, fetch_context, err).await?;
+            return Ok(true);
         }
         // Retain the rescue request and share its account buffer; only the
         // original action bundle moves into the activation attempt.
@@ -1051,11 +1074,15 @@ where
             post_delegation_mode: actions,
             ..request
         };
-        let err = match self.submit_account(accessor, activation, fetch_context.clone()).await {
-            Ok(()) => return Ok(()),
+        let err = match self
+            .submit_account(accessor, activation, fetch_context.clone(), watch.is_none())
+            .await
+        {
+            Ok(()) => return Ok(true),
             Err(err) if err.allows_rescue() => err,
             Err(err) => return Err(err.into()),
         };
+        drop(watch_guard);
         // Engine retains ownership even if the caller cancels its wait;
         // cancellation does not authorize another mutation. Reacquire and
         // reclassify before fallback so a concurrent materialization
@@ -1067,10 +1094,19 @@ where
         )
         .await?
         else {
-            return Ok(());
+            return Ok(true);
+        };
+        let _watch_guard = if let Some(watch) = watch {
+            let Some(guard) = lock_watch(watch).await else {
+                return Ok(false);
+            };
+            Some(guard)
+        } else {
+            None
         };
         self.rescue_failed_activation(accessor, request, fetch_context, err.into())
-            .await
+            .await?;
+        Ok(true)
     }
 
     async fn rescue_failed_activation(
@@ -1086,7 +1122,8 @@ where
             error = ?err,
             "Post-delegation actions could not be satisfied; undelegating"
         );
-        match self.submit_account(accessor, request, fetch_context).await {
+        // Rescue requests materialize a delegation, not a Missing image.
+        match self.submit_account(accessor, request, fetch_context, false).await {
             Ok(()) => Ok(()),
             Err(undelegation_err) => {
                 warn!(
@@ -1200,31 +1237,43 @@ where
         pubkey: Pubkey,
         update: ForwardedSubscriptionUpdate,
     ) {
-        let fresh_update_account = update.account.fresh_account();
-        let is_dlp_owned_update = fresh_update_account
-            .is_some_and(|account| account.owner() == &delegation_program_api::id());
-        let is_internal_dlp_update = fresh_update_account
-            .is_some_and(|account| is_internal_dlp_account_data(account.data()));
-        let is_undelegation_request = is_dlp_owned_update
-            && fresh_update_account.is_some_and(|account| {
-                delegation::parse_undelegation_request(pubkey, account.data()).is_some()
-            });
-
-        let dlp_program_interest =
-            if matches!(update.source, SubscriptionSource::Program) && is_dlp_owned_update {
-                match fresh_update_account {
-                    Some(account) => {
-                        Some(self.classify_dlp_program_update_interest(pubkey, account).await)
-                    }
-                    None => None,
+        let update_source = update.source;
+        let watch = if let SubscriptionSource::UndelegationRefresh(watch) = update_source {
+            if self.remote_account_provider.undelegation_watch(&pubkey).await != Some(watch) {
+                return;
+            }
+            Some(watch)
+        } else {
+            None
+        };
+        let account = match update.account {
+            RemoteAccount::Found(state) => state.account,
+            RemoteAccount::NotFound(slot) => {
+                if let Some(watch) = watch
+                    && let Err(error) =
+                        self.reconcile_missing_undelegation(pubkey, slot, watch).await
+                {
+                    warn!(%pubkey, ?error, "Failed to reconcile missing undelegation account");
                 }
+                return;
+            }
+        };
+        let update_slot = account.slot();
+        let is_dlp_owned_update = account.owner() == &delegation_program_api::id();
+        let is_internal_dlp_update =
+            is_dlp_owned_update && is_internal_dlp_account_data(account.data());
+        let is_undelegation_request = is_dlp_owned_update
+            && delegation::parse_undelegation_request(pubkey, account.data()).is_some();
+        let dlp_program_interest =
+            if matches!(update_source, SubscriptionSource::Program) && is_dlp_owned_update {
+                Some(self.classify_dlp_program_update_interest(pubkey, &account).await)
             } else {
                 None
             };
 
         match dlp_program_interest {
             Some(DlpProgramUpdateInterest::DropLocalDelegatedAuthoritative) => {
-                self.cleanup_direct_subscription_for_delegated_account(pubkey).await;
+                self.cleanup_direct_subscription_for_delegated_account(pubkey, watch).await;
                 return;
             }
             Some(DlpProgramUpdateInterest::ProcessUndelegating)
@@ -1245,30 +1294,28 @@ where
             dlp_program_interest,
             Some(DlpProgramUpdateInterest::ProcessUndelegating)
                 | Some(DlpProgramUpdateInterest::ProcessAtaProjection)
-        ) && is_dlp_owned_update
-            && let Some(account) = fresh_update_account
-            && is_internal_dlp_update
+        ) && is_internal_dlp_update
         {
             // Sight records from either source: SubMux dedup can
             // deliver a directly watched record account-sourced.
             let released = is_delegation_record_data(account.data())
-                .then(|| {
-                    self.dlp_collision_tracker.lock().sight_record(pubkey, update.account.slot())
-                })
+                .then(|| self.dlp_collision_tracker.lock().sight_record(pubkey, update_slot))
                 .flatten();
             if let Some(released) = released {
                 self.clone_released_collision_candidate(released).await;
             }
             // Only the program firehose is dropped/parked.
-            if matches!(update.source, SubscriptionSource::Program)
-                && !self.dlp_collision_tracker.lock().check_or_park(&update)
+            if matches!(update_source, SubscriptionSource::Program)
+                && !self.dlp_collision_tracker.lock().check_or_park(pubkey, update_slot)
             {
                 return;
             }
         }
 
         if !is_undelegation_request
-            && self.maybe_greedily_clone_discovered_delegated_account(pubkey, &update).await
+            && self
+                .maybe_greedily_clone_discovered_delegated_account(pubkey, &account, update_source)
+                .await
         {
             return;
         }
@@ -1288,8 +1335,7 @@ where
         // subscription was released after cloning and are now tracked only via
         // their owner program). Dropping those would leave the bank stuck in a
         // stale delegated/undelegated state.
-        let update_slot = update.account.slot();
-        if matches!(update.source, SubscriptionSource::Account)
+        if matches!(update_source, SubscriptionSource::Account)
             && !self.remote_account_provider.is_watching(&pubkey)
         {
             if self.contains_account(&pubkey)
@@ -1325,11 +1371,11 @@ where
             return;
         }
 
-        let update_source = update.source;
         let resolved = if is_undelegation_request {
             self.refresh_undelegation_request(pubkey, update_slot).await
         } else {
-            self.resolve_subscription_account(update, &companion_fetch_log_context).await
+            self.resolve_subscription_account(pubkey, account, &companion_fetch_log_context)
+                .await
         };
         let Some(resolved) = resolved else {
             return;
@@ -1358,7 +1404,7 @@ where
         let local_state = self.read_account(&pubkey, |local| (local.mode(), local.slot()));
         let undelegation_completed_on_chain = match local_state {
             Some((AccountMode::Delegated, _)) => {
-                self.cleanup_direct_subscription_for_delegated_account(pubkey).await;
+                self.cleanup_direct_subscription_for_delegated_account(pubkey, watch).await;
                 return;
             }
             Some((AccountMode::Undelegating, delegation_slot)) => {
@@ -1431,6 +1477,7 @@ where
                 pubkey,
                 delegated,
                 undelegation_completed_on_chain,
+                watch,
             )
             .await;
             self.handle_executable_sub_update(pubkey, account, &companion_fetch_log_context)
@@ -1438,8 +1485,8 @@ where
             return;
         }
 
-        if let Err(err) = self
-            .clone_account(
+        match self
+            .clone_account_for_watch(
                 AccountCloneRequest {
                     pubkey,
                     account,
@@ -1448,15 +1495,16 @@ where
                     source_slots: Some(source_slots),
                 },
                 subscription_clone_context.clone(),
+                watch,
             )
             .await
         {
-            error!(
-                pubkey = %pubkey,
-                error = %err,
-                "Failed to clone account into bank"
-            );
-            return;
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                error!(%pubkey, ?error, "Failed to clone account into bank");
+                return;
+            }
         }
 
         // A successful clone call can leave a rescued account Undelegating.
@@ -1472,6 +1520,7 @@ where
                 pubkey,
                 delegated,
                 undelegation_completed_on_chain,
+                watch,
             )
             .await;
         }
@@ -1746,15 +1795,12 @@ where
     async fn maybe_greedily_clone_discovered_delegated_account(
         &self,
         pubkey: Pubkey,
-        update: &ForwardedSubscriptionUpdate,
+        account: &AccountSharedData,
+        source: SubscriptionSource,
     ) -> bool {
         if self.contains_account(&pubkey) {
             return false;
         }
-
-        let Some(account) = update.account.fresh_account() else {
-            return false;
-        };
 
         if account.owner() != &delegation_program_api::id() {
             return false;
@@ -1854,7 +1900,7 @@ where
             .maybe_build_projected_ata_clone_request_from_subscription_update_with_source(
                 pubkey,
                 &AccountBuilder::from(AccountSharedData::from(account.owned())),
-                update.source,
+                source,
                 Some(&deleg_record),
                 delegation_actions.as_ref(),
                 &CompanionFetchLogContext {
@@ -1896,12 +1942,17 @@ where
         .await;
     }
 
-    async fn cleanup_direct_subscription_for_delegated_account(&self, pubkey: Pubkey) {
+    async fn cleanup_direct_subscription_for_delegated_account(
+        &self,
+        pubkey: Pubkey,
+        watch: Option<u64>,
+    ) {
         if let Err(err) = self
             .remote_account_provider
             .release_subscription_reason_silently_for_delegated_account(
                 &pubkey,
                 SubscriptionReason::DirectAccount,
+                watch,
             )
             .await
         {
@@ -1919,15 +1970,24 @@ where
         pubkey: Pubkey,
         delegated: bool,
         undelegation_completed: bool,
+        watch: Option<u64>,
     ) {
+        if delegated {
+            self.cleanup_direct_subscription_for_delegated_account(pubkey, watch).await;
+        }
         if undelegation_completed {
             if !delegated {
+                if let Some(watch) = watch {
+                    self.remote_account_provider
+                        .lock_subscription(&pubkey)
+                        .await
+                        .complete_undelegation(watch)
+                        .await;
+                    return;
+                }
                 self.ensure_direct_subscription_for_completed_account(pubkey).await;
             }
-            self.cleanup_undelegation_tracking_for_completed_account(pubkey).await;
-        }
-        if delegated {
-            self.cleanup_direct_subscription_for_delegated_account(pubkey).await;
+            self.cleanup_undelegation_tracking_for_completed_account(pubkey, watch).await;
         }
     }
 
@@ -1945,12 +2005,17 @@ where
         }
     }
 
-    async fn cleanup_undelegation_tracking_for_completed_account(&self, pubkey: Pubkey) {
+    async fn cleanup_undelegation_tracking_for_completed_account(
+        &self,
+        pubkey: Pubkey,
+        watch: Option<u64>,
+    ) {
         if let Err(err) = self
             .remote_account_provider
             .release_subscription_reason_silently_for_delegated_account(
                 &pubkey,
                 SubscriptionReason::UndelegationTracking,
+                watch,
             )
             .await
         {
@@ -1960,6 +2025,81 @@ where
                 "Failed to clean up undelegation tracking for completed account"
             );
         }
+    }
+
+    /// An RPC miss can complete undelegation only when the same fresh snapshot
+    /// also has no delegation record (including the eATA record for an ATA).
+    async fn reconcile_missing_undelegation(
+        &self,
+        pubkey: Pubkey,
+        update_slot: u64,
+        watch: u64,
+    ) -> ChainlinkResult<()> {
+        let provider = &self.remote_account_provider;
+        let local = self
+            .engine
+            .accounts()
+            .loader()
+            .read(&pubkey, AccountSharedData::owned)
+            .map_err(KeeperError::from)?;
+        let min_slot = match &local {
+            Some(account) => {
+                if !matches!(
+                    account.mode(),
+                    AccountMode::Undelegating | AccountMode::Mirrored | AccountMode::Missing
+                ) {
+                    return Ok(());
+                }
+                update_slot.max(account.slot().saturating_add(1))
+            }
+            None => update_slot,
+        };
+        let record = delegation_record_pda_from_delegated_account(&pubkey);
+        let mut keys = [pubkey, record, record];
+        let keys = if let Some(eata) = local.as_ref().and_then(|account| {
+            ata_projection::derive_eata_pubkey_from_ata_layout(&pubkey, account.data())
+        }) {
+            keys[2] = delegation_record_pda_from_delegated_account(&eata);
+            &keys[..]
+        } else {
+            &keys[..2]
+        };
+        let fetch_context = AccountFetchContext::internal(AccountFetchReason::UndelegatingRefresh);
+        let snapshot = provider.fetch_multi_rpc_only(keys, min_slot, fetch_context.clone()).await?;
+        let [RemoteAccount::NotFound(slot), records @ ..] = snapshot.as_slice() else {
+            return Ok(());
+        };
+        if records.iter().any(RemoteAccount::is_found) {
+            return Ok(());
+        }
+        let accessor = self.engine.account(pubkey).await.map_err(ClonerError::from)?;
+        let Some(subscription) = provider.try_lock_undelegation(&pubkey, watch).await else {
+            // An eviction may hold the subscription lock while waiting for
+            // this lease. The next refresh will retry.
+            return Ok(());
+        };
+        if accessor.observed() != local.as_ref().map(|account| (account.mode(), account.slot())) {
+            return Ok(());
+        }
+        let request = AccountCloneRequest {
+            pubkey,
+            account: AccountBuilder::default().mode(AccountMode::Missing).slot(*slot),
+            post_delegation_mode: ClonePostDelegationMode::None,
+            delegated_to_other: None,
+            source_slots: None,
+        };
+        // Keep a slot-stamped negative image so a queued older refresh cannot
+        // resurrect the account. The compare also protects ordinary writes,
+        // which are not serialized by the Engine lease.
+        self.submit_account(
+            accessor.require(&local.unwrap_or_default()),
+            request,
+            fetch_context,
+            false,
+        )
+        .await?;
+        subscription.complete_undelegation(watch).await;
+        Ok(())
     }
 
     async fn refresh_undelegation_request(
@@ -2038,16 +2178,11 @@ where
 
     async fn resolve_subscription_account(
         &self,
-        update: ForwardedSubscriptionUpdate,
+        pubkey: Pubkey,
+        account: AccountSharedData,
         companion_fetch_log_context: &CompanionFetchLogContext,
     ) -> Option<ResolvedSubscriptionAccount> {
-        let ForwardedSubscriptionUpdate { pubkey, account, source: _ } = update;
-        let owned_by_delegation_program = account.is_owned_by_delegation_program();
-        let Some(account) = account.into_fresh_account() else {
-            error!(pubkey = %pubkey, "BUG: Received subscription update without fresh account");
-            return None;
-        };
-        if !owned_by_delegation_program {
+        if account.owner() != &delegation_program_api::id() {
             return Some(
                 ata_projection::maybe_project_ata_from_subscription_update(
                     self,
@@ -2667,7 +2802,9 @@ where
         let mut plain_error = None;
         for (accessor, mut request) in plain {
             Self::normalize_immutable_account(&mut request);
-            if let Err(err) = self.submit_account(accessor, request, fetch_context.clone()).await {
+            if let Err(err) =
+                self.submit_account(accessor, request, fetch_context.clone(), true).await
+            {
                 plain_error.get_or_insert(ChainlinkError::from(err));
             }
         }

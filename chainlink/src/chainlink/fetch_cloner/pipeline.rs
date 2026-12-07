@@ -313,9 +313,9 @@ where
             }
             let pubkey = request.pubkey;
             if this.account_mode(&pubkey).is_some_and(|mode| mode != AccountMode::Delegated) {
-                this.cleanup_undelegation_tracking_for_completed_account(pubkey).await;
+                this.cleanup_undelegation_tracking_for_completed_account(pubkey, None).await;
             }
-            this.cleanup_direct_subscription_for_delegated_account(pubkey).await;
+            this.cleanup_direct_subscription_for_delegated_account(pubkey, None).await;
         }
 
         // Subscribe to owner programs concurrently in background (best-effort)
