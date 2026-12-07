@@ -31,7 +31,7 @@ const MAX_EXECUTORS: u8 = 50;
 /// Normal blocked-intent limit, with extra admission while executors are free.
 const SCHEDULER_CAPACITY: usize = 3_000;
 /// Stop admitting new intents at this limit even when executors are free.
-const SCHEDULER_HARD_CAPACITY: usize = 6_000;
+const SCHEDULER_HARD_CAPACITY: usize = 50_000;
 /// Yield between batches, including when the in-memory backlog is always ready.
 const SCHEDULING_BATCH_SIZE: usize = 64;
 /// Max intents concurrently sleeping in retry backoff. Retries release their
