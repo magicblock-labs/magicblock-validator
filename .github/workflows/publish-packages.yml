@@ -1,407 +1,137 @@
-name: Publish ephemeral validator packages and crates
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.release_version }}
-  cancel-in-progress: true
+name: Publish ephemeral validator packages
 
 on:
   release:
     types: [published]
-  push:
-    branches:
-      - 'release/v*'
-  workflow_dispatch:
-    inputs:
-      release_version:
-        description: 'Stable release tag to dry-run (for example v2.0.7)'
-        required: true
-        type: string
+
+concurrency:
+  group: publish-validator
+  queue: max
 
 permissions:
   contents: read
 
 env:
-  RELEASE_VERSION: ${{ github.event.release.tag_name || inputs.release_version }}
-  DRY_RUN: ${{ github.event_name != 'release' }}
-  RELEASE_BINARIES: magicblock-validator magicblock-verifier magicblock magicblock-validator-tui
+  RELEASE_VERSION: ${{ github.event.release.tag_name }}
 
 jobs:
-  validate-release-branch:
-    name: Validate release branch
-    if: github.event_name == 'push'
+  verify-release:
+    name: Verify staged release
     runs-on: ubuntu-latest
-    steps:
-      - name: Checkout this magicblock-validator
-        uses: actions/checkout@v5
-        with:
-          path: magicblock-validator
-
-      - name: Check versions are aligned
-        shell: bash
-        run: |
-          cd magicblock-validator/.github && ./version-align.sh --check
-
-  resolve-dry-run:
-    name: Resolve tagged source for dry run
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
     outputs:
-      commit: ${{ steps.source.outputs.commit }}
+      stage-run: ${{ steps.source.outputs.run }}
+      candidate: ${{ steps.source.outputs.candidate }}
     steps:
-      - name: Require branch dispatch
-        if: github.ref_type != 'branch'
-        shell: bash
-        run: |
-          echo "::error::Dispatch the package dry run from master or the matching version branch."
-          exit 1
-
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify and pin release tag
+      - name: Check release source and staging run
         id: source
         shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! "$RELEASE_VERSION" =~ ^v[1-9][0-9]*\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::The package dry run requires a stable release tag."
-            exit 1
-          fi
-          source .github/scripts/release-line.sh
-          if [[ "$GITHUB_REF_NAME" != master ]] && ! release_branch_matches "$GITHUB_REF_NAME" "$RELEASE_VERSION"; then
-            echo "::error::Dispatch the package dry run from master or a branch matching ${RELEASE_VERSION}."
-            exit 1
-          fi
-          if ! commit=$(git rev-parse --verify "refs/tags/${RELEASE_VERSION}^{commit}"); then
-            echo "::error::Tag ${RELEASE_VERSION} has not been created."
-            exit 1
-          fi
-          if ! release_commit_matches "$commit" "$RELEASE_VERSION"; then
-            echo "::error::Tag ${RELEASE_VERSION} must point to a commit carrying that version on a matching release branch."
-            exit 1
-          fi
-          if ! git cat-file -e "$commit:.github/actions/build-release-binaries/action.yml"; then
-            echo "::error::Tag ${RELEASE_VERSION} predates the tagged package dry run."
-            exit 1
-          fi
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-
-  # A release event runs this workflow from the tagged commit, so this guard must
-  # exist on every branch a tag could point at.
-  verify-release:
-    name: Verify release source
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout this magicblock-validator
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Require a release-line commit carrying the tagged version
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          source .github/scripts/release-line.sh
-          if ! release_commit_matches "$GITHUB_SHA" "$TAG"; then
-            gh release edit "$TAG" --draft=true
-            echo "::error::${TAG} at ${GITHUB_SHA} must match the workspace version and be on a matching release branch. The release is back in draft."
-            exit 1
-          fi
-
-  set-release-channel:
-    name: Set GitHub release channel
-    needs: verify-release
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      npm-channel: ${{ steps.channel.outputs.npm-channel }}
-    steps:
-      - name: Set latest policy
-        id: channel
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           set -euo pipefail
+          source .github/scripts/release-line.sh
+          if ! release_commit_matches "$GITHUB_SHA" "$RELEASE_VERSION"; then
+            gh release edit "$RELEASE_VERSION" --draft=true
+            echo "::error::$RELEASE_VERSION must match the workspace version and a release-line commit."
+            exit 1
+          fi
           if [[ "$RELEASE_VERSION" == *-rc.* ]]; then
             gh release edit "$RELEASE_VERSION" --prerelease --latest=false
-          elif [[ "$PRERELEASE" == true ]]; then
+            exit 0
+          fi
+          if [[ "$PRERELEASE" == true ]]; then
             gh release edit "$RELEASE_VERSION" --latest=false
+            exit 0
+          fi
+
+          # Accept only the candidate pinned by staging on a push of the tagged commit.
+          reference=$(jq -r '.release.body // ""' "$GITHUB_EVENT_PATH" |
+            sed -nE 's/^<!-- release-ci: ([0-9]+ [0-9]+) -->\r?$/\1/p')
+          read -r run candidate <<< "$reference"
+          if [[ "$reference" =~ ^[0-9]+\ [0-9]+$ ]] &&
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -e \
+              --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+                .head_sha == $sha and .head_repository.full_name == $repo
+                and .event == "push" and .path == ".github/workflows/ci.yml"
+              ' >/dev/null; then
+            {
+              echo "run=$run"
+              echo "candidate=$candidate"
+            } >> "$GITHUB_OUTPUT"
           else
-            version="${RELEASE_VERSION#v}"
-            channel="release-${version%.*}"
-            latest=false
-            if [[ "$RELEASE_VERSION" == v1.* ]]; then
-              channel=legacy
-            else
-              tags="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
-              newest="$(printf '%s\n%s\n' "$RELEASE_VERSION" "$tags" | awk '/^v[1-9][0-9]*\.[0-9]+\.[0-9]+$/' | sort -V | tail -n1)"
-              if [[ "$newest" == "$RELEASE_VERSION" ]]; then
-                latest=true
-                channel=latest
-              fi
+            gh release edit "$RELEASE_VERSION" --draft=true
+            echo "::error::Wait for Stage release to finish before publishing $RELEASE_VERSION."
+            exit 1
+          fi
+
+  publish-npm:
+    name: Publish staged npm packages
+    needs: verify-release
+    if: needs.verify-release.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify-release.outputs.stage-run }}
+          artifact-ids: ${{ needs.verify-release.outputs.candidate }}
+          path: release-npm
+
+      - name: Check staged npm packages
+        shell: bash
+        run: |
+          shopt -s nullglob
+          platforms=(release-npm/*.tgz)
+          wrapper=(release-npm/wrapper/*.tgz)
+          if (( ${#platforms[@]} != 4 || ${#wrapper[@]} != 1 )); then
+            echo "::error::Expected four platform packages and one wrapper in the staged bundle."
+            exit 1
+          fi
+
+      - name: Resolve release channel
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_VERSION#v}"
+          channel="release-${version%.*}"
+          latest=false
+          if [[ "$RELEASE_VERSION" == v1.* ]]; then
+            channel=legacy
+          else
+            tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+            newest="$(printf '%s\n%s\n' "$RELEASE_VERSION" "$tags" | awk '/^v[1-9][0-9]*\.[0-9]+\.[0-9]+$/' | sort -V | tail -n1)"
+            if [[ "$newest" == "$RELEASE_VERSION" ]]; then
+              latest=true
+              channel=latest
             fi
-            gh release edit "$RELEASE_VERSION" --latest="$latest"
-            echo "npm-channel=$channel" >> "$GITHUB_OUTPUT"
           fi
+          gh release edit "$RELEASE_VERSION" --latest="$latest"
+          echo "NPM_CHANNEL=$channel" >> "$GITHUB_ENV"
 
-  publish-binaries:
-    name: Publish Binaries
-    permissions:
-      contents: write
-    needs: [set-release-channel, resolve-dry-run]
-    if: >-
-      ${{ !cancelled() &&
-          (needs.resolve-dry-run.result == 'success' ||
-            (needs.set-release-channel.result == 'success' &&
-             !github.event.release.prerelease &&
-             !contains(github.event.release.tag_name, '-rc.'))) }}
-    runs-on: ${{ matrix.build.OS }}
-    strategy:
-      fail-fast: false
-      matrix:
-        build:
-          - {
-            NAME: linux-x64-glibc,
-            OS: ubuntu-latest,
-            TARGET: x86_64-unknown-linux-gnu
-          }
-          - {
-            NAME: linux-arm64-glibc,
-            OS: arm64,
-            TARGET: aarch64-unknown-linux-gnu
-          }
-          - {
-            NAME: darwin-x64,
-            OS: macos-15-intel,
-            TARGET: x86_64-apple-darwin
-          }
-          - {
-            NAME: darwin-arm64,
-            OS: macos-latest,
-            TARGET: aarch64-apple-darwin
-          }
-
-    steps:
-      - name: Checkout this magicblock-validator
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.resolve-dry-run.outputs.commit || github.sha }}
-          path: magicblock-validator
-          persist-credentials: false
-
-      - uses: ./magicblock-validator/.github/actions/build-release-binaries
-        id: binaries
-        with:
-          target: ${{ matrix.build.TARGET }}
-          runner-label: ${{ matrix.build.OS }}
-          save-cache: ${{ env.DRY_RUN }}
-
-      - name: Check versions are aligned
+      - name: Publish platform packages
         shell: bash
-        working-directory: magicblock-validator/.github
-        run: ./version-align.sh --check
+        run: .github/scripts/publish-release-npm.sh release-npm/*.tgz
 
-      - name: Build the NPM package
-        working-directory: magicblock-validator
+      - name: Publish wrapper package
         shell: bash
-        env:
-          ASSET_SUFFIX: ${{ matrix.build.NAME }}
-        run: |
-          set -euo pipefail
-          bin="ephemeral-validator"
-          export node_os="${ASSET_SUFFIX%%-*}"
-          arch="${ASSET_SUFFIX#*-}"
-          export node_arch="${arch%%-*}"
-          export node_pkg="${bin}-${node_os}-${node_arch}"
-          echo "node_pkg=${node_pkg}" >> "$GITHUB_ENV"
-          mkdir -p "${node_pkg}/bin"
-          envsubst < .github/packages/npm-package/package.json.tmpl > "${node_pkg}/package.json"
-          cat "${node_pkg}/package.json"
-          cp "release-dist/magicblock-validator" "${node_pkg}/bin/${bin}"
-          for artifact in $RELEASE_BINARIES; do
-            cp "release-dist/$artifact" "$artifact-$ASSET_SUFFIX"
-          done
-
-      - name: Publish binaries to GitHub release
-        if: env.DRY_RUN == 'false'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ASSET_SUFFIX: ${{ matrix.build.NAME }}
-        working-directory: magicblock-validator
-        run: |
-          set -euo pipefail
-          for artifact in $RELEASE_BINARIES; do
-            gh release upload "$RELEASE_VERSION" "$artifact-$ASSET_SUFFIX" --clobber
-          done
-
-      - name: Publish the NPM package
-        working-directory: magicblock-validator
-        shell: bash
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CHANNEL: ${{ needs.resolve-dry-run.result == 'success' && 'latest' || needs.set-release-channel.outputs.npm-channel }}
-        run: |
-          set -euo pipefail
-          cd "$node_pkg"
-          printf '//registry.npmjs.org/:_authToken=%s\n' "$NODE_AUTH_TOKEN" > ~/.npmrc
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "Running npm publish in dry-run mode"
-            npm publish --access public --tag "$NPM_CHANNEL" --dry-run
-          else
-            npm publish --access public --tag "${NPM_CHANNEL:?release channel was not resolved}"
-          fi
-
-      - name: Save validated release binaries
-        if: env.DRY_RUN == 'true' && steps.binaries.outputs.restored != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: magicblock-validator/release-dist
-          key: ${{ steps.binaries.outputs.key }}
-
-  publish-v42:
-    name: Publish v42 calculator
-    needs: [publish-binaries, resolve-dry-run]
-    if: ${{ !cancelled() && needs.publish-binaries.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout validator release
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.resolve-dry-run.outputs.commit || github.sha }}
-          path: magicblock-validator
-          persist-credentials: false
-
-      - name: Resolve locked Engine revision
-        id: engine
-        working-directory: magicblock-validator
-        shell: bash
-        run: |
-          set -euo pipefail
-          revision=$(python3 - <<'PY'
-          import tomllib
-
-          with open("Cargo.lock", "rb") as lockfile:
-              packages = tomllib.load(lockfile)["package"]
-          source = next(p["source"] for p in packages if p["name"] == "v42-calculator-interface")
-          print(source.rsplit("#", 1)[1])
-          PY
-          )
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
-
-      # Bump the format when the SBF build recipe changes.
-      - name: Restore release calculator
-        id: calculator
-        uses: actions/cache/restore@v6
-        with:
-          path: release-sbf/v42_calculator_program.so
-          key: >-
-            release-v42-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.engine.outputs.revision }}-${{
-              hashFiles('magicblock-validator/.github/actions/setup-solana/agave-version')
-            }}
-
-      - name: Check calculator
-        if: steps.calculator.outputs.cache-hit == 'true'
-        id: sbf
-        shell: bash
-        run: |
-          if [[ -s release-sbf/v42_calculator_program.so ]]; then
-            echo 'ready=true' >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Checkout Engine
-        if: steps.sbf.outputs.ready != 'true'
-        uses: actions/checkout@v5
-        with:
-          repository: magicblock-labs/magicblock-engine
-          ref: ${{ steps.engine.outputs.revision }}
-          path: magicblock-engine
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        if: steps.sbf.outputs.ready != 'true'
-        working-directory: magicblock-engine
-        shell: bash
-        run: rustup toolchain install
-
-      - uses: ./magicblock-validator/.github/actions/setup-solana
-        if: steps.sbf.outputs.ready != 'true'
-
-      - name: Build v42 calculator
-        if: steps.sbf.outputs.ready != 'true'
-        working-directory: magicblock-engine
-        shell: bash
-        run: |
-          set -euo pipefail
-          output="$GITHUB_WORKSPACE/release-sbf"
-          mkdir -p "$output"
-          env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo build-sbf \
-            --manifest-path programs/v42-calculator-program/Cargo.toml \
-            --arch v3 --sbf-out-dir "$output" -- --locked
-          test -s "$output/v42_calculator_program.so"
-
-      - name: Save release calculator
-        if: env.DRY_RUN == 'true' && steps.sbf.outputs.ready != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: release-sbf/v42_calculator_program.so
-          key: ${{ steps.calculator.outputs.cache-primary-key }}
-
-      - name: Publish v42 calculator to GitHub release
-        if: env.DRY_RUN == 'false'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh release upload "$RELEASE_VERSION" release-sbf/v42_calculator_program.so --clobber
-
-  publish-wrapper-npm-package:
-    name: Publish wrapper NPM packages
-    if: ${{ !cancelled() && needs.publish-binaries.result == 'success' }}
-    runs-on: ubuntu-latest
-    needs: [publish-binaries, resolve-dry-run, set-release-channel]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.resolve-dry-run.outputs.commit || github.sha }}
-          persist-credentials: false
-
-      - uses: ./.github/actions/setup-solana
-        with:
-          sbf_tools: "false"
-
-      - name: Publish the NPM package
-        shell: bash
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CHANNEL: ${{ needs.resolve-dry-run.result == 'success' && 'latest' || needs.set-release-channel.outputs.npm-channel }}
-        run: |
-          set -euo pipefail
-          cd .github/packages/npm-package
-          npm install
-          npm run build
-          cd lib
-          printf '//registry.npmjs.org/:_authToken=%s\n' "$NODE_AUTH_TOKEN" > ~/.npmrc
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "Running npm publish in dry-run mode"
-            npm publish --access public --tag "$NPM_CHANNEL" --dry-run
-          else
-            npm publish --access public --tag "${NPM_CHANNEL:?release channel was not resolved}"
-          fi
+        run: .github/scripts/publish-release-npm.sh release-npm/wrapper/*.tgz
