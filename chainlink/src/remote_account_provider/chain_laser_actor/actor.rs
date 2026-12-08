@@ -762,7 +762,7 @@ impl<H: StreamHandle, S: StreamFactory<H>> ChainLaserActor<H, S> {
         let subscription_update = SubscriptionUpdate {
             pubkey,
             slot,
-            account: Some(account),
+            account,
             source: subscription_source,
         };
 

@@ -128,14 +128,14 @@ pub(crate) async fn subscription_key_owned_guard_from_map(
     lock.lock_owned().await
 }
 
-/// Holds the per-pubkey subscription boundary across an account eviction.
-pub(crate) struct SubscriptionEvictionGuard<'a, T: ChainRpcClient, U: ChainPubsubClient> {
+/// Holds the per-pubkey subscription boundary across account reconciliation.
+pub(crate) struct SubscriptionGuard<'a, T: ChainRpcClient, U: ChainPubsubClient> {
     provider: &'a RemoteAccountProvider<T, U>,
     pubkey: Pubkey,
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
-impl<T: ChainRpcClient, U: ChainPubsubClient> SubscriptionEvictionGuard<'_, T, U> {
+impl<T: ChainRpcClient, U: ChainPubsubClient> SubscriptionGuard<'_, T, U> {
     /// Returns whether a subscription was acquired before this eviction began.
     pub(crate) fn is_watching(&self) -> bool {
         self.provider.is_watching(&self.pubkey)
@@ -144,6 +144,34 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> SubscriptionEvictionGuard<'_, T, U
     /// Removes the subscription while retaining the per-pubkey boundary.
     pub(crate) async fn unsubscribe(&self) -> RemoteAccountProviderResult<()> {
         self.provider.unsubscribe_locked(&self.pubkey).await
+    }
+
+    /// Hands the watch off to the newly cached image without resubscribing.
+    pub(crate) async fn complete_undelegation(&self, watch: u64) {
+        if let Some(ownership) =
+            self.provider.subscription_ownership.lock().await.get_mut(&self.pubkey)
+            && ownership.undelegation_watch() == Some(watch)
+        {
+            // A fetch's temporary direct references cannot release the LRU's
+            // ownership, and repeated handoffs do not accumulate references.
+            ownership.cached_direct = true;
+            ownership.release_all(SubscriptionReason::UndelegationTracking);
+            // An RPC snapshot does not prove uninterrupted stream coverage.
+            // A queued gap must still invalidate the cached image.
+            ownership.recovered_at = None;
+        }
+    }
+
+    /// A completed redelegation is authoritative locally and does not need the cache watch.
+    pub(crate) async fn complete_redelegation(&self, watch: u64) {
+        self.provider
+            .forget_ownership_locked(&self.pubkey, |owner| {
+                if owner.undelegation_watch() == Some(watch) {
+                    owner.release_all(SubscriptionReason::DirectAccount);
+                    owner.release_all(SubscriptionReason::UndelegationTracking);
+                }
+            })
+            .await;
     }
 }
 
@@ -462,52 +490,60 @@ pub(crate) type SubscriptionOwnershipMap = Arc<AsyncMutex<HashMap<Pubkey, Subscr
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SubscriptionOwnership {
     reasons: HashMap<SubscriptionReason, usize>,
+    cached_direct: bool,
+    undelegation_generation: u64,
     // A queued disconnect must not erase a newer completed-undelegation watch.
     recovered_at: Option<Instant>,
 }
 
 impl SubscriptionOwnership {
     fn acquire(&mut self, reason: SubscriptionReason) {
+        if reason == SubscriptionReason::UndelegationTracking {
+            self.renew_undelegation_watch();
+        }
         *self.reasons.entry(reason).or_default() += 1;
+    }
+
+    fn undelegation_watch(&self) -> Option<u64> {
+        self.contains(SubscriptionReason::UndelegationTracking)
+            .then_some(self.undelegation_generation)
+    }
+
+    fn renew_undelegation_watch(&mut self) {
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
+        self.undelegation_generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
 
     fn contains(&self, reason: SubscriptionReason) -> bool {
         self.reasons.contains_key(&reason)
+            || (reason == SubscriptionReason::DirectAccount && self.cached_direct)
     }
 
-    fn release(&mut self, reason: SubscriptionReason) -> bool {
-        match self.reasons.entry(reason) {
-            Entry::Occupied(mut entry) => {
-                let count = entry.get_mut();
-                *count -= 1;
-                if *count == 0 {
-                    entry.remove();
-                }
+    fn release(&mut self, reason: SubscriptionReason) {
+        if let Entry::Occupied(mut entry) = self.reasons.entry(reason) {
+            let count = entry.get_mut();
+            *count -= 1;
+            if *count == 0 {
+                entry.remove();
             }
-            Entry::Vacant(_) => {}
         }
-        self.reasons.is_empty()
     }
 
-    fn release_all(&mut self, reason: SubscriptionReason) -> usize {
-        let count = self.reasons.remove(&reason).unwrap_or_default();
-        if reason == SubscriptionReason::UndelegationTracking
-            && count > 0
-            && self.contains(SubscriptionReason::DirectAccount)
-        {
-            self.recovered_at = Some(Instant::now());
+    fn release_all(&mut self, reason: SubscriptionReason) {
+        self.reasons.remove(&reason);
+        if reason == SubscriptionReason::DirectAccount {
+            self.cached_direct = false;
         }
-        count
     }
 
     fn is_empty(&self) -> bool {
-        self.reasons.is_empty()
+        self.reasons.is_empty() && !self.cached_direct
     }
 }
 
-pub(crate) enum SubscriptionReleaseMode {
-    Single,
-    All,
+enum ReleaseReason {
+    One,
+    All { watch: Option<u64> },
 }
 
 #[derive(Clone)]
@@ -541,7 +577,7 @@ pub(crate) const MAX_MULTIPLE_ACCOUNTS_PER_REQUEST: usize = 100;
 
 // Splits keys into the minimum number of chunks that fit the RPC's
 // getMultipleAccounts limit, sized as evenly as possible.
-fn balanced_chunks(keys: Vec<Pubkey>) -> Vec<Vec<Pubkey>> {
+fn balanced_chunks<T: Copy>(keys: Vec<T>) -> Vec<Vec<T>> {
     if keys.len() <= MAX_MULTIPLE_ACCOUNTS_PER_REQUEST {
         return vec![keys];
     }
@@ -1197,20 +1233,11 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
                         slot,
                         "Received account update"
                     );
-                    let remote_account = match update.account {
-                        Some(account) => RemoteAccount::from_fresh_account(
-                            account,
-                            slot,
-                            RemoteAccountUpdateSource::Subscription,
-                        ),
-                        None => {
-                            warn!(
-                                pubkey = %update.pubkey,
-                                "Account update could not be decoded"
-                            );
-                            RemoteAccount::NotFound(slot)
-                        }
-                    };
+                    let remote_account = RemoteAccount::from_fresh_account(
+                        update.account,
+                        slot,
+                        RemoteAccountUpdateSource::Subscription,
+                    );
 
                     // Check if we're currently fetching this account
                     let forward_update = {
@@ -1562,16 +1589,14 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         });
     }
 
-    async fn undelegation_tracking_pubkeys(
+    async fn undelegation_watches(
         subscription_ownership: &SubscriptionOwnershipMap,
-    ) -> Vec<Pubkey> {
+    ) -> Vec<(Pubkey, u64)> {
         subscription_ownership
             .lock()
             .await
             .iter()
-            .filter_map(|(pubkey, ownership)| {
-                ownership.contains(SubscriptionReason::UndelegationTracking).then_some(*pubkey)
-            })
+            .filter_map(|(&pubkey, ownership)| Some((pubkey, ownership.undelegation_watch()?)))
             .collect()
     }
 
@@ -1580,37 +1605,42 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         subscription_ownership: &SubscriptionOwnershipMap,
         subscription_forwarder: &mpsc::Sender<ForwardedSubscriptionUpdate>,
     ) -> bool {
-        let pubkeys = Self::undelegation_tracking_pubkeys(subscription_ownership).await;
-        if pubkeys.is_empty() {
+        let watches = Self::undelegation_watches(subscription_ownership).await;
+        if watches.is_empty() {
             return true;
         }
 
-        for chunk in balanced_chunks(pubkeys) {
+        for watches in balanced_chunks(watches) {
+            let pubkeys: Vec<_> = watches.iter().map(|&(pubkey, _)| pubkey).collect();
             let fetch_context =
                 AccountFetchContext::internal(AccountFetchReason::UndelegatingRefresh);
-            let accounts =
-                match Self::fetch_multi_rpc_only_with_client(rpc_client, &chunk, 0, fetch_context)
-                    .await
-                {
-                    Ok(accounts) => accounts,
-                    Err(err) => {
-                        warn!(
-                            pubkey_count = chunk.len(),
-                            pubkeys = %pubkeys_str(&chunk),
-                            error = %err,
-                            "Failed to refresh undelegation-tracked accounts"
-                        );
-                        continue;
-                    }
-                };
+            let accounts = match Self::fetch_multi_rpc_only_with_client(
+                rpc_client,
+                &pubkeys,
+                0,
+                fetch_context,
+            )
+            .await
+            {
+                Ok(accounts) => accounts,
+                Err(err) => {
+                    warn!(
+                        pubkey_count = pubkeys.len(),
+                        pubkeys = %pubkeys_str(&pubkeys),
+                        error = %err,
+                        "Failed to refresh undelegation-tracked accounts"
+                    );
+                    continue;
+                }
+            };
 
-            for (pubkey, account) in chunk.into_iter().zip(accounts) {
+            for ((pubkey, watch), account) in watches.into_iter().zip(accounts) {
                 let slot = account.slot();
                 if subscription_forwarder
                     .send(ForwardedSubscriptionUpdate {
                         pubkey,
                         account,
-                        source: SubscriptionSource::Replay,
+                        source: SubscriptionSource::UndelegationRefresh(watch),
                     })
                     .await
                     .is_err()
@@ -1863,7 +1893,7 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         }
     }
 
-    async fn fetch_multi_rpc_only(
+    pub(crate) async fn fetch_multi_rpc_only(
         &self,
         pubkeys: &[Pubkey],
         min_context_slot: u64,
@@ -2079,19 +2109,30 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         self.subscribed_accounts.contains(pubkey)
     }
 
-    /// Locks subscription ownership for `pubkey` until its eviction decision
-    /// and any resulting unsubscribe and account deletion have completed.
-    pub(crate) async fn lock_account_eviction(
-        &self,
-        pubkey: &Pubkey,
-    ) -> SubscriptionEvictionGuard<'_, T, U> {
+    /// Serializes subscription ownership changes for `pubkey`.
+    pub(crate) async fn lock_subscription(&self, pubkey: &Pubkey) -> SubscriptionGuard<'_, T, U> {
         let guard =
             subscription_key_owned_guard_from_map(&self.subscription_key_locks, *pubkey).await;
-        SubscriptionEvictionGuard {
+        SubscriptionGuard {
             provider: self,
             pubkey: *pubkey,
             _guard: guard,
         }
+    }
+
+    /// Does not wait on an eviction that may already hold the subscription
+    /// lock and be waiting on the caller's Engine lease.
+    pub(crate) async fn try_lock_undelegation(
+        &self,
+        pubkey: &Pubkey,
+        watch: u64,
+    ) -> Option<SubscriptionGuard<'_, T, U>> {
+        let guard = self.subscription_key_lock(pubkey).await.try_lock_owned().ok()?;
+        (self.undelegation_watch(pubkey).await == Some(watch)).then_some(SubscriptionGuard {
+            provider: self,
+            pubkey: *pubkey,
+            _guard: guard,
+        })
     }
 
     async fn subscription_key_lock(&self, pubkey: &Pubkey) -> Arc<AsyncMutex<()>> {
@@ -2172,19 +2213,31 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         pubkey: &Pubkey,
         reason: SubscriptionReason,
     ) -> RemoteAccountProviderResult<bool> {
-        self.release_subscription_with_mode(pubkey, reason, SubscriptionReleaseMode::Single)
-            .await
+        match self.release_subscription(pubkey, reason, ReleaseReason::One).await {
+            Ok(unsubscribed) => Ok(unsubscribed),
+            Err(error) => {
+                warn!(%pubkey, ?error, "Failed to unsubscribe");
+                Ok(false)
+            }
+        }
     }
 
-    pub(crate) async fn release_subscription_with_mode(
+    pub(crate) async fn release_subscription_reason_silently_for_delegated_account(
         &self,
         pubkey: &Pubkey,
         reason: SubscriptionReason,
-        mode: SubscriptionReleaseMode,
+        watch: Option<u64>,
     ) -> RemoteAccountProviderResult<bool> {
-        let subscription_key_lock = self.subscription_key_lock(pubkey).await;
-        let _subscription_guard = subscription_key_lock.lock().await;
+        self.release_subscription(pubkey, reason, ReleaseReason::All { watch }).await
+    }
 
+    async fn release_subscription(
+        &self,
+        pubkey: &Pubkey,
+        reason: SubscriptionReason,
+        release: ReleaseReason,
+    ) -> RemoteAccountProviderResult<bool> {
+        let _subscription = self.lock_subscription(pubkey).await;
         if self.subscribed_accounts.is_internally_managed(pubkey) {
             inc_chainlink_subscription_release_accounts(
                 reason.into(),
@@ -2193,199 +2246,101 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
             return Ok(false);
         }
 
-        let released_count = {
-            let mut ownership = self.subscription_ownership.lock().await;
-            let (is_empty, released_count) = match ownership.get_mut(pubkey) {
-                Some(existing) => {
-                    let released_count = match mode {
-                        SubscriptionReleaseMode::Single => {
-                            existing.release(reason);
-                            1
-                        }
-                        SubscriptionReleaseMode::All => existing.release_all(reason),
-                    };
-                    (existing.is_empty(), released_count)
-                }
-                None => {
-                    inc_chainlink_subscription_release_accounts(
-                        reason.into(),
-                        SubscriptionReleaseOutcome::AlreadyAbsent,
-                    );
-                    return Ok(false);
-                }
-            };
-            if !is_empty {
-                inc_chainlink_subscription_release_accounts(
-                    reason.into(),
-                    SubscriptionReleaseOutcome::RetainedOtherReasons,
-                );
-                return Ok(false);
-            }
-            ownership.remove(pubkey);
-            released_count
+        let (all, watch, cleanup_source) = match release {
+            ReleaseReason::One => (false, None, SubscriptionCleanupSource::NormalRelease),
+            ReleaseReason::All { watch } => (
+                true,
+                watch,
+                SubscriptionCleanupSource::DelegatedAccountSilent,
+            ),
         };
-
-        let success = subscription_reconciler::unsubscribe_account(
-            *pubkey,
-            &self.pubsub_client,
-            SubscriptionCleanupSource::NormalRelease,
-        )
-        .await;
-
-        if success {
+        let record_absent = || {
             inc_chainlink_subscription_release_accounts(
                 reason.into(),
-                SubscriptionReleaseOutcome::Unsubscribed,
+                SubscriptionReleaseOutcome::AlreadyAbsent,
             );
-            self.subscribed_accounts.remove(pubkey);
-        } else {
-            inc_chainlink_subscription_release_accounts(
-                reason.into(),
-                SubscriptionReleaseOutcome::UnsubscribeFailed,
-            );
-            let mut ownership = self.subscription_ownership.lock().await;
-            if ownership.get(pubkey).is_none_or(SubscriptionOwnership::is_empty) {
-                let ownership = ownership.entry(*pubkey).or_default();
-                for _ in 0..released_count {
-                    ownership.acquire(reason);
-                }
-            }
-        }
-
-        Ok(success)
-    }
-
-    pub(crate) async fn release_subscription_reason_silently_for_delegated_account(
-        &self,
-        pubkey: &Pubkey,
-        reason: SubscriptionReason,
-    ) -> RemoteAccountProviderResult<bool> {
-        let subscription_key_lock = self.subscription_key_lock(pubkey).await;
-        let _subscription_guard = subscription_key_lock.lock().await;
-
-        let released_count = {
-            let release_mode = SubscriptionReleaseMode::All;
-            let mut ownership = self.subscription_ownership.lock().await;
-            let (is_empty, released_count) = match ownership.get_mut(pubkey) {
-                Some(existing) => {
-                    let released_count = match release_mode {
-                        SubscriptionReleaseMode::Single => {
-                            existing.release(reason);
-                            1
-                        }
-                        SubscriptionReleaseMode::All => existing.release_all(reason),
-                    };
-                    (existing.is_empty(), released_count)
-                }
-                None => {
-                    inc_chainlink_subscription_release_accounts(
-                        reason.into(),
-                        SubscriptionReleaseOutcome::AlreadyAbsent,
-                    );
-                    inc_chainlink_subscription_cleanup_accounts(
-                        SubscriptionCleanupSource::DelegatedAccountSilent,
-                        SubscriptionCleanupOutcome::AlreadyAbsent,
-                    );
-                    return Ok(false);
-                }
-            };
-
-            if released_count == 0 {
-                inc_chainlink_subscription_release_accounts(
-                    reason.into(),
-                    SubscriptionReleaseOutcome::AlreadyAbsent,
-                );
+            if all {
                 inc_chainlink_subscription_cleanup_accounts(
-                    SubscriptionCleanupSource::DelegatedAccountSilent,
+                    cleanup_source,
                     SubscriptionCleanupOutcome::AlreadyAbsent,
                 );
+            }
+        };
+
+        {
+            let mut owners = self.subscription_ownership.lock().await;
+            let Some(owner) = owners.get_mut(pubkey) else {
+                record_absent();
+                return Ok(false);
+            };
+            if let Some(watch) = watch
+                && owner.undelegation_watch() != Some(watch)
+            {
                 return Ok(false);
             }
 
-            if !is_empty {
+            let refs = owner.reasons.get(&reason).copied().unwrap_or_default();
+            let releases_cache =
+                all && reason == SubscriptionReason::DirectAccount && owner.cached_direct;
+            if refs == 0 && !releases_cache {
+                record_absent();
+                return Ok(false);
+            }
+
+            let keeps_watch = (owner.cached_direct && !releases_cache)
+                || (!all && refs > 1)
+                || owner.reasons.keys().any(|owner_reason| *owner_reason != reason);
+            if keeps_watch {
+                if all {
+                    owner.release_all(reason);
+                    if reason == SubscriptionReason::UndelegationTracking
+                        && owner.contains(SubscriptionReason::DirectAccount)
+                    {
+                        owner.recovered_at = Some(Instant::now());
+                    }
+                    inc_chainlink_subscription_cleanup_accounts(
+                        cleanup_source,
+                        SubscriptionCleanupOutcome::RetainedIntentionally,
+                    );
+                } else {
+                    owner.release(reason);
+                }
                 inc_chainlink_subscription_release_accounts(
                     reason.into(),
                     SubscriptionReleaseOutcome::RetainedOtherReasons,
                 );
-                inc_chainlink_subscription_cleanup_accounts(
-                    SubscriptionCleanupSource::DelegatedAccountSilent,
-                    SubscriptionCleanupOutcome::RetainedIntentionally,
-                );
-                trace!(
-                    pubkey = %pubkey,
-                    ?reason,
-                    released_count,
-                    "Released delegated-account subscription ownership; \
-                     kept protected/live subscription and subscription-set entry"
-                );
                 return Ok(false);
             }
-
-            ownership.remove(pubkey);
-            released_count
-        };
-
-        match self.pubsub_client.unsubscribe(*pubkey).await {
-            Ok(()) => {
-                inc_chainlink_subscription_release_accounts(
-                    reason.into(),
-                    SubscriptionReleaseOutcome::Unsubscribed,
-                );
-                inc_chainlink_subscription_cleanup_accounts(
-                    SubscriptionCleanupSource::DelegatedAccountSilent,
-                    SubscriptionCleanupOutcome::Unsubscribed,
-                );
-                self.subscribed_accounts.remove(pubkey);
-                trace!(
-                    pubkey = %pubkey,
-                    ?reason,
-                    "Removed final delegated-account subscription ownership \
-                     and subscription-set entry silently; no removal notification emitted"
-                );
-                Ok(true)
-            }
-            Err(err) => {
-                if matches!(
-                    err,
-                    RemoteAccountProviderError::AccountSubscriptionDoesNotExist(_)
-                ) {
-                    inc_chainlink_subscription_release_accounts(
-                        reason.into(),
-                        SubscriptionReleaseOutcome::AlreadyAbsent,
-                    );
-                    inc_chainlink_subscription_cleanup_accounts(
-                        SubscriptionCleanupSource::DelegatedAccountSilent,
-                        SubscriptionCleanupOutcome::AlreadyAbsent,
-                    );
-                    self.subscribed_accounts.remove(pubkey);
-                    trace!(
-                        pubkey = %pubkey,
-                        ?reason,
-                        "Removed stale delegated-account subscription-set entry for missing subscription"
-                    );
-                    return Ok(false);
-                }
-
-                inc_chainlink_subscription_release_accounts(
-                    reason.into(),
-                    SubscriptionReleaseOutcome::UnsubscribeFailed,
-                );
-                inc_chainlink_subscription_cleanup_accounts(
-                    SubscriptionCleanupSource::DelegatedAccountSilent,
-                    SubscriptionCleanupOutcome::UnsubscribeFailed,
-                );
-                let mut ownership = self.subscription_ownership.lock().await;
-                if ownership.get(pubkey).is_none_or(SubscriptionOwnership::is_empty) {
-                    let ownership = ownership.entry(*pubkey).or_default();
-                    for _ in 0..released_count {
-                        ownership.acquire(reason);
-                    }
-                }
-                drop(ownership);
-
-                Err(err)
-            }
         }
+
+        // Keep the exact final owner until the transport confirms removal.
+        // A failed or cancelled unsubscribe must remain repairable.
+        let (release_outcome, cleanup_outcome, result) =
+            match self.pubsub_client.unsubscribe(*pubkey).await {
+                Ok(()) => (
+                    SubscriptionReleaseOutcome::Unsubscribed,
+                    SubscriptionCleanupOutcome::Unsubscribed,
+                    Ok(true),
+                ),
+                Err(RemoteAccountProviderError::AccountSubscriptionDoesNotExist(_)) => (
+                    SubscriptionReleaseOutcome::AlreadyAbsent,
+                    SubscriptionCleanupOutcome::AlreadyAbsent,
+                    Ok(false),
+                ),
+                Err(error) => (
+                    SubscriptionReleaseOutcome::UnsubscribeFailed,
+                    SubscriptionCleanupOutcome::UnsubscribeFailed,
+                    Err(error),
+                ),
+            };
+        if result.is_ok() {
+            let mut owners = self.subscription_ownership.lock().await;
+            self.subscribed_accounts.remove(pubkey);
+            owners.remove(pubkey);
+        }
+        inc_chainlink_subscription_release_accounts(reason.into(), release_outcome);
+        inc_chainlink_subscription_cleanup_accounts(cleanup_source, cleanup_outcome);
+        result
     }
 
     /// Subscribe to program account updates
@@ -2443,8 +2398,9 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
             }
         }
 
+        let mut owners = self.subscription_ownership.lock().await;
         self.subscribed_accounts.remove(pubkey);
-        self.subscription_ownership.lock().await.remove(pubkey);
+        owners.remove(pubkey);
         Ok(())
     }
 
@@ -2456,17 +2412,27 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         pubkey: &Pubkey,
         reason: SubscriptionReason,
     ) {
-        let subscription_key_lock = self.subscription_key_lock(pubkey).await;
-        let _subscription_guard = subscription_key_lock.lock().await;
+        let _subscription = self.lock_subscription(pubkey).await;
+        self.forget_ownership_locked(pubkey, |owner| owner.release(reason)).await;
+    }
+
+    // Forget desired ownership before trying the transport: if it fails,
+    // reconciliation must remove the leftover watch rather than restore it.
+    async fn forget_ownership_locked(
+        &self,
+        pubkey: &Pubkey,
+        release: impl FnOnce(&mut SubscriptionOwnership),
+    ) {
         let now_unowned = {
             let mut ownership = self.subscription_ownership.lock().await;
             let Some(existing) = ownership.get_mut(pubkey) else {
                 return;
             };
-            existing.release(reason);
+            release(existing);
             let empty = existing.is_empty();
             if empty {
                 ownership.remove(pubkey);
+                self.subscribed_accounts.remove(pubkey);
             }
             empty
         };
@@ -2477,7 +2443,6 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
                 SubscriptionCleanupSource::NormalRelease,
             )
             .await;
-            self.subscribed_accounts.remove(pubkey);
         }
     }
 
@@ -2906,6 +2871,10 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
 }
 
 impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
+    pub(crate) async fn undelegation_watch(&self, pubkey: &Pubkey) -> Option<u64> {
+        self.subscription_ownership.lock().await.get(pubkey)?.undelegation_watch()
+    }
+
     pub(crate) async fn has_subscription_reason(
         &self,
         pubkey: &Pubkey,

@@ -9,7 +9,9 @@ type TestFetchCloner = FetchCloner<ChainRpcClientMock, ChainPubsubClientMock>;
 
 use crate::{
     cloner::{AccountCloneRequest, ClonePostDelegationMode, DelegationActions},
-    remote_account_provider::chain_pubsub_client::mock::ChainPubsubClientMock,
+    remote_account_provider::{
+        RemoteAccountUpdateSource, chain_pubsub_client::mock::ChainPubsubClientMock,
+    },
     testing::{context::TestContext, rpc_client_mock::ChainRpcClientMock},
 };
 
@@ -134,6 +136,7 @@ async fn waiter_applies_newer_account_image() {
         accessor,
         older,
         AccountFetchContext::rpc_get_multiple_accounts(),
+        true,
     );
     let newer = fetch.clone_account(newer, AccountFetchContext::rpc_get_multiple_accounts());
     let (older, newer) = tokio::join!(older, newer);
@@ -191,12 +194,46 @@ async fn undelegation_completion_requires_newer_base_slot() {
         .accounts()
         .store(&[(pubkey, transient)])
         .expect("seed transient account");
+
     ctx.chainlink
         .undelegation_requested(pubkey)
         .await
         .expect("watch undelegating account");
 
+    let fetch = ctx.chainlink.fetch_cloner().unwrap();
+    let provider = fetch.remote_account_provider();
+    let watch = provider.undelegation_watch(&pubkey).await.unwrap();
+    let activation = |slot| AccountCloneRequest {
+        pubkey,
+        post_delegation_mode: ClonePostDelegationMode::RescueUndelegate(owner),
+        ..request(AccountBuilder::from(remote_account(0)).mode(AccountMode::Delegated).slot(slot))
+    };
     ctx.rpc_client.block_fetches();
+    for slot in [99, 100] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            fetch.clone_account_for_watch(
+                activation(slot),
+                AccountFetchContext::internal(AccountFetchReason::UndelegatingRefresh),
+                Some(watch),
+            ),
+        )
+        .await
+        .expect("duplicate activation must not wait for the commit sequence")
+        .unwrap();
+        assert!(
+            result.is_none(),
+            "must not hand off the watch for slot {slot}"
+        );
+    }
+    assert_eq!(provider.undelegation_watch(&pubkey).await, Some(watch));
+    assert!(
+        cloner::claim_materialization(&ctx.bank, &activation(101))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
     for (slot, byte, expected_mode, expected_slot, expected_byte) in [
         (99, 0, AccountMode::Undelegating, 100, 7),
         (100, 0, AccountMode::Undelegating, 100, 7),
@@ -223,6 +260,279 @@ async fn undelegation_completion_requires_newer_base_slot() {
         );
     }
     ctx.rpc_client.allow_fetches();
+}
+
+/// A refresh miss retires only undelegation tracking, after confirming that
+/// neither the account nor its delegation record still exists on base.
+#[tokio::test]
+async fn missing_undelegation_refresh_reconciles_watch() {
+    let ctx = TestContext::init(10).await;
+    let fetch = ctx.chainlink.fetch_cloner().unwrap();
+    let provider = fetch.remote_account_provider();
+    let reason = SubscriptionReason::UndelegationTracking;
+    let pubkey = Pubkey::new_unique();
+    let transient = account().mode(AccountMode::Undelegating).slot(100).build();
+    ctx.bank.accounts().store(&[(pubkey, transient)]).unwrap();
+    provider.acquire_subscription(&pubkey, reason).await.unwrap();
+    ctx.rpc_client.set_slot(101);
+
+    let refresh = |key, watch| {
+        fetch.process_subscription_update(
+            key,
+            ForwardedSubscriptionUpdate {
+                pubkey: key,
+                account: RemoteAccount::NotFound(101),
+                source: SubscriptionSource::UndelegationRefresh(watch),
+            },
+        )
+    };
+
+    // Eviction can hold the subscription lock before claiming the Engine lease.
+    let watch = provider.undelegation_watch(&pubkey).await.unwrap();
+    let eviction = provider.lock_subscription(&pubkey).await;
+    tokio::time::timeout(Duration::from_secs(2), refresh(pubkey, watch))
+        .await
+        .unwrap();
+    drop(eviction);
+
+    // Park an actual RPC request, then renew the watch before letting that
+    // older request return. Neither the lease nor the watch may wait on RPC.
+    ctx.rpc_client.block_fetches();
+    let fetches = ctx.rpc_client.multi_account_fetches();
+    let stale = refresh(pubkey, watch);
+    tokio::pin!(stale);
+    assert!(futures_util::poll!(&mut stale).is_pending());
+    assert_eq!(ctx.rpc_client.multi_account_fetches(), fetches + 1);
+    let lease = tokio::time::timeout(Duration::from_secs(2), fetch.engine.account(pubkey))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(lease);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        provider.acquire_subscription(&pubkey, reason),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let watch = provider.undelegation_watch(&pubkey).await.unwrap();
+    ctx.rpc_client.allow_fetches();
+    stale.await;
+    assert_eq!(fetch.account_mode(&pubkey), Some(AccountMode::Undelegating));
+    assert_eq!(provider.undelegation_watch(&pubkey).await, Some(watch));
+
+    let lease = fetch.engine.account(pubkey).await.unwrap();
+    let found = fetch.process_subscription_update(
+        pubkey,
+        ForwardedSubscriptionUpdate {
+            pubkey,
+            account: RemoteAccount::from_fresh_account(
+                Account {
+                    lamports: 1,
+                    ..Account::default()
+                },
+                101,
+                RemoteAccountUpdateSource::Fetch,
+            ),
+            source: SubscriptionSource::UndelegationRefresh(watch),
+        },
+    );
+    tokio::pin!(found);
+    assert!(futures_util::poll!(&mut found).is_pending());
+    provider.acquire_subscription(&pubkey, reason).await.unwrap();
+    drop(lease);
+    found.await;
+    assert_eq!(fetch.account_mode(&pubkey), Some(AccountMode::Undelegating));
+    let watch = provider.undelegation_watch(&pubkey).await.unwrap();
+
+    let record = delegation_record_pda_from_delegated_account(&pubkey);
+    ctx.rpc_client.add_account(
+        record,
+        Account {
+            lamports: 1,
+            owner: delegation_program_api::id(),
+            ..Account::default()
+        },
+    );
+    refresh(pubkey, watch).await;
+    assert_eq!(fetch.account_mode(&pubkey), Some(AccountMode::Undelegating));
+    assert!(provider.has_subscription_reason(&pubkey, reason).await);
+
+    ctx.rpc_client.remove_account(&record);
+    provider
+        .acquire_subscription(&pubkey, SubscriptionReason::DirectAccount)
+        .await
+        .unwrap();
+    refresh(pubkey, watch).await;
+    // The direct reference that predated the handoff was temporary.
+    provider
+        .release_single_subscription(&pubkey, SubscriptionReason::DirectAccount)
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch.read_account(&pubkey, |account| (account.mode(), account.slot())),
+        Some((AccountMode::Missing, 101))
+    );
+    assert!(!provider.has_subscription_reason(&pubkey, reason).await);
+    assert!(
+        provider
+            .has_subscription_reason(&pubkey, SubscriptionReason::DirectAccount)
+            .await
+    );
+
+    // A negative image also fences older refreshes that were already queued
+    // when this key had no local image.
+    let orphan = Pubkey::new_unique();
+    provider.acquire_subscription(&orphan, reason).await.unwrap();
+    let watch = provider.undelegation_watch(&orphan).await.unwrap();
+    refresh(orphan, watch).await;
+    let old_account = |source| ForwardedSubscriptionUpdate {
+        pubkey: orphan,
+        account: RemoteAccount::from_fresh_account(
+            Account {
+                lamports: 1,
+                ..Account::default()
+            },
+            100,
+            RemoteAccountUpdateSource::Fetch,
+        ),
+        source,
+    };
+    fetch
+        .process_subscription_update(orphan, old_account(SubscriptionSource::Replay))
+        .await;
+    assert_eq!(
+        fetch.read_account(&orphan, |account| (account.mode(), account.slot())),
+        Some((AccountMode::Missing, 101)),
+    );
+    assert!(!provider.has_subscription_reason(&orphan, reason).await);
+    assert!(
+        provider
+            .has_subscription_reason(&orphan, SubscriptionReason::DirectAccount)
+            .await
+    );
+    provider.unsubscribe(&orphan).await.unwrap();
+    cloner::evict_account(&fetch.engine, orphan).await.unwrap();
+    fetch
+        .process_subscription_update(
+            orphan,
+            old_account(SubscriptionSource::UndelegationRefresh(watch)),
+        )
+        .await;
+    assert!(!fetch.contains_account(&orphan));
+}
+
+/// A positive refresh keeps the watch locked through the cache handoff, so a
+/// concurrent recovery cannot renew the generation after the account is written.
+#[tokio::test]
+async fn positive_undelegation_refresh_holds_watch_through_handoff() {
+    let ctx = TestContext::init(101).await;
+    let fetch = ctx.chainlink.fetch_cloner().unwrap();
+    let provider = fetch.remote_account_provider();
+    let request = request(account().slot(101));
+    let pubkey = request.pubkey;
+    let reason = SubscriptionReason::UndelegationTracking;
+    let transient = account().mode(AccountMode::Undelegating).slot(100).build();
+    ctx.bank.accounts().store(&[(pubkey, transient)]).unwrap();
+    provider.acquire_subscription(&pubkey, reason).await.unwrap();
+    let watch = provider.undelegation_watch(&pubkey).await.unwrap();
+
+    let guard = fetch
+        .clone_account_for_watch(
+            request,
+            AccountFetchContext::internal(AccountFetchReason::UndelegatingRefresh),
+            Some(watch),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetch.account_mode(&pubkey), Some(AccountMode::Mirrored));
+    let competing = provider.lock_subscription(&pubkey);
+    tokio::pin!(competing);
+    assert!(futures_util::poll!(&mut competing).is_pending());
+    guard.complete_undelegation(watch).await;
+    drop(guard);
+    let _competing = competing.await;
+    assert_eq!(provider.undelegation_watch(&pubkey).await, None);
+    assert!(
+        provider
+            .has_subscription_reason(&pubkey, SubscriptionReason::DirectAccount)
+            .await
+    );
+}
+
+/// A superseded refresh for an account with no local image cannot write through
+/// discovery; a refresh for the replacement watch can still recover delegation.
+#[tokio::test]
+async fn delegated_undelegation_refresh_fences_discovery() {
+    use crate::testing::deleg::add_delegation_record_with_slot_for;
+
+    let ctx = TestContext::init(101).await;
+    let fetch = ctx.chainlink.fetch_cloner().unwrap();
+    let provider = fetch.remote_account_provider();
+    let pubkey = Pubkey::new_unique();
+    let reason = SubscriptionReason::UndelegationTracking;
+    let remote = Account {
+        lamports: 1_000_000,
+        data: vec![2],
+        owner: delegation_program_api::id(),
+        ..Account::default()
+    };
+    ctx.rpc_client.set_slot(101);
+    ctx.rpc_client.add_account(pubkey, remote.clone());
+    add_delegation_record_with_slot_for(
+        &ctx.rpc_client,
+        pubkey,
+        fetch.validator_pubkey,
+        system_program::id(),
+        100,
+        remote.lamports,
+    );
+    provider.acquire_subscription(&pubkey, reason).await.unwrap();
+    let watch = provider.undelegation_watch(&pubkey).await.unwrap();
+    let refresh = |watch| {
+        fetch.process_subscription_update(
+            pubkey,
+            ForwardedSubscriptionUpdate {
+                pubkey,
+                account: RemoteAccount::from_fresh_account(
+                    remote.clone(),
+                    101,
+                    RemoteAccountUpdateSource::Fetch,
+                ),
+                source: SubscriptionSource::UndelegationRefresh(watch),
+            },
+        )
+    };
+
+    ctx.rpc_client.block_fetches();
+    let baseline = ctx.rpc_client.multi_account_fetches();
+    let stale = refresh(watch);
+    tokio::pin!(stale);
+    // Wait for actual RPC entry, not a timer, before replacing the watch.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::select! {
+                _ = &mut stale => panic!("refresh finished without waiting for RPC"),
+                _ = task::yield_now() => {}
+            }
+            if ctx.rpc_client.multi_account_fetches() > baseline {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    provider.acquire_subscription(&pubkey, reason).await.unwrap();
+    let watch = provider.undelegation_watch(&pubkey).await.unwrap();
+    ctx.rpc_client.allow_fetches();
+    stale.await;
+    assert!(!fetch.contains_account(&pubkey));
+    assert_eq!(provider.undelegation_watch(&pubkey).await, Some(watch));
+
+    refresh(watch).await;
+    assert_eq!(fetch.account_mode(&pubkey), Some(AccountMode::Delegated));
+    assert_eq!(provider.undelegation_watch(&pubkey).await, None);
 }
 
 mod aml_check_strategy {

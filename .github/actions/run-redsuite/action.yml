@@ -19,7 +19,7 @@ runs:
       id: redsuite
       shell: bash
       env:
-        REDSUITE_VERSION: "3.8.4"
+        REDSUITE_VERSION: "3.8.5"
       run: |
         set -euo pipefail
 

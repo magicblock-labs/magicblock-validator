@@ -616,10 +616,10 @@ async fn test_release_subscription_reason_all_clears_duplicate_reason_counts() {
     assert!(provider.is_watching(&pubkey));
 
     let unsubscribed = provider
-        .release_subscription_with_mode(
+        .release_subscription_reason_silently_for_delegated_account(
             &pubkey,
             SubscriptionReason::DirectAccount,
-            SubscriptionReleaseMode::All,
+            None,
         )
         .await
         .unwrap();
@@ -628,10 +628,10 @@ async fn test_release_subscription_reason_all_clears_duplicate_reason_counts() {
     assert!(provider.is_watching(&pubkey));
 
     let unsubscribed = provider
-        .release_subscription_with_mode(
+        .release_subscription_reason_silently_for_delegated_account(
             &pubkey,
             SubscriptionReason::UndelegationTracking,
-            SubscriptionReleaseMode::All,
+            None,
         )
         .await
         .unwrap();
@@ -663,6 +663,20 @@ async fn test_release_subscription_reason_unsubscribes_after_final_release() {
         .await
         .unwrap();
 
+    pubsub_client.fail_next_unsubscriptions(1);
+    assert!(
+        !provider
+            .release_single_subscription(&pubkey, SubscriptionReason::DirectAccount)
+            .await
+            .unwrap()
+    );
+    assert!(
+        provider
+            .has_subscription_reason(&pubkey, SubscriptionReason::DirectAccount)
+            .await
+    );
+    assert!(provider.is_watching(&pubkey));
+
     let unsubscribed = provider
         .release_single_subscription(&pubkey, SubscriptionReason::DirectAccount)
         .await
@@ -671,6 +685,26 @@ async fn test_release_subscription_reason_unsubscribes_after_final_release() {
     assert!(unsubscribed);
     assert!(!provider.is_watching(&pubkey));
     assert!(!pubsub_client.subscriptions_union().contains(&pubkey));
+
+    provider
+        .acquire_subscription(&pubkey, SubscriptionReason::DirectAccount)
+        .await
+        .unwrap();
+    pubsub_client.remove_subscription(&pubkey);
+    // An already-absent remote watch is not an unsubscribe failure and must
+    // not leave desired ownership behind for the reconciler to recreate.
+    assert!(
+        !provider
+            .release_single_subscription(&pubkey, SubscriptionReason::DirectAccount)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !provider
+            .has_subscription_reason(&pubkey, SubscriptionReason::DirectAccount)
+            .await
+    );
+    assert!(!provider.is_watching(&pubkey));
 }
 
 #[tokio::test]
@@ -701,6 +735,7 @@ async fn test_delegated_direct_cleanup_removes_final_direct_reason_without_notif
         .release_subscription_reason_silently_for_delegated_account(
             &pubkey,
             SubscriptionReason::DirectAccount,
+            None,
         )
         .await
         .unwrap();
@@ -745,6 +780,7 @@ async fn test_delegated_direct_cleanup_keeps_undelegation_tracking() {
         .release_subscription_reason_silently_for_delegated_account(
             &pubkey,
             SubscriptionReason::DirectAccount,
+            None,
         )
         .await
         .unwrap();
@@ -754,10 +790,10 @@ async fn test_delegated_direct_cleanup_keeps_undelegation_tracking() {
     assert!(pubsub_client.subscriptions_union().contains(&pubkey));
 
     let unsubscribed = provider
-        .release_subscription_with_mode(
+        .release_subscription_reason_silently_for_delegated_account(
             &pubkey,
             SubscriptionReason::UndelegationTracking,
-            SubscriptionReleaseMode::All,
+            None,
         )
         .await
         .unwrap();
@@ -803,14 +839,7 @@ async fn test_undelegation_tracking_refresh_forwards_only_tracked_accounts() {
         .await
         .unwrap();
 
-    let tracked = RemoteAccountProvider::<
-        ChainRpcClientMock,
-        ChainPubsubClientMock,
-    >::undelegation_tracking_pubkeys(
-        &provider.subscription_ownership
-    )
-    .await;
-    assert_eq!(tracked, vec![tracked_pubkey]);
+    let watch = provider.undelegation_watch(&tracked_pubkey).await.unwrap();
 
     let fetches_before = rpc_client.multi_account_fetches();
     let pipeline_open = RemoteAccountProvider::<
@@ -832,7 +861,10 @@ async fn test_undelegation_tracking_refresh_forwards_only_tracked_accounts() {
     .await
     .expect("refresh should forward the tracked account");
     assert_eq!(update.pubkey, tracked_pubkey);
-    assert_eq!(update.source, SubscriptionSource::Replay);
+    assert_eq!(
+        update.source,
+        SubscriptionSource::UndelegationRefresh(watch)
+    );
     assert_eq!(update.account.slot(), 100);
     assert_eq!(update.account.fresh_lamports(), Some(1_000_000));
 }
@@ -1112,10 +1144,13 @@ async fn test_reconnect_gap_keeps_uncovered_undelegation_tracking() {
     assert!(provider.is_watching(&pubkey));
     assert!(pubsub_client.subscriptions_union().contains(&pubkey));
 
+    let watch = provider.undelegation_watch(&pubkey).await.unwrap();
     pubsub_client.remove_subscription(&pubkey);
     let evicted = provider.evict_uncovered_subscriptions_once_for_test(None).await;
 
     assert_eq!(evicted, 0);
+    // Keep watching, but any refresh issued before the gap is obsolete.
+    assert_ne!(provider.undelegation_watch(&pubkey).await, Some(watch));
     assert!(provider.is_watching(&pubkey));
     assert!(provider.subscribed_accounts.contains(&pubkey));
     assert!(matches!(
@@ -1135,6 +1170,7 @@ async fn test_reconnect_gap_keeps_uncovered_undelegation_tracking() {
         .release_subscription_reason_silently_for_delegated_account(
             &pubkey,
             SubscriptionReason::UndelegationTracking,
+            None,
         )
         .await
         .unwrap();
@@ -1152,6 +1188,24 @@ async fn test_reconnect_gap_keeps_uncovered_undelegation_tracking() {
     let evicted = provider.evict_uncovered_subscriptions_once_for_test(Some(gap)).await;
     assert_eq!(evicted, 1);
     assert!(!provider.is_watching(&pubkey));
+    assert_eq!(stale_rx.try_recv(), Ok(pubkey));
+
+    provider
+        .acquire_subscription(&pubkey, SubscriptionReason::UndelegationTracking)
+        .await
+        .unwrap();
+    let watch = provider.undelegation_watch(&pubkey).await.unwrap();
+    let gap = SubscriptionGap {
+        detected_at: Instant::now(),
+        pubkeys: HashSet::from([pubkey]),
+    };
+    // Unlike a streamed completion, an RPC handoff does not establish
+    // continuous pubsub coverage and cannot suppress a queued gap.
+    provider.lock_subscription(&pubkey).await.complete_undelegation(watch).await;
+    assert_eq!(
+        provider.evict_uncovered_subscriptions_once_for_test(Some(gap)).await,
+        1
+    );
     assert_eq!(stale_rx.try_recv(), Ok(pubkey));
 }
 

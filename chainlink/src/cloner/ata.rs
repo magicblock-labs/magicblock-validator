@@ -6,17 +6,21 @@ use solana_program::{program_option::COption, program_pack::Pack};
 use solana_pubkey::Pubkey;
 use spl_token::state::Account as SplAccount;
 
-use super::errors::{ClonerError::InvalidAtaProjection, ClonerResult};
+use super::{
+    AccountCloneRequest, claim_materialization,
+    errors::{ClonerError::InvalidAtaProjection, ClonerResult},
+};
 
 /// Recomputes from a fresh snapshot after conflicts, never replaying a stale merge.
 pub(super) async fn materialize<'a>(
     engine: &'a Engine,
     mut accessor: AccountAccessor<'a>,
-    projection: AccountBuilder,
+    request: &AccountCloneRequest,
     actions: Option<PostFinalize>,
+    mut retries: usize,
 ) -> ClonerResult<()> {
-    let pubkey = accessor.pubkey();
-    let mut retries = 3;
+    let pubkey = request.pubkey;
+    let projection = &request.account;
     loop {
         let expected = engine
             .accounts()
@@ -33,8 +37,11 @@ pub(super) async fn materialize<'a>(
         };
         match accessor.require(&expected).materialize(account, actions.clone()).await {
             Err(EngineError::AccountChanged) if retries > 0 => {
+                let Some(fresh) = claim_materialization(engine, request).await? else {
+                    return Ok(());
+                };
                 retries -= 1;
-                accessor = engine.account(pubkey).await?;
+                accessor = fresh;
             }
             result => return result.map_err(Into::into),
         }

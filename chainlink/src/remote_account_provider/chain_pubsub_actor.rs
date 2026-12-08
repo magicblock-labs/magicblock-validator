@@ -659,11 +659,14 @@ impl ChainPubsubActor {
                                 rpc_response.context.slot % CLOCK_LOG_SLOT_FREQ == 0) {
                                 trace!(slot = rpc_response.context.slot, "Received subscription update");
                             }
-                            let update = SubscriptionUpdate::from_rpc_response(
+                            let Some(update) = SubscriptionUpdate::from_rpc_response(
                                 pubkey,
                                 rpc_response,
                                 SubscriptionSource::Account,
-                            );
+                            ) else {
+                                warn!(%pubkey, "Account update could not be decoded");
+                                continue;
+                            };
                             if pubkey != clock::ID {
                                 inc_account_subscription_account_updates_count(
                                     &client_id,
@@ -838,17 +841,18 @@ impl ChainPubsubActor {
                                     context: rpc_response.context,
                                     value: ui_account,
                                 };
-                                let sub_update =
-                                    SubscriptionUpdate::from_rpc_response(
+                                let should_forward =
+                                    is_directly_subscribed || program_pubkey.eq(&delegation_program_api::id());
+
+                                if should_forward {
+                                    let Some(sub_update) = SubscriptionUpdate::from_rpc_response(
                                         acc_pubkey,
                                         rpc_response,
                                         SubscriptionSource::Program,
-                                    );
-                                let should_forward = is_directly_subscribed
-                                    || program_pubkey.eq(&delegation_program_api::id())
-                                        && sub_update.account.is_some();
-
-                                if should_forward {
+                                    ) else {
+                                        warn!(pubkey = %acc_pubkey, "Program account update could not be decoded");
+                                        continue;
+                                    };
                                     if acc_pubkey != clock::ID {
                                         inc_program_subscription_account_updates_count(
                                             &client_id,

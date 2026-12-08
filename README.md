@@ -127,16 +127,13 @@ Maintainers can follow the [release process](docs/RELEASE_PROCESS.md).
 
 ## 🔒 API stability and security
 
-The Ephemeral Validator remains under active development, but its public,
-application-facing APIs have matured. Breaking changes to supported APIs are
-expected to be infrequent and will be clearly communicated in release notes.
+Breaking changes to supported application-facing APIs are documented in the
+release notes.
 
 The Delegation Program, the on-chain contract governing delegation, settlement,
 and state commitment, has been independently audited. The validator internals
 have been battle-tested, but the complete validator codebase and all internal
 components have not undergone a comprehensive audit. Use at your own risk.
-
-Internal interfaces explicitly marked experimental or unsupported may still change.
 
 Report vulnerabilities through the [security policy](docs/SECURITY.md), not public issues.
 

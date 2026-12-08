@@ -209,16 +209,6 @@ impl UndelegationRequestService {
         chainlink: &ChainlinkImpl,
         engine: &Engine,
     ) -> Result<(), ObservedUndelegationRequestError> {
-        if request.observed_slot >= request.expires_at_slot {
-            warn!(
-                request_pda = %request.request_pda,
-                delegated_account = %request.delegated_account,
-                observed_slot = request.observed_slot,
-                expires_at_slot = request.expires_at_slot,
-                "Observed expired undelegation request; scheduling normal undelegation anyway to avoid timeout carry-over rollback when possible"
-            );
-        }
-
         let expected_request_pda =
             undelegation_request_pda_from_delegated_account(&request.delegated_account);
         if expected_request_pda != request.request_pda {
@@ -304,22 +294,27 @@ impl UndelegationRequestService {
             };
         }
 
-        let delegated_on_base_and_er =
-            delegation_status.delegated_on_base && delegation_status.account_on_er.is_delegated();
-        if !delegated_on_base_and_er {
+        let expired = request.observed_slot >= request.expires_at_slot;
+        if let Some(skip_reason) = delegation_status.not_ready_reason() {
+            // Do not warn on every scan of the same expired, unready request.
+            if expired
+                && delegation_status.delegated_on_base
+                && delegation_status.account_on_er == AccountStatusOnEr::NotDelegated
+            {
+                return Ok(());
+            }
             warn!(
                 request_pda = %request.request_pda,
                 delegated_account = %request.delegated_account,
                 delegated_on_base = delegation_status.delegated_on_base,
                 account_on_er = delegation_status.account_on_er.as_str(),
-                skip_reason = delegation_status
-                    .not_ready_reason()
-                    .unwrap_or("delegation_status_ready"),
+                skip_reason,
                 "Skipping observed undelegation request because delegated account is not ready"
             );
             return Ok(());
         }
 
+        // A ready request can still complete normally after expiry, preserving ER state.
         if let Err(err) = chainlink.undelegation_requested(request.delegated_account).await {
             error!(
                 request_pda = %request.request_pda,
@@ -356,6 +351,7 @@ impl UndelegationRequestService {
             delegated_account = %request.delegated_account,
             delegated_on_base = delegation_status.delegated_on_base,
             account_on_er = delegation_status.account_on_er.as_str(),
+            expired,
             "Processed observed undelegation request and scheduled undelegation"
         );
         Ok(())

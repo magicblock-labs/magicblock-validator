@@ -121,13 +121,43 @@ impl IntentQueue {
             return true;
         }
 
-        let pubkeys = recovered_accounts.iter().map(|account| account.pubkey).collect::<Vec<_>>();
-        let current_sessions = match self
-            .chainlink
-            .account_delegation_sessions(&pubkeys, AccountFetchEntrypoint::Internal)
-            .await
-        {
-            Ok(sessions) => sessions,
+        let (mut normal, mut eatas) = (Vec::new(), Vec::new());
+        for account in &recovered_accounts {
+            match account.projected_ata_pubkeys() {
+                Some(candidates) => eatas.push((account, candidates)),
+                None => normal.push(account),
+            }
+        }
+
+        let checked: chainlink::errors::ChainlinkResult<Vec<_>> = async {
+            let mut out = Vec::with_capacity(recovered_accounts.len());
+            if !normal.is_empty() {
+                let pubkeys: Vec<_> = normal.iter().map(|a| a.pubkey).collect();
+                let sessions = self
+                    .chainlink
+                    .account_delegation_sessions(&pubkeys, AccountFetchEntrypoint::Internal)
+                    .await?;
+                out.extend(normal.into_iter().zip(sessions).map(|(a, s)| (a, None, s)));
+            }
+            for (account, candidates) in eatas {
+                let (ata, session) = self
+                    .chainlink
+                    .projected_ata_delegation_session(
+                        account.pubkey,
+                        &candidates,
+                        account.remote_slot,
+                        AccountFetchEntrypoint::Internal,
+                    )
+                    .await?
+                    .unzip();
+                out.push((account, ata, session));
+            }
+            Ok(out)
+        }
+        .await;
+
+        let checked = match checked {
+            Ok(checked) => checked,
             Err(err) => {
                 error!(
                     intent_id = bundle.intent_id,
@@ -138,7 +168,7 @@ impl IntentQueue {
             }
         };
 
-        recovered_accounts.iter().zip(current_sessions).all(|(recovered, current)| {
+        checked.into_iter().all(|(recovered, ata_pubkey, current)| {
             let Some(current) = current else {
                 error!(
                     intent_id = bundle.intent_id,
@@ -153,6 +183,7 @@ impl IntentQueue {
                 error!(
                     intent_id = bundle.intent_id,
                     pubkey = %recovered.pubkey,
+                    ata_pubkey = ata_pubkey.map(tracing::field::display),
                     recovered_slot = recovered.remote_slot,
                     current_slot = current.remote_slot,
                     locally_protected = current.locally_protected,
