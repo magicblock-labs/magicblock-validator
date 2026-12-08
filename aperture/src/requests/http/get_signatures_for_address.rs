@@ -1,32 +1,32 @@
 use ledger::request::AccountSignaturesParams;
-use solana_rpc_client_api::response::RpcConfirmedTransactionStatusWithSignature;
+use solana_pubkey::Pubkey;
+use solana_rpc_client_api::{
+    request::MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT,
+    response::RpcConfirmedTransactionStatusWithSignature,
+};
+use solana_signature::Signature;
 use solana_transaction_status::TransactionConfirmationStatus;
 
 use super::{HandlerResult, RpcHandlers};
 use crate::{
     error::RpcError,
-    requests::{
-        JsonHttpRequest as JsonRequest,
-        params::{Serde32Bytes, SerdeSignature},
-        payload::ResponsePayload,
-    },
+    requests::{JsonHttpRequest as JsonRequest, params::Base58, payload::ResponsePayload},
 };
-
-const DEFAULT_SIGNATURES_LIMIT: usize = 1_000;
 
 impl RpcHandlers {
     pub(crate) async fn get_signatures_for_address(&self, request: &JsonRequest) -> HandlerResult {
         #[derive(serde::Deserialize, Default)]
         #[serde(rename_all = "camelCase")]
         struct Config {
-            until: Option<SerdeSignature>,
-            before: Option<SerdeSignature>,
+            until: Option<Base58<Signature>>,
+            before: Option<Base58<Signature>>,
             limit: Option<usize>,
         }
 
-        let pubkey = request.required::<Serde32Bytes>(0)?.into();
+        let pubkey = request.required::<Base58<Pubkey>>(0)?.0;
         let config = request.optional::<Config>(1)?.unwrap_or_default();
-        let limit = config.limit.unwrap_or(DEFAULT_SIGNATURES_LIMIT).min(DEFAULT_SIGNATURES_LIMIT);
+        let max = MAX_GET_CONFIRMED_SIGNATURES_FOR_ADDRESS2_LIMIT;
+        let limit = config.limit.unwrap_or(max).min(max);
 
         let signatures = self
             .engine
@@ -34,8 +34,8 @@ impl RpcHandlers {
             .signatures(AccountSignaturesParams {
                 pubkey,
                 limit,
-                before: config.before.map(Into::into),
-                until: config.until.map(Into::into),
+                before: config.before.map(|signature| signature.0),
+                until: config.until.map(|signature| signature.0),
             })
             .await
             .map_err(RpcError::internal)?

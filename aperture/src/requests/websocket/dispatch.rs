@@ -4,7 +4,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::metrics;
 use engine::Engine;
 use hyper::body::Bytes;
 use serde::Serialize;
@@ -15,8 +14,8 @@ use tracing::warn;
 use crate::{
     RpcResult,
     error::{RpcError, SUBSCRIPTION_LIMIT_REACHED},
-    requests::{JsonRpcWsMethod, JsonWsRequest},
-    state::subscriptions::SubscriptionID,
+    metrics,
+    requests::{JsonRpcWsMethod, JsonWsRequest, SubscriptionId},
 };
 
 const MAX_SUBSCRIPTIONS: usize = 512;
@@ -24,14 +23,14 @@ const MAX_SUBSCRIPTIONS: usize = 512;
 /// The stateful request dispatcher for a single WebSocket connection.
 pub(crate) struct WsDispatcher {
     /// The engine, used to open update subscriptions.
-    pub(crate) engine: Engine,
+    pub(super) engine: Engine,
     /// Forwarding task handles keyed by subscription ID, including finished
     /// tasks that have not yet been pruned.
-    tasks: HashMap<SubscriptionID, JoinHandle<()>>,
+    tasks: HashMap<SubscriptionId, JoinHandle<()>>,
     /// The communication channel for this specific connection.
     tx: mpsc::Sender<Bytes>,
     /// Cancels only this connection; server shutdown propagates through its parent.
-    pub(super) cancel: CancellationToken,
+    cancel: CancellationToken,
 }
 
 impl WsDispatcher {
@@ -82,7 +81,7 @@ impl WsDispatcher {
     }
 
     fn unsubscribe(&mut self, request: &JsonWsRequest) -> RpcResult<SubResult> {
-        let id = request.required::<SubscriptionID>(0)?;
+        let id = request.required::<SubscriptionId>(0)?;
 
         let success = self
             .tasks
@@ -94,10 +93,10 @@ impl WsDispatcher {
     }
 
     /// Forward every streaming subscription through the same delivery loop.
-    pub(crate) fn forward<T: Send + 'static>(
+    pub(super) fn forward<T: Send + 'static>(
         &mut self,
         mut rx: mpsc::Receiver<T>,
-        encode: impl Fn(SubscriptionID, T) -> RpcResult<Option<Bytes>> + Send + 'static,
+        encode: impl Fn(SubscriptionId, T) -> RpcResult<Option<Bytes>> + Send + 'static,
     ) -> SubResult {
         let cancel = self.cancel.clone();
         self.spawn_subscription(move |id, tx| async move {
@@ -122,9 +121,9 @@ impl WsDispatcher {
     }
 
     /// Starts an admitted subscription and records the task under the ID sent to the client.
-    pub(crate) fn spawn_subscription<F>(
+    pub(super) fn spawn_subscription<F>(
         &mut self,
-        run: impl FnOnce(SubscriptionID, mpsc::Sender<Bytes>) -> F,
+        run: impl FnOnce(SubscriptionId, mpsc::Sender<Bytes>) -> F,
     ) -> SubResult
     where
         F: Future<Output = ()> + Send + 'static,
@@ -154,7 +153,7 @@ impl Drop for WsDispatcher {
 #[serde(untagged)]
 pub(crate) enum SubResult {
     /// A new subscription ID.
-    SubId(SubscriptionID),
+    SubId(SubscriptionId),
     /// The result of an unsubscription request (`true` for success).
     Unsub(bool),
     /// The heartbeat response message

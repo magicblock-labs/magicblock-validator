@@ -3,7 +3,10 @@ use std::ops::RangeInclusive;
 use ledger::request::{BlockDetails, BlockParams, BlockResponse};
 use mbv_core::Slot;
 use serde::{Serialize, Serializer};
-use solana_rpc_client_api::config::{RpcBlockConfig, RpcBlocksConfigWrapper};
+use solana_rpc_client_api::{
+    config::{RpcBlockConfig, RpcBlocksConfigWrapper},
+    request::MAX_GET_CONFIRMED_BLOCKS_RANGE,
+};
 use solana_transaction_status::{
     BlockEncodingOptions, ConfirmedBlock, TransactionDetails, UiConfirmedBlock,
     UiTransactionEncoding,
@@ -17,8 +20,8 @@ use crate::{
     transaction::{history_encoding, retained_transaction},
 };
 
-const MAX_BLOCKS: Slot = 500_000;
-
+// Try config objects first: the SDK wrapper also recognizes tagged encodings
+// such as {"base64": null}, which this endpoint treats as an unknown config field.
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum BlockConfigParam {
@@ -90,13 +93,13 @@ impl RpcHandlers {
             .optional::<RpcBlocksConfigWrapper>(1)?
             .and_then(|wrapper| wrapper.unzip().0)
             .unwrap_or(Slot::MAX)
-            .min(start.saturating_add(MAX_BLOCKS));
-        self.encode_slots(request, start, end, MAX_BLOCKS + 1)
+            .min(start.saturating_add(MAX_GET_CONFIRMED_BLOCKS_RANGE));
+        self.encode_slots(request, start, end, MAX_GET_CONFIRMED_BLOCKS_RANGE + 1)
     }
 
     pub(crate) fn get_blocks_with_limit(&self, request: &JsonRequest) -> HandlerResult {
         let start = request.required::<Slot>(0)?;
-        let limit = request.required::<Slot>(1)?.min(MAX_BLOCKS);
+        let limit = request.required::<Slot>(1)?.min(MAX_GET_CONFIRMED_BLOCKS_RANGE);
         self.encode_slots(request, start, Slot::MAX, limit)
     }
 

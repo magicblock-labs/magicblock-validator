@@ -3,21 +3,23 @@
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use nucleus::runtime::FullTransaction;
 use serde::Serialize;
+use solana_pubkey::Pubkey;
+use solana_signature::Signature;
 use solana_svm::transaction_processing_result::TransactionProcessingResultExtensions;
 use solana_transaction_error::TransactionError;
 
 use super::prelude::*;
-use crate::requests::{params::SerdeSignature, payload::NotificationPayload};
+use crate::requests::payload::NotificationPayload;
 
 /// Diagnostics from one live Engine failure; unavailable recordings serialize as `null`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Failure<'a> {
-    signature: SerdeSignature,
+    signature: Base58<Signature>,
     slot: u64,
     error: TransactionError,
-    static_account_keys: Vec<Serde32Bytes>,
-    resolved_account_keys: Option<Vec<Serde32Bytes>>,
+    static_account_keys: Vec<Base58<Pubkey>>,
+    resolved_account_keys: Option<Vec<Base58<Pubkey>>>,
     instructions: Vec<Instruction<'a>>,
     logs: Option<&'a [String]>,
 }
@@ -26,7 +28,7 @@ struct Failure<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Instruction<'a> {
-    program_id: Serde32Bytes,
+    program_id: Base58<Pubkey>,
     accounts: &'a [u8],
     data: String,
 }
@@ -37,7 +39,7 @@ impl<'a> Failure<'a> {
         let error = transaction.execution.result.flattened_result().err()?;
         let execution = transaction.execution.result.processed_transaction();
         Some(Self {
-            signature: SerdeSignature(transaction.transaction.signatures()[0]),
+            signature: Base58(transaction.transaction.signatures()[0]),
             slot: transaction.execution.slot,
             error,
             static_account_keys: transaction
@@ -45,7 +47,7 @@ impl<'a> Failure<'a> {
                 .static_account_keys()
                 .iter()
                 .copied()
-                .map(Into::into)
+                .map(Base58)
                 .collect(),
             // Loading failures may not have resolved lookup-table addresses.
             resolved_account_keys: execution.map(|execution| {
@@ -53,14 +55,14 @@ impl<'a> Failure<'a> {
                     .loaded_transaction
                     .accounts
                     .iter()
-                    .map(|(key, _)| (*key).into())
+                    .map(|(key, _)| Base58(*key))
                     .collect()
             }),
             instructions: transaction
                 .transaction
                 .program_instructions_iter()
                 .map(|(program, instruction)| Instruction {
-                    program_id: (*program).into(),
+                    program_id: Base58(*program),
                     accounts: instruction.accounts,
                     data: BASE64_STANDARD.encode(instruction.data),
                 })

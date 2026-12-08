@@ -1,17 +1,18 @@
 use ledger::request::{BlockDetails, BlockParams};
 use solana_rpc_client_api::config::{RpcEncodingConfigWrapper, RpcTransactionConfig};
+use solana_signature::Signature;
 use solana_transaction_status::{ConfirmedTransactionWithStatusMeta, UiTransactionEncoding};
 
 use super::{HandlerResult, RpcHandlers};
 use crate::{
     error::RpcError,
-    requests::{JsonHttpRequest as JsonRequest, params::SerdeSignature, payload::ResponsePayload},
+    requests::{JsonHttpRequest as JsonRequest, params::Base58, payload::ResponsePayload},
     transaction::{history_encoding, retained_transaction},
 };
 
 impl RpcHandlers {
     pub(crate) async fn get_transaction(&self, request: &JsonRequest) -> HandlerResult {
-        let signature = request.required::<SerdeSignature>(0)?.into();
+        let signature = request.required::<Base58<Signature>>(0)?.0;
         let config = request
             .optional::<RpcEncodingConfigWrapper<RpcTransactionConfig>>(1)?
             .map(|config| config.convert_to_current())

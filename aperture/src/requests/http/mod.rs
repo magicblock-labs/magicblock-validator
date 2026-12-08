@@ -1,53 +1,51 @@
+use chainsync::ChainSync;
 use engine::Engine;
 use parking_lot::Mutex;
+use solana_clock::{DEFAULT_MS_PER_SLOT, MAX_PROCESSING_AGE};
 use solana_rpc_client_api::response::RpcPerfSample;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
-use crate::{RpcResult, account::Accounts, requests::payload::JsonBody};
+use crate::RpcResult;
 
 /// A serialized RPC envelope, independent of HTTP status and headers.
-pub(crate) type HandlerResult = RpcResult<JsonBody>;
+pub(crate) type HandlerResult = RpcResult<Vec<u8>>;
 
+mod accounts;
 mod blocks;
-pub(crate) mod get_account_info;
-pub(crate) mod get_balance;
-pub(crate) mod get_delegation_status;
-pub(crate) mod get_fee_for_message;
-pub(crate) mod get_identity;
-pub(crate) mod get_latest_blockhash;
-pub(crate) mod get_multiple_accounts;
-pub(crate) mod get_program_accounts;
-pub(crate) mod get_recent_performance_samples;
-pub(crate) mod get_signature_statuses;
-pub(crate) mod get_signatures_for_address;
-pub(crate) mod get_slot;
-pub(crate) mod get_token_account_balance;
-pub(crate) mod get_token_accounts;
-pub(crate) mod get_transaction;
-pub(crate) mod get_version;
-pub(crate) mod is_blockhash_valid;
-pub(crate) mod mocked;
-pub(crate) mod request_airdrop;
-pub(crate) mod send_transaction;
-pub(crate) mod simulate_transaction;
+mod dispatch;
+mod get_fee_for_message;
+mod get_identity;
+mod get_latest_blockhash;
+mod get_recent_performance_samples;
+mod get_signature_statuses;
+mod get_signatures_for_address;
+mod get_slot;
+mod get_transaction;
+mod get_version;
+mod is_blockhash_valid;
+mod mocked;
+mod send_transaction;
+mod simulate_transaction;
+mod tokens;
 
 /// RPC operations backed by Engine, with account materialization and service-local samples.
 pub(crate) struct RpcHandlers {
-    pub(crate) blocktime_ms: u64,
-    pub(crate) engine: Engine,
-    pub(crate) accounts: Accounts,
+    blockhash_validity_slots: u64,
+    engine: Engine,
+    chainsync: Arc<ChainSync>,
     /// Newest first; the collector replaces equal slots and caps retention at 720.
-    pub(crate) samples: Mutex<VecDeque<RpcPerfSample>>,
+    samples: Mutex<VecDeque<RpcPerfSample>>,
 }
 
 impl RpcHandlers {
-    pub(crate) fn new(engine: Engine, accounts: Accounts, blocktime: Duration) -> Arc<Self> {
+    pub(crate) fn new(engine: Engine, chainsync: Arc<ChainSync>, blocktime: Duration) -> Arc<Self> {
+        let blocktime_ms = (blocktime.as_millis() as u64).max(1);
+        let ratio = DEFAULT_MS_PER_SLOT as f64 / blocktime_ms as f64;
         Arc::new(Self {
-            blocktime_ms: blocktime.as_millis() as u64,
-            accounts,
+            blockhash_validity_slots: (ratio * MAX_PROCESSING_AGE as f64) as u64,
+            chainsync,
             engine,
             samples: Mutex::new(VecDeque::new()),
         })
     }
 }
-mod dispatch;

@@ -1,4 +1,5 @@
 use solana_account::AccountSharedData;
+use solana_pubkey::Pubkey;
 use solana_rpc_client_api::config::RpcAccountInfoConfig;
 
 use super::prelude::*;
@@ -9,7 +10,7 @@ impl WsDispatcher {
         &mut self,
         request: &JsonRequest,
     ) -> RpcResult<SubResult> {
-        let pubkey = request.required::<Serde32Bytes>(0)?.into();
+        let pubkey = request.required::<Base58<Pubkey>>(0)?.0;
         let config = request.optional::<RpcAccountInfoConfig>(1)?.unwrap_or_default();
         let encoder = AccountEncoder::from(config);
 

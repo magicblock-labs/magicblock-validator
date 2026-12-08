@@ -36,6 +36,7 @@ agave-geyser-plugin-interface = { workspace = true }
 agave-transaction-view = { workspace = true }
 solana-account = { workspace = true }
 solana-account-decoder = { workspace = true }
+solana-clock = { workspace = true }
 solana-hash = { workspace = true }
 solana-message = { workspace = true, features = ["wincode"] }
 solana-packet = { workspace = true }
@@ -59,25 +60,15 @@ json = { workspace = true }
 keeper = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
+serde_with = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
-program = { workspace = true, features = ["dev-context-only-utils"] }
-solana-program-runtime = { workspace = true }
-# Enable the engine's black-box test harness (`engine::testkit::TestEngine`)
-# only for aperture's own tests; downstream lib builds never see this feature.
+# Exercise Geyser delivery with real Engine execution and a fake plugin.
 engine = { workspace = true, features = ["testkit"] }
 keeper = { workspace = true, features = ["testkit"] }
-reqwest = { workspace = true }
-solana-hash = { workspace = true, features = ["atomic"] }
-solana-instruction = { workspace = true }
-solana-program-pack = { workspace = true }
-solana-pubsub-client = { workspace = true }
-solana-rpc-client = { workspace = true }
-solana-signature = { workspace = true, features = ["rand"] }
-solana-signer = { workspace = true }
 v42-calculator-interface = { workspace = true }
 
 [lints]

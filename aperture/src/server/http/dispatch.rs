@@ -1,14 +1,10 @@
 use crate::{
     RpcResult,
     error::RpcError,
-    requests::{
-        RpcRequest,
-        http::RpcHandlers,
-        payload::{JsonBody, ResponseErrorPayload},
-    },
+    requests::{JsonHttpRequest, http::RpcHandlers, payload::ResponseErrorPayload},
 };
 use futures::{StreamExt, stream::FuturesOrdered};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Full};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Incoming},
@@ -32,25 +28,26 @@ enum RequestBody {
 }
 
 impl RequestBody {
-    fn len(&self) -> usize {
+    fn as_bytes(&self) -> Option<&[u8]> {
         match self {
-            Self::Empty => 0,
-            Self::Single(data) => data.len(),
-            Self::Multi(data) => data.len(),
+            Self::Empty => None,
+            Self::Single(data) => Some(data),
+            Self::Multi(data) => Some(data),
         }
     }
 }
 
+enum RpcRequest {
+    Single(JsonHttpRequest),
+    Multi(Vec<JsonHttpRequest>),
+}
+
 /// Distinguishes a missing body from malformed single or batch JSON.
 fn parse_body(body: RequestBody) -> RpcResult<RpcRequest> {
-    let bytes = match &body {
-        RequestBody::Empty => {
-            return Err(RpcError::invalid_request("missing request body"));
-        }
-        RequestBody::Single(data) => data.as_ref(),
-        RequestBody::Multi(data) => data.as_ref(),
-    }
-    .trim_ascii_start();
+    let bytes = body
+        .as_bytes()
+        .ok_or_else(|| RpcError::invalid_request("missing request body"))?;
+    let bytes = bytes.trim_ascii_start();
     if bytes.first() == Some(&b'{') {
         json::from_slice(bytes).map(RpcRequest::Single)
     } else {
@@ -69,7 +66,7 @@ async fn extract_bytes(request: Request<Incoming>) -> RpcResult<RequestBody> {
             continue;
         };
         // Reject oversized chunks before allocating or extending the body buffer.
-        if data.len() + chunk.len() > MAX_BODY_SIZE {
+        if data.as_bytes().map_or(0, <[u8]>::len) + chunk.len() > MAX_BODY_SIZE {
             return Err(RpcError::invalid_request("request body exceed 1MiB limit"));
         }
         match &mut data {
@@ -89,38 +86,42 @@ async fn extract_bytes(request: Request<Incoming>) -> RpcResult<RequestBody> {
 pub(super) async fn dispatch(
     handlers: Arc<RpcHandlers>,
     request: Request<Incoming>,
-) -> Result<Response<JsonBody>, Infallible> {
-    if request.method() == Method::OPTIONS {
-        let mut response = Response::new(JsonBody(Vec::new()));
-        set_headers(&mut response, 0);
-        return Ok(response);
-    }
-    let request = match extract_bytes(request).await.and_then(parse_body) {
-        Ok(request) => request,
-        Err(error) => {
-            let mut response = error_response(None, error);
-            set_headers(&mut response, 0);
-            return Ok(response);
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let (body, status, fetches) = if request.method() == Method::OPTIONS {
+        (Vec::new(), StatusCode::OK, 0)
+    } else {
+        match extract_bytes(request).await.and_then(parse_body) {
+            Ok(request) => process(&handlers, request).await,
+            Err(error) => (error_body(None, &error), error.http_status(), 0),
         }
     };
-    let (mut response, fetches) = match request {
-        RpcRequest::Single(r) => {
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = status;
+    set_headers(response.headers_mut(), fetches);
+    Ok(response)
+}
+
+async fn process(handlers: &RpcHandlers, request: RpcRequest) -> (Vec<u8>, StatusCode, u64) {
+    match request {
+        RpcRequest::Single(request) => {
             let mut fetches = 0;
-            let response = match handlers.process(&r, &mut fetches).await {
-                Ok(body) => Response::new(body),
-                Err(error) => error_response(Some(&r.id), error),
-            };
-            (response, fetches)
+            match handlers.process(&request, &mut fetches).await {
+                Ok(body) => (body, StatusCode::OK, fetches),
+                Err(error) => (
+                    error_body(Some(&request.id), &error),
+                    error.http_status(),
+                    fetches,
+                ),
+            }
         }
         RpcRequest::Multi(requests) => {
             // Poll calls concurrently while assembling responses in request order.
             let mut jobs = FuturesOrdered::new();
-            for r in requests {
-                let handlers = handlers.clone();
+            for request in requests {
                 jobs.push_back(async move {
                     let mut fetches = 0;
-                    let result = handlers.process(&r, &mut fetches).await;
-                    (result, fetches, r.id)
+                    let result = handlers.process(&request, &mut fetches).await;
+                    (result, fetches, request.id)
                 });
             }
             let mut body = vec![b'['];
@@ -131,44 +132,32 @@ pub(super) async fn dispatch(
                 if body.len() != 1 {
                     body.push(b',');
                 }
-                let payload =
-                    result.unwrap_or_else(|error| error_response(Some(&id), error).into_body());
-                body.extend_from_slice(&payload.0);
+                let payload = result.unwrap_or_else(|error| error_body(Some(&id), &error));
+                body.extend_from_slice(&payload);
             }
             body.push(b']');
-            (Response::new(JsonBody(body)), fetches)
+            (body, StatusCode::OK, fetches)
         }
-    };
-    set_headers(&mut response, fetches);
-    Ok(response)
+    }
 }
 
 /// Produces an error envelope, with an explicit fallback if serialization fails.
-fn error_response(id: Option<&Value>, error: RpcError) -> Response<JsonBody> {
-    let status =
-        StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = ResponseErrorPayload::encode(id, error).unwrap_or_else(|error| {
+fn error_body(id: Option<&Value>, error: &RpcError) -> Vec<u8> {
+    ResponseErrorPayload::encode(id, error).unwrap_or_else(|error| {
         error!(?error, "failed to serialize RPC error");
-        JsonBody(br#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"response serialization failed"},"id":null}"#.to_vec())
-    });
-    let mut response = Response::new(body);
-    *response.status_mut() = status;
-    response
+        br#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"response serialization failed"},"id":null}"#.to_vec()
+    })
 }
 
 /// Set CORS/Access control related headers (required by explorers/web apps)
 /// and the custom header to count the number of remote account requests
-fn set_headers(response: &mut Response<JsonBody>, fetches: u64) {
+fn set_headers(headers: &mut hyper::HeaderMap, fetches: u64) {
     /// Converts static header values without parsing or allocating.
     const fn hv(v: &'static str) -> HeaderValue {
         HeaderValue::from_static(v)
     }
 
-    let headers = response.headers_mut();
-    if let Ok(val) = HeaderValue::from_str(&fetches.to_string()) {
-        headers.insert(REMOTE_ACCOUNT_CLAIMS_HEADER, val);
-    }
-
+    headers.insert(REMOTE_ACCOUNT_CLAIMS_HEADER, HeaderValue::from(fetches));
     headers.insert(CONTENT_TYPE, hv("application/json"));
     headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, hv("*"));
     headers.insert(ACCESS_CONTROL_ALLOW_METHODS, hv("POST, OPTIONS, GET"));

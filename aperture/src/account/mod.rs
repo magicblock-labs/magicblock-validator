@@ -1,84 +1,11 @@
-use chainsync::{AccountProperty, ChainSync, ChainSyncAccount, Result as ChainSyncResult};
-use engine::Engine;
-use nucleus::runtime::TransactionView;
 use serde::{Deserialize, Deserializer, de::Error as _};
-use solana_account::AccountSharedData;
-use solana_pubkey::Pubkey;
 use solana_rpc_client_api::{
     config::RpcProgramAccountsConfig,
     filter::{Memcmp, MemcmpEncodedBytes, RpcFilterError, RpcFilterType},
 };
-use solana_transaction_status::UiTransactionEncoding;
 use spl_token_2022::{generic_token_account::GenericTokenAccount, state::Account as TokenAccount};
-use std::sync::Arc;
-
-use crate::{RpcResult, error::RpcError, transaction::decode_transaction};
-use tracing::warn;
 
 pub(crate) mod encoding;
-
-/// Account synchronization and scoped reads used by fetch-capable RPCs.
-pub(crate) struct Accounts {
-    engine: Engine,
-    chainsync: Arc<ChainSync>,
-}
-
-impl Accounts {
-    pub(crate) fn new(engine: Engine, chainsync: Arc<ChainSync>) -> Self {
-        Self { engine, chainsync }
-    }
-
-    /// Ensure best-effort, then project the account while its borrowed image is scoped.
-    pub(crate) async fn read<R>(
-        &self,
-        pubkey: &Pubkey,
-        fetches: &mut u64,
-        reader: impl Fn(&AccountSharedData) -> R,
-    ) -> Option<R> {
-        self.ensure_one(pubkey, fetches).await;
-        self.engine.accounts().loader().read(pubkey, reader).ok().flatten()
-    }
-
-    /// Single-account RPCs tolerate ensure failures and read any existing image.
-    pub(crate) async fn ensure_one(&self, pubkey: &Pubkey, fetches: &mut u64) {
-        let _ = self.fetch(&[*pubkey], fetches).await;
-    }
-
-    /// Decode and synchronize transaction keys; unlike account reads, fetch errors reject admission.
-    pub(crate) async fn prepare_transaction(
-        &self,
-        transaction: &str,
-        encoding: UiTransactionEncoding,
-        fetches: &mut u64,
-    ) -> RpcResult<TransactionView> {
-        let transaction = decode_transaction(transaction, encoding)?;
-        *fetches += self
-            .chainsync
-            .ensure_transaction_accounts(&transaction)
-            .await
-            .inspect_err(|error| warn!(?error, "failed to ensure transaction accounts"))
-            .map_err(RpcError::transaction_verification)?;
-        Ok(transaction)
-    }
-
-    /// Multi-account RPCs log ensure failures but continue with locally available images.
-    pub(crate) async fn ensure(&self, pubkeys: &[Pubkey], fetches: &mut u64) {
-        let _ = self
-            .fetch(pubkeys, fetches)
-            .await
-            .inspect_err(|error| warn!(?error, "failed to ensure accounts"));
-    }
-
-    /// Account for successful synchronization before any later projection or admission error.
-    async fn fetch(&self, pubkeys: &[Pubkey], fetches: &mut u64) -> ChainSyncResult<()> {
-        let requests = pubkeys.iter().map(|&pubkey| ChainSyncAccount {
-            pubkey,
-            property: AccountProperty::Readonly,
-        });
-        *fetches += self.chainsync.ensure(requests).await?;
-        Ok(())
-    }
-}
 
 /// The upstream program config, with filters decoded during parameter parsing.
 #[derive(Deserialize, Default)]
@@ -141,5 +68,31 @@ impl<'de> Deserialize<'de> for PreparedFilter {
         };
         filter.verify().map_err(D::Error::custom)?;
         Ok(Self(filter))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProgramConfig;
+
+    /// Exercises each memcmp wire encoding and verifies matching at a nonzero offset.
+    #[test]
+    fn program_memcmp_wire_encodings() {
+        for filter in [
+            json::json!({"offset": 1, "bytes": "2"}),
+            json::json!({"offset": 1, "encoding": "base64", "bytes": "AQ=="}),
+            json::json!({"offset": 1, "encoding": "bytes", "bytes": [1]}),
+        ] {
+            let config: ProgramConfig = json::from_value(json::json!({
+                "filters": [{"memcmp": filter}]
+            }))
+            .expect("parse program filters");
+            let filters = config.filters.expect("retain requested filters");
+            let [filter] = filters.as_slice() else {
+                panic!("expected one prepared filter");
+            };
+            assert!(filter.matches(&[0, 1]));
+            assert!(!filter.matches(&[1, 0]));
+        }
     }
 }

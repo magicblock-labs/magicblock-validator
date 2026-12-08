@@ -122,5 +122,4 @@ async fn handle_upgrade(
     Ok(response)
 }
 
-pub(crate) mod connection;
-pub(crate) mod dispatch;
+mod connection;

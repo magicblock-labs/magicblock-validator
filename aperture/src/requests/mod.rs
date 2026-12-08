@@ -3,6 +3,7 @@ use serde::Deserialize;
 
 use crate::{RpcResult, error::RpcError};
 
+pub(crate) type SubscriptionId = u64;
 pub(crate) type JsonHttpRequest = JsonRequest<JsonRpcHttpMethod>;
 pub(crate) type JsonWsRequest = JsonRequest<JsonRpcWsMethod>;
 
@@ -16,12 +17,6 @@ pub(crate) struct JsonRequest<M> {
     /// An optional array of positional parameter values for the method.
     pub(crate) params: Option<Vec<Value>>,
 }
-/// Represents either a single JSON-RPC request or a batch of multiple requests.
-pub(crate) enum RpcRequest {
-    Single(JsonHttpRequest),
-    Multi(Vec<JsonHttpRequest>),
-}
-
 impl<M> JsonRequest<M> {
     pub(crate) fn required<'a, T: Deserialize<'a>>(&'a self, index: usize) -> RpcResult<T> {
         let value = self
@@ -43,154 +38,102 @@ impl<M> JsonRequest<M> {
     }
 }
 
-/// All supported JSON-RPC HTTP method names.
-#[derive(Deserialize, Debug, Copy, Clone)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum JsonRpcHttpMethod {
-    GetAccountInfo,
-    GetBalance,
-    GetBlock,
-    GetBlockCommitment,
-    GetBlockHeight,
-    GetBlockTime,
-    GetBlocks,
-    GetBlocksWithLimit,
-    GetClusterNodes,
-    GetEpochInfo,
-    GetEpochSchedule,
-    GetFeeForMessage,
-    GetFirstAvailableBlock,
-    GetGenesisHash,
-    GetHealth,
-    GetHighestSnapshotSlot,
-    GetIdentity,
-    GetLargestAccounts,
-    GetLatestBlockhash,
-    GetMultipleAccounts,
-    GetProgramAccounts,
-    GetRecentPerformanceSamples,
-    GetSignatureStatuses,
-    GetSignaturesForAddress,
-    GetSlot,
-    GetSlotLeader,
-    GetSlotLeaders,
-    GetSupply,
-    GetTokenAccountBalance,
-    GetTokenAccountsByDelegate,
-    GetTokenAccountsByOwner,
-    GetTokenLargestAccounts,
-    GetTokenSupply,
-    GetTransaction,
-    GetTransactionCount,
-    GetVersion,
-    GetVoteAccounts,
-    IsBlockhashValid,
-    MinimumLedgerSlot,
-    RequestAirdrop,
-    SendTransaction,
-    SimulateTransaction,
-    /// Custom Magic Router-compatible method: mocked on validator.
-    GetRoutes,
-    /// Custom Magic Router-compatible method: alias of `getLatestBlockhash` on validator.
-    GetBlockhashForAccounts,
-    /// Custom Magic Router-compatible method: exposes simple delegation flag.
-    GetDelegationStatus,
-    #[serde(other)]
-    MethodNotFound,
-}
-
-/// All supported JSON-RPC Websocket method names.
-#[derive(Deserialize, Debug, Copy, Clone)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum JsonRpcWsMethod {
-    AccountSubscribe,
-    AccountUnsubscribe,
-    LogsSubscribe,
-    LogsUnsubscribe,
-    Ping,
-    ProgramSubscribe,
-    ProgramUnsubscribe,
-    SignatureSubscribe,
-    SignatureUnsubscribe,
-    SlotSubscribe,
-    SlotUnsubscribe,
-    TransactionFailureSubscribe,
-    TransactionFailureUnsubscribe,
-    #[serde(other)]
-    MethodNotFound,
-}
-
-impl JsonRpcHttpMethod {
-    pub(crate) fn as_str(&self) -> &'static str {
-        match self {
-            Self::GetAccountInfo => "getAccountInfo",
-            Self::GetBalance => "getBalance",
-            Self::GetBlock => "getBlock",
-            Self::GetBlockCommitment => "getBlockCommitment",
-            Self::GetBlockHeight => "getBlockHeight",
-            Self::GetBlockTime => "getBlockTime",
-            Self::GetBlocks => "getBlocks",
-            Self::GetBlocksWithLimit => "getBlocksWithLimit",
-            Self::GetClusterNodes => "getClusterNodes",
-            Self::GetEpochInfo => "getEpochInfo",
-            Self::GetEpochSchedule => "getEpochSchedule",
-            Self::GetFeeForMessage => "getFeeForMessage",
-            Self::GetFirstAvailableBlock => "getFirstAvailableBlock",
-            Self::GetGenesisHash => "getGenesisHash",
-            Self::GetHealth => "getHealth",
-            Self::GetHighestSnapshotSlot => "getHighestSnapshotSlot",
-            Self::GetIdentity => "getIdentity",
-            Self::GetLargestAccounts => "getLargestAccounts",
-            Self::GetLatestBlockhash => "getLatestBlockhash",
-            Self::GetMultipleAccounts => "getMultipleAccounts",
-            Self::GetProgramAccounts => "getProgramAccounts",
-            Self::GetRecentPerformanceSamples => "getRecentPerformanceSamples",
-            Self::GetSignatureStatuses => "getSignatureStatuses",
-            Self::GetSignaturesForAddress => "getSignaturesForAddress",
-            Self::GetSlot => "getSlot",
-            Self::GetSlotLeader => "getSlotLeader",
-            Self::GetSlotLeaders => "getSlotLeaders",
-            Self::GetSupply => "getSupply",
-            Self::GetTokenAccountBalance => "getTokenAccountBalance",
-            Self::GetTokenAccountsByDelegate => "getTokenAccountsByDelegate",
-            Self::GetTokenAccountsByOwner => "getTokenAccountsByOwner",
-            Self::GetTokenLargestAccounts => "getTokenLargestAccounts",
-            Self::GetTokenSupply => "getTokenSupply",
-            Self::GetTransaction => "getTransaction",
-            Self::GetTransactionCount => "getTransactionCount",
-            Self::GetVersion => "getVersion",
-            Self::GetVoteAccounts => "getVoteAccounts",
-            Self::IsBlockhashValid => "isBlockhashValid",
-            Self::MinimumLedgerSlot => "minimumLedgerSlot",
-            Self::RequestAirdrop => "requestAirdrop",
-            Self::SendTransaction => "sendTransaction",
-            Self::SimulateTransaction => "simulateTransaction",
-            Self::GetRoutes => "getRoutes",
-            Self::GetBlockhashForAccounts => "getBlockhashForAccounts",
-            Self::GetDelegationStatus => "getDelegationStatus",
-            Self::MethodNotFound => "methodNotFound",
+// Use the same wire name for request decoding and bounded metric labels.
+macro_rules! rpc_methods {
+    ($(#[$enum_doc:meta])* $name:ident { $($(#[$doc:meta])* $variant:ident => $wire:literal,)* }) => {
+        $(#[$enum_doc])*
+        #[derive(Deserialize, Debug, Copy, Clone)]
+        pub(crate) enum $name {
+            $(
+                $(#[$doc])*
+                #[serde(rename = $wire)]
+                $variant,
+            )*
+            #[serde(other)]
+            MethodNotFound,
         }
+
+        impl $name {
+            pub(crate) fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)*
+                    Self::MethodNotFound => "methodNotFound",
+                }
+            }
+        }
+    };
+}
+
+rpc_methods! {
+    /// All supported JSON-RPC HTTP method names.
+    JsonRpcHttpMethod {
+        GetAccountInfo => "getAccountInfo",
+        GetBalance => "getBalance",
+        GetBlock => "getBlock",
+        GetBlockCommitment => "getBlockCommitment",
+        GetBlockHeight => "getBlockHeight",
+        GetBlockTime => "getBlockTime",
+        GetBlocks => "getBlocks",
+        GetBlocksWithLimit => "getBlocksWithLimit",
+        GetClusterNodes => "getClusterNodes",
+        GetEpochInfo => "getEpochInfo",
+        GetEpochSchedule => "getEpochSchedule",
+        GetFeeForMessage => "getFeeForMessage",
+        GetFirstAvailableBlock => "getFirstAvailableBlock",
+        GetGenesisHash => "getGenesisHash",
+        GetHealth => "getHealth",
+        GetHighestSnapshotSlot => "getHighestSnapshotSlot",
+        GetIdentity => "getIdentity",
+        GetLargestAccounts => "getLargestAccounts",
+        GetLatestBlockhash => "getLatestBlockhash",
+        GetMultipleAccounts => "getMultipleAccounts",
+        GetProgramAccounts => "getProgramAccounts",
+        GetRecentPerformanceSamples => "getRecentPerformanceSamples",
+        GetSignatureStatuses => "getSignatureStatuses",
+        GetSignaturesForAddress => "getSignaturesForAddress",
+        GetSlot => "getSlot",
+        GetSlotLeader => "getSlotLeader",
+        GetSlotLeaders => "getSlotLeaders",
+        GetSupply => "getSupply",
+        GetTokenAccountBalance => "getTokenAccountBalance",
+        GetTokenAccountsByDelegate => "getTokenAccountsByDelegate",
+        GetTokenAccountsByOwner => "getTokenAccountsByOwner",
+        GetTokenLargestAccounts => "getTokenLargestAccounts",
+        GetTokenSupply => "getTokenSupply",
+        GetTransaction => "getTransaction",
+        GetTransactionCount => "getTransactionCount",
+        GetVersion => "getVersion",
+        GetVoteAccounts => "getVoteAccounts",
+        IsBlockhashValid => "isBlockhashValid",
+        MinimumLedgerSlot => "minimumLedgerSlot",
+        RequestAirdrop => "requestAirdrop",
+        SendTransaction => "sendTransaction",
+        SimulateTransaction => "simulateTransaction",
+        /// Custom Magic Router-compatible method: mocked on validator.
+        GetRoutes => "getRoutes",
+        /// Custom Magic Router-compatible method: alias of `getLatestBlockhash` on validator.
+        GetBlockhashForAccounts => "getBlockhashForAccounts",
+        /// Custom Magic Router-compatible method: exposes simple delegation flag.
+        GetDelegationStatus => "getDelegationStatus",
     }
 }
 
-impl JsonRpcWsMethod {
-    pub(crate) fn as_str(&self) -> &'static str {
-        match self {
-            Self::AccountSubscribe => "accountSubscribe",
-            Self::AccountUnsubscribe => "accountUnsubscribe",
-            Self::LogsSubscribe => "logsSubscribe",
-            Self::LogsUnsubscribe => "logsUnsubscribe",
-            Self::Ping => "ping",
-            Self::ProgramSubscribe => "programSubscribe",
-            Self::ProgramUnsubscribe => "programUnsubscribe",
-            Self::SignatureSubscribe => "signatureSubscribe",
-            Self::SignatureUnsubscribe => "signatureUnsubscribe",
-            Self::SlotSubscribe => "slotSubscribe",
-            Self::SlotUnsubscribe => "slotUnsubscribe",
-            Self::TransactionFailureSubscribe => "transactionFailureSubscribe",
-            Self::TransactionFailureUnsubscribe => "transactionFailureUnsubscribe",
-            Self::MethodNotFound => "methodNotFound",
-        }
+rpc_methods! {
+    /// All supported JSON-RPC Websocket method names.
+    JsonRpcWsMethod {
+        AccountSubscribe => "accountSubscribe",
+        AccountUnsubscribe => "accountUnsubscribe",
+        LogsSubscribe => "logsSubscribe",
+        LogsUnsubscribe => "logsUnsubscribe",
+        Ping => "ping",
+        ProgramSubscribe => "programSubscribe",
+        ProgramUnsubscribe => "programUnsubscribe",
+        SignatureSubscribe => "signatureSubscribe",
+        SignatureUnsubscribe => "signatureUnsubscribe",
+        SlotSubscribe => "slotSubscribe",
+        SlotUnsubscribe => "slotUnsubscribe",
+        TransactionFailureSubscribe => "transactionFailureSubscribe",
+        TransactionFailureUnsubscribe => "transactionFailureUnsubscribe",
     }
 }
 

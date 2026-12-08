@@ -1,6 +1,5 @@
 #![doc = include_str!("../README.md")]
 
-use account::Accounts;
 use chainsync::ChainSync;
 use engine::Engine;
 use nucleus::shutdown::{ShutdownHandle, ShutdownReason};
@@ -67,8 +66,7 @@ impl Aperture {
         // Initialize HTTP and Websocket servers before starting any background
         // delivery tasks, so a bind failure cannot leak engine subscriptions.
         let websocket = WebsocketServer::new(ws, engine.clone(), cancel.clone());
-        let accounts = Accounts::new(engine.clone(), chainsync);
-        let handlers = RpcHandlers::new(engine.clone(), accounts, blocktime);
+        let handlers = RpcHandlers::new(engine.clone(), chainsync, blocktime);
         let http = HttpServer::new(http, handlers.clone(), cancel.clone());
         let geyser = GeyserPluginManager::load(&config.geyser_plugins).prepare(&engine).await?;
         Ok(Self {
@@ -117,12 +115,10 @@ impl Aperture {
 }
 
 mod account;
-mod encoder;
 mod error;
 mod geyser;
 mod requests;
 mod server;
-mod state;
 mod transaction;
 
 mod metrics;
