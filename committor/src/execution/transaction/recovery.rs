@@ -24,7 +24,7 @@ impl super::runner::TransactionExecutor<'_> {
     ) -> IntentExecutorResult<ControlFlow<()>> {
         let can_repair_commits = self.report.progress.confirmed_commit.is_none()
             && !self.committed_pubkeys.is_empty()
-            && self.current.tasks.iter().any(|task| matches!(task, Task::CommitFinalize(_)));
+            && self.current.tasks.iter().any(|task| matches!(task, Task::Commit(_)));
         if !can_repair_commits && self.report.progress.confirmed_commit.is_none() {
             return Ok(ControlFlow::Break(()));
         }
@@ -42,7 +42,7 @@ impl super::runner::TransactionExecutor<'_> {
             // recorded signatures are resolved by the normal resume path.
             TransactionExecutionError::UnfinalizedAccountError(_, _) if can_repair_commits => {
                 let task_index = err.task_index(self.current.task_instruction_offset());
-                let Some(Task::CommitFinalize(task)) =
+                let Some(Task::Commit(task)) =
                     task_index.and_then(|index| self.current.tasks.get(index as usize))
                 else {
                     error!(?task_index, error = ?err, "RPC returned unexpected commit task index");

@@ -151,7 +151,7 @@ impl TransactionExecutionError {
                         signature,
                     )),
                     (Task::ResizeDelegatedAccount(_), err) => Err(tx_err_helper(err)),
-                    (Task::CommitFinalize(_), instruction_err) => match instruction_err {
+                    (Task::Commit(_), instruction_err) => match instruction_err {
                         InstructionError::Custom(NONCE_OUT_OF_ORDER) => {
                             Ok(TransactionExecutionError::CommitIDError(
                                 tx_err_helper(InstructionError::Custom(NONCE_OUT_OF_ORDER)),

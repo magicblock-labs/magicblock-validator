@@ -14,12 +14,12 @@ use crate::{
     shared::tasks::{
         UndelegateTask,
         commit_delivery::CommitDelivery,
-        utils::{TransactionUtils, create_action_tasks, create_commit_finalize_task},
+        utils::{TransactionUtils, create_action_tasks, create_commit_task},
     },
 };
 
 fn commit() -> Task {
-    let mut task = create_commit_finalize_task(
+    let mut task = create_commit_task(
         2,
         true,
         CommittedAccount {
@@ -265,9 +265,7 @@ async fn recovery_preserves_progress_and_resources() {
         {
             let prepared = executor.transaction_preparator.prepared.lock().unwrap();
             assert_eq!(prepared.len(), expected_preparations);
-            assert!(
-                matches!(prepared[0].as_slice(), [Task::CommitFinalize(task)] if task.commit_id == 2)
-            );
+            assert!(matches!(prepared[0].as_slice(), [Task::Commit(task)] if task.commit_id == 2));
             if expected_preparations == 2 {
                 assert!(matches!(
                     prepared[1].as_slice(),
@@ -343,7 +341,7 @@ async fn recovery_preserves_progress_and_resources() {
         let instruction = TransactionUtils::COMPUTE_BUDGET_INSTRUCTION_COUNT as usize + failed_task;
         let error = format!(r#"{{"InstructionError":[{instruction},{{"Custom":1}}]}}"#);
         let mut ctx = executor(vec![], Some(&error)).await;
-        let has_commits = tasks.iter().any(|task| matches!(task, Task::CommitFinalize(_)));
+        let has_commits = tasks.iter().any(|task| matches!(task, Task::Commit(_)));
         if !has_commits {
             let outbox = Arc::new(RecordingOutbox::default());
             ctx.context.outbox_client = outbox.clone();
@@ -403,7 +401,7 @@ async fn recovery_preserves_progress_and_resources() {
                 if confirmed {
                     assert!(matches!(prepared[1][0], Task::Undelegate(_)));
                 } else {
-                    assert!(matches!(prepared[1][0], Task::CommitFinalize(_)));
+                    assert!(matches!(prepared[1][0], Task::Commit(_)));
                 }
             }
             assert_eq!(report.cleanup.len(), prepared.len());

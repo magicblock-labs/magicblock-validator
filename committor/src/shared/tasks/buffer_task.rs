@@ -15,10 +15,7 @@ use wheels::DataLayoutError;
 
 use crate::shared::{
     account_state::DelegationVersion,
-    tasks::{
-        checked_v2_commit_seq, commit_delivery::CommitDelivery,
-        commit_finalize_task::CommitFinalizeTask,
-    },
+    tasks::{checked_v2_commit_seq, commit_delivery::CommitDelivery, commit_task::CommitTask},
     transaction::MAX_WRITE_CHUNK_SIZE,
 };
 
@@ -32,7 +29,7 @@ pub(crate) struct BufferPreparation {
 }
 
 impl BufferPreparation {
-    pub(crate) fn from_commit_finalize(task: &CommitFinalizeTask) -> Option<Self> {
+    pub(crate) fn from_commit(task: &CommitTask) -> Option<Self> {
         let buffer_data = match &task.delivery {
             CommitDelivery::StateInArgs | CommitDelivery::DiffInArgs { .. } => return None,
             CommitDelivery::StateInBuffer => task.committed_account.account.data.clone(),
@@ -138,7 +135,7 @@ pub(crate) struct BufferCleanup {
 }
 
 impl BufferCleanup {
-    pub(crate) fn from_commit_finalize(task: &CommitFinalizeTask) -> Option<Self> {
+    pub(crate) fn from_commit(task: &CommitTask) -> Option<Self> {
         match &task.delivery {
             CommitDelivery::StateInBuffer | CommitDelivery::DiffInBuffer { .. } => Some(Self {
                 version: task.version,
