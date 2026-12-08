@@ -203,34 +203,23 @@ impl IntentExecutionClient {
     }
 
     pub(crate) async fn intent_metrics(&self, execution_outcome: ExecutionOutput) {
-        use solana_transaction_status_client_types::EncodedTransactionWithStatusMeta;
-        fn extract_cu(tx: EncodedTransactionWithStatusMeta) -> Option<u64> {
-            let cu = tx.meta?.compute_units_consumed;
-            cu.into()
-        }
-
         let config = RpcTransactionConfig {
             commitment: Some(self.rpc_client.commitment()),
             max_supported_transaction_version: Some(1),
             ..Default::default()
         };
-        let cu_metrics = || async {
-            let mut total = 0;
-            for signature in execution_outcome.progress().signatures(None) {
-                let tx = self.rpc_client.get_transaction(&signature, Some(config)).await?;
-                let Some(cu) = extract_cu(tx.transaction) else { return Ok(None) };
-                total += cu;
+        let mut total = 0;
+        for signature in execution_outcome.progress().signatures(None) {
+            match self.rpc_client.get_transaction_cus(&signature, Some(config)).await {
+                Ok(Some(cu)) => total += cu,
+                Ok(None) => return,
+                Err(err) => {
+                    warn!(error = ?err, "Failed to fetch CUs for intent");
+                    return;
+                }
             }
-            Ok::<_, MagicBlockRpcClientError>(Some(total))
-        };
-
-        match cu_metrics().await {
-            Ok(Some(cu)) => {
-                metrics::set_commmittor_intent_cu_usage(i64::try_from(cu).unwrap_or(i64::MAX))
-            }
-            Err(err) => warn!(error = ?err, "Failed to fetch CUs for intent"),
-            _ => {}
         }
+        metrics::set_commmittor_intent_cu_usage(i64::try_from(total).unwrap_or(i64::MAX));
     }
 }
 
