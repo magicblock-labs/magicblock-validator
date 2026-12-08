@@ -1,17 +1,16 @@
 use ::metrics::metrics::AccountFetchEntrypoint;
 use solana_account::{AccountSharedData, ReadableAccount};
-use solana_account_decoder::{
-    parse_account_data::SplTokenAdditionalDataV2,
-    parse_token::{is_known_spl_token_id, token_amount_to_ui_amount_v3},
-};
+use solana_account_decoder::parse_token::{is_known_spl_token_id, token_amount_to_ui_amount_v3};
 use solana_pubkey::Pubkey;
 use spl_token_2022::{
     extension::StateWithExtensions,
-    state::{Account as TokenAccount, AccountState, Mint},
+    state::{Account as TokenAccount, AccountState},
 };
 
 use super::{HandlerResult, RpcHandlers};
 use crate::{
+    RpcResult,
+    account::encoding::TokenMint,
     error::RpcError,
     requests::{JsonHttpRequest as JsonRequest, params::Serde32Bytes, payload::ResponsePayload},
 };
@@ -46,35 +45,28 @@ impl RpcHandlers {
             .await;
         let (token_owner, mint, amount) =
             token_account.ok_or_else(|| RpcError::invalid_params("token account not found"))??;
-        let reader = |account: &AccountSharedData| {
-            if account.owner() != &token_owner {
-                return Err(RpcError::invalid_params("invalid mint owner"));
+        let token_mint = TokenMint::new(token_owner, mint);
+        let engine = &self.engine;
+        let (additional_data, slot) = match token_mint.native_metadata() {
+            Some(additional_data) => (additional_data, engine.blocks().latest().slot),
+            None => {
+                // Sample the block alongside the mint: a cold read can fetch and materialize
+                // the account, and a multiplier that becomes effective in that window must be
+                // applied with the slot it belongs to.
+                let reader = |account: &AccountSharedData| -> RpcResult<_> {
+                    let latest = engine.blocks().latest();
+                    Ok((token_mint.decode(account, latest.time)?, latest.slot))
+                };
+
+                self.accounts
+                    .read(&mint, AccountFetchEntrypoint::RpcGetAccount, claims, reader)
+                    .await
+                    .ok_or_else(|| RpcError::invalid_params("mint account not found"))??
             }
-            let mint = StateWithExtensions::<Mint>::unpack(account.data())
-                .map_err(|_| RpcError::invalid_params("invalid mint account data"))?;
-            if !mint.base.is_initialized {
-                return Err(RpcError::invalid_params("mint is not initialized"));
-            }
-            Ok(mint.base.decimals)
         };
 
-        let mint_account = self
-            .accounts
-            .read(&mint, AccountFetchEntrypoint::RpcGetAccount, claims, reader)
-            .await;
-        let decimals =
-            mint_account.ok_or_else(|| RpcError::invalid_params("mint account not found"))??;
+        let ui_token_amount = token_amount_to_ui_amount_v3(amount, &additional_data);
 
-        let ui_token_amount = token_amount_to_ui_amount_v3(
-            amount,
-            &SplTokenAdditionalDataV2 {
-                decimals,
-                interest_bearing_config: None,
-                scaled_ui_amount_config: None,
-            },
-        );
-
-        let slot = self.engine.blocks().latest().slot;
         ResponsePayload::encode(&request.id, ui_token_amount, slot)
     }
 }

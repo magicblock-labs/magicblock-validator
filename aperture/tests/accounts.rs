@@ -289,6 +289,36 @@ async fn test_get_token_account_balance() {
     assert_eq!(balance.decimals, 9, "balance decimals should be correct");
     assert_eq!(balance.amount, RpcTestEnv::TOKEN_AMOUNT.to_string());
 
+    // A Token-2022 mint carrying a scaled UI amount multiplier: the balance must be
+    // scaled the way the parsed account encoding scales it.
+    let scaled_account = env.create_scaled_ui_token_account(Pubkey::new_unique(), 2.0);
+    let balance = env
+        .rpc
+        .get_token_account_balance(&scaled_account)
+        .await
+        .expect("failed to fetch balance for scaled ui amount token account");
+    assert_eq!(balance.amount, RpcTestEnv::TOKEN_AMOUNT.to_string());
+    assert_eq!(balance.decimals, 9);
+    assert_eq!(
+        balance.ui_amount,
+        Some(20.0),
+        "the mint's multiplier of 2.0 should scale a raw amount of 10 tokens to 20"
+    );
+    assert_eq!(balance.ui_amount_string, "20");
+
+    // Wrapped SOL: the native mint's decimals come from the protocol, so the balance
+    // resolves without the mint being held locally.
+    let native_account = env.create_native_token_account(Pubkey::new_unique());
+    assert!(env.engine.get_account(spl_token::native_mint::id()).is_none());
+    let balance = env
+        .rpc
+        .get_token_account_balance(&native_account)
+        .await
+        .expect("failed to fetch balance for wrapped sol token account");
+    assert_eq!(balance.amount, RpcTestEnv::TOKEN_AMOUNT.to_string());
+    assert_eq!(balance.decimals, 9);
+    assert_eq!(balance.ui_amount, Some(10.0));
+
     // Test a non-existent account, which should error.
     // This differs from `getBalance` which returns 0 for any pubkey.
     let nonexistent_result = env.rpc.get_token_account_balance(&Pubkey::new_unique()).await;
