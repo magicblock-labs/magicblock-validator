@@ -47,42 +47,62 @@ pub struct TestContext {
 
 impl TestContext {
     pub async fn init(slot: Slot) -> Self {
-        Self::init_with_config_and_risk(slot, RemoteAccountProviderConfig::default(), None, None)
-            .await
+        Self::init_with_options(
+            slot,
+            RemoteAccountProviderConfig::default(),
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn init_with_risk_service(
         slot: Slot,
         risk_service: Option<Arc<RiskService>>,
     ) -> Self {
-        Self::init_with_config_and_risk(
+        Self::init_with_options(
             slot,
             RemoteAccountProviderConfig::default(),
             risk_service,
+            None,
             None,
         )
         .await
     }
 
     pub async fn init_with_config(slot: Slot, config: RemoteAccountProviderConfig) -> Self {
-        Self::init_with_config_and_risk(slot, config, None, None).await
+        Self::init_with_options(slot, config, None, None, None).await
     }
 
     pub async fn init_with_lru_capacity(slot: Slot, capacity: usize) -> Self {
-        Self::init_with_config_and_risk(
+        Self::init_with_options(
             slot,
             RemoteAccountProviderConfig::default(),
             None,
             Some(capacity),
+            None,
         )
         .await
     }
 
-    async fn init_with_config_and_risk(
+    pub async fn init_with_missing_account_ttl(slot: Slot, ttl: Duration) -> Self {
+        Self::init_with_options(
+            slot,
+            RemoteAccountProviderConfig::default(),
+            None,
+            None,
+            Some(ttl),
+        )
+        .await
+    }
+
+    async fn init_with_options(
         slot: Slot,
         config: RemoteAccountProviderConfig,
         risk_service: Option<Arc<RiskService>>,
         lru_capacity: Option<usize>,
+        missing_account_ttl: Option<Duration>,
     ) -> Self {
         super::init_logger();
         let (rpc_client, pubsub_client) = {
@@ -118,7 +138,19 @@ impl TestContext {
                 .await
                 .expect("create remote account provider"),
             );
-            FetchCloner::new(&provider, bank.clone(), rx, None, risk_service)
+            let (undelegation_request_sender, _) = tokio::sync::broadcast::channel(1024);
+            let ttl = missing_account_ttl.unwrap_or_else(|| {
+                Duration::from_secs(::config::consts::DEFAULT_MISSING_ACCOUNT_TTL_SECS)
+            });
+            FetchCloner::new_with_undelegation_request_sender(
+                &provider,
+                bank.clone(),
+                rx,
+                None,
+                risk_service,
+                undelegation_request_sender,
+                ttl,
+            )
         };
         let chainlink = InnerChainlink::try_new(bank.clone(), Some(fetch_cloner)).unwrap();
         Self {

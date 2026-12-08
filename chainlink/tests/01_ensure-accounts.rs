@@ -92,21 +92,26 @@ async fn write_non_existing_account(ctx: &TestContext) {
 
     let pubkey = Pubkey::new_unique();
     let pubkeys = [pubkey];
+    let fetches_before = chainlink.fetch_count().unwrap();
     let claims = chainlink
         .ensure_accounts(&pubkeys, AccountFetchEntrypoint::RpcGetMultipleAccounts)
         .await
         .unwrap();
 
     assert_eq!(claims, 1);
-    assert_cloned_as_empty_placeholder!(bank, &pubkeys);
-    let mode = bank
-        .accounts()
-        .loader()
-        .read(&pubkey, |account| account.mode())
-        .unwrap()
+    assert_eq!(chainlink.fetch_count().unwrap(), fetches_before + 1);
+    assert_not_cloned!(bank, &pubkeys);
+    assert_not_subscribed!(chainlink, &[&pubkey]);
+
+    // A repeat ensure within the negative-cache TTL makes no extra RPC call.
+    let repeat_claims = chainlink
+        .ensure_accounts(&pubkeys, AccountFetchEntrypoint::RpcGetMultipleAccounts)
+        .await
         .unwrap();
-    assert_eq!(mode, AccountMode::Missing);
-    assert_subscribed_without_delegation_record!(chainlink, &[&pubkey]);
+    assert_eq!(repeat_claims, 0);
+    assert_eq!(chainlink.fetch_count().unwrap(), fetches_before + 1);
+    assert_not_cloned!(bank, &pubkeys);
+    assert_not_subscribed!(chainlink, &[&pubkey]);
 }
 
 // -----------------

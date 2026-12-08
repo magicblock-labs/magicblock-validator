@@ -1893,6 +1893,180 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         }
     }
 
+    /// Probes base-chain accounts via RPC without acquiring subscriptions.
+    ///
+    /// Returns `(pubkey, exists, response_slot)` in input order. Uses a zero-byte
+    /// `dataSlice` so existing accounts do not transfer payload bytes prior to
+    /// the post-subscribe `try_get_multi` fetch. Counts remote account claims and
+    /// `not_found` fetch metrics for missing accounts only; callers follow up
+    /// with `try_get_multi` for existing accounts so claims and `found` metrics
+    /// are recorded once per requested account.
+    pub(crate) async fn probe_multi_rpc_only(
+        &self,
+        pubkeys: &[Pubkey],
+        fetch_context: AccountFetchContext,
+    ) -> RemoteAccountProviderResult<Vec<(Pubkey, bool, u64)>> {
+        if pubkeys.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let min_context_slot = self.chain_slot.load();
+        let commitment = self.rpc_client.commitment();
+        let chunks = balanced_chunks(pubkeys.to_vec());
+
+        let chunk_results = try_join_all(chunks.into_iter().map(|chunk| {
+            let fetch_context = fetch_context.clone();
+            async move {
+                let (response_slot, response_value) = self
+                    .fetch_chunk_with_retries(
+                        &chunk,
+                        min_context_slot,
+                        commitment,
+                        UiAccountEncoding::Base64,
+                        Some(UiDataSliceConfig { offset: 0, length: 0 }),
+                        &fetch_context,
+                    )
+                    .await?;
+                Ok::<_, RemoteAccountProviderError>((chunk, response_slot, response_value))
+            }
+        }))
+        .await?;
+
+        let mut results = Vec::with_capacity(pubkeys.len());
+        let mut not_found_count = 0u64;
+        let mut missing_claims = HashSet::new();
+        for (chunk, response_slot, response_value) in chunk_results {
+            for (pubkey, account) in chunk.into_iter().zip(response_value) {
+                let exists = account.is_some();
+                if !exists {
+                    not_found_count += 1;
+                    missing_claims.insert(pubkey);
+                }
+                results.push((pubkey, exists, response_slot));
+            }
+        }
+
+        if not_found_count > 0 {
+            inc_account_fetches_success(not_found_count);
+            inc_account_fetches_not_found_with_context(fetch_context.clone(), not_found_count);
+            if fetch_context.should_count_remote_account_claims() {
+                fetch_context.add_remote_account_claims(missing_claims.len());
+            }
+        }
+
+        Ok(results)
+    }
+
+    async fn fetch_chunk_with_retries(
+        &self,
+        pubkeys: &[Pubkey],
+        min_context_slot: u64,
+        commitment: CommitmentConfig,
+        encoding: UiAccountEncoding,
+        data_slice: Option<UiDataSliceConfig>,
+        fetch_context: &AccountFetchContext,
+    ) -> RemoteAccountProviderResult<(u64, Vec<Option<Account>>)> {
+        let fetch_started_at = Instant::now();
+        let mut remaining_retries: u64 = RPC_FETCH_MAX_RETRIES;
+
+        let (response_slot, response_value) = loop {
+            if remaining_retries == 0 {
+                let err_msg = format!(
+                    "Max retries {RPC_FETCH_MAX_RETRIES} reached, giving up on probing accounts: {}",
+                    pubkeys_str(pubkeys)
+                );
+                inc_account_fetches_failed(pubkeys.len() as u64);
+                return Err(RemoteAccountProviderError::AccountResolutionsFailed(
+                    err_msg,
+                ));
+            }
+            metrics::inc_remote_account_provider_a_count();
+            match time::timeout(RPC_FETCH_TIMEOUT, async {
+                let config = RpcAccountInfoConfig {
+                    commitment: Some(commitment),
+                    min_context_slot: Some(min_context_slot),
+                    encoding: Some(encoding),
+                    data_slice,
+                };
+                if pubkeys.len() == 1 {
+                    self.rpc_client
+                        .get_account_with_config(&pubkeys[0], config)
+                        .await
+                        .map(|res| (res.context.slot, vec![res.value]))
+                } else {
+                    self.rpc_client
+                        .get_multiple_accounts_with_config(pubkeys, config)
+                        .await
+                        .map(|res| (res.context.slot, res.value))
+                }
+            })
+            .await
+            {
+                Ok(Ok((slot, value))) if slot >= min_context_slot => break (slot, value),
+                Ok(Ok((slot, _))) => {
+                    trace!("Probe response slot {slot} < {min_context_slot}. Retrying...");
+                }
+                Ok(Err(err)) if is_min_context_slot_retryable(&err) => {
+                    trace!(
+                        "Probing accounts hit lagging context slot {min_context_slot} for {commitment:?}: {err:?}"
+                    );
+                }
+                Ok(Err(err)) => {
+                    let err_msg = match err.kind.as_ref() {
+                        ErrorKind::RpcError(error) => format!(
+                            "RpcError probing accounts {}: {error:?}",
+                            pubkeys_str(pubkeys)
+                        ),
+                        _ => format!(
+                            "RpcError probing accounts {}: {err:?}",
+                            pubkeys_str(pubkeys)
+                        ),
+                    };
+                    inc_account_fetches_failed(pubkeys.len() as u64);
+                    return Err(RemoteAccountProviderError::AccountResolutionsFailed(
+                        err_msg,
+                    ));
+                }
+                Err(_) => {
+                    let attempt = RPC_FETCH_MAX_RETRIES - remaining_retries + 1;
+                    warn!(
+                        pubkey_count = pubkeys.len(),
+                        pubkeys = %pubkeys_str(pubkeys),
+                        attempt,
+                        max_retries = RPC_FETCH_MAX_RETRIES,
+                        remaining_retries = remaining_retries.saturating_sub(1),
+                        timeout_ms = RPC_FETCH_TIMEOUT.as_millis() as u64,
+                        elapsed_ms = fetch_started_at.elapsed().as_millis() as u64,
+                        min_context_slot,
+                        ?commitment,
+                        fetch_entrypoint = %fetch_context.entrypoint(),
+                        fetch_reason = %fetch_context.reason(),
+                        "RPC probe call timeout. Retrying..."
+                    );
+                }
+            }
+            remaining_retries -= 1;
+            if remaining_retries > 0 {
+                time::sleep(RPC_FETCH_RETRY_DELAY).await;
+            }
+        };
+
+        if response_value.len() != pubkeys.len() {
+            let err_msg = format!(
+                "RPC returned {} account results for {} probed accounts: {}",
+                response_value.len(),
+                pubkeys.len(),
+                pubkeys_str(pubkeys)
+            );
+            inc_account_fetches_failed(pubkeys.len() as u64);
+            return Err(RemoteAccountProviderError::AccountResolutionsFailed(
+                err_msg,
+            ));
+        }
+
+        Ok((response_slot, response_value))
+    }
+
     pub(crate) async fn fetch_multi_rpc_only(
         &self,
         pubkeys: &[Pubkey],
@@ -2629,41 +2803,25 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
                     Ok(Ok((slot, _))) => {
                         trace!("Response slot {slot} < {min_context_slot}. Retrying...");
                     }
-                    Ok(Err(err)) => match err.kind.as_ref() {
-                        // Providers also report a lagging context as a ForUser error.
-                        ErrorKind::RpcError(RpcError::ForUser(message)) => {
-                            trace!("Fetching accounts failed: {message:?}");
-                        }
-                        ErrorKind::RpcError(RpcError::RpcResponseError { code, message, data })
-                            if *code == JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED
-                                || *code == HELIUS_CONTEXT_SLOT_NOT_REACHED =>
-                        {
-                            trace!(
-                                "Minimum context slot {min_context_slot} not reached for {commitment:?}. code={code}, message={message}, data={data:?}"
-                            );
-                        }
-                        ErrorKind::Custom(message)
-                            if message.to_ascii_lowercase().contains("minimum context slot") =>
-                        {
-                            trace!(
-                                "Minimum context slot {min_context_slot} not reached for {commitment:?}: {message}"
-                            );
-                        }
-                        _ => {
-                            let err_msg = match err.kind.as_ref() {
-                                ErrorKind::RpcError(error) => format!(
-                                    "RpcError fetching accounts {}: {error:?}",
-                                    pubkeys_str(&pubkeys)
-                                ),
-                                _ => format!(
-                                    "RpcError fetching accounts {}: {err:?}",
-                                    pubkeys_str(&pubkeys)
-                                ),
-                            };
-                            notify_error(&pubkeys, &err_msg);
-                            return;
-                        }
-                    },
+                    Ok(Err(err)) if is_min_context_slot_retryable(&err) => {
+                        trace!(
+                            "Fetching accounts hit lagging context slot {min_context_slot} for {commitment:?}: {err:?}"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        let err_msg = match err.kind.as_ref() {
+                            ErrorKind::RpcError(error) => format!(
+                                "RpcError fetching accounts {}: {error:?}",
+                                pubkeys_str(&pubkeys)
+                            ),
+                            _ => format!(
+                                "RpcError fetching accounts {}: {err:?}",
+                                pubkeys_str(&pubkeys)
+                            ),
+                        };
+                        notify_error(&pubkeys, &err_msg);
+                        return;
+                    }
                     Err(_) => {
                         let attempt = RPC_FETCH_MAX_RETRIES - remaining_retries + 1;
                         warn!(
@@ -2795,6 +2953,19 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
                 }
             }
         });
+    }
+}
+
+fn is_min_context_slot_retryable(err: &solana_rpc_client_api::client_error::Error) -> bool {
+    match err.kind.as_ref() {
+        // Providers also report a lagging context as a ForUser error.
+        ErrorKind::RpcError(RpcError::ForUser(_)) => true,
+        ErrorKind::RpcError(RpcError::RpcResponseError { code, .. }) => {
+            *code == JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED
+                || *code == HELIUS_CONTEXT_SLOT_NOT_REACHED
+        }
+        ErrorKind::Custom(message) => message.to_ascii_lowercase().contains("minimum context slot"),
+        _ => false,
     }
 }
 

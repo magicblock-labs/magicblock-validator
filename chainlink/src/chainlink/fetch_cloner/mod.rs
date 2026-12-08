@@ -8,7 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ::metrics::metrics::{
@@ -17,7 +17,10 @@ use ::metrics::metrics::{
     ChainlinkEmptyPlaceholderStage, Outcome,
 };
 use aml::RiskService;
-use config::config::{AllowedProgram, AmlCheckStrategy};
+use config::{
+    config::{AllowedProgram, AmlCheckStrategy},
+    consts::DEFAULT_MISSING_ACCOUNT_TTL_SECS,
+};
 use delegation_program_api::{
     pda::delegation_record_pda_from_delegated_account,
     state::{DelegationRecord, UndelegationRequest, discriminator::AccountDiscriminator},
@@ -47,6 +50,29 @@ use tracing::*;
 
 fn immutable_account_mode(lamports: u64) -> AccountMode {
     if lamports == 0 { AccountMode::Missing } else { AccountMode::Mirrored }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedMissing {
+    recorded_at: Instant,
+    slot: u64,
+}
+
+fn is_cached_missing(
+    cache: &mut LruCache<Pubkey, CachedMissing>,
+    pubkey: &Pubkey,
+    now: Instant,
+    ttl: Duration,
+) -> bool {
+    let Some(&entry) = cache.get(pubkey) else {
+        return false;
+    };
+    if now.saturating_duration_since(entry.recorded_at) < ttl {
+        true
+    } else {
+        cache.pop(pubkey);
+        false
+    }
 }
 
 mod ata_projection;
@@ -110,6 +136,12 @@ where
     /// Negative cache for derived eATAs confirmed missing on chain.
     known_empty_eatas: Arc<PlMutex<LruCache<Pubkey, ()>>>,
 
+    /// Bounded TTL negative cache for requested accounts confirmed missing on
+    /// base chain. Kept separate from the Engine account cache so throwaway
+    /// misses cannot evict Mirrored accounts or open upstream subscriptions.
+    known_missing_accounts: Arc<PlMutex<LruCache<Pubkey, CachedMissing>>>,
+    missing_account_ttl: Duration,
+
     /// Per-program state from the last successful load, so the per-slot
     /// notifications providers emit for heavily-invoked program accounts
     /// resolve without re-pulling full program data. Entries for programs
@@ -140,6 +172,10 @@ const KNOWN_EMPTY_EATAS_CAPACITY: NonZeroUsize = match NonZeroUsize::new(100_000
     Some(n) => n,
     None => panic!("KNOWN_EMPTY_EATAS_CAPACITY must be non-zero"),
 };
+
+/// Negative-cache capacity for requested accounts confirmed missing on chain.
+const KNOWN_MISSING_ACCOUNTS_CAPACITY: NonZeroUsize =
+    NonZeroUsize::new(100_000).expect("KNOWN_MISSING_ACCOUNTS_CAPACITY must be non-zero");
 
 /// Capacity of the program verify cache; far above the number of programs
 /// a validator realistically loads, while bounding it across eviction churn.
@@ -280,6 +316,8 @@ where
             validator_pubkey: self.validator_pubkey,
             allowed_programs: self.allowed_programs.clone(),
             known_empty_eatas: self.known_empty_eatas.clone(),
+            known_missing_accounts: self.known_missing_accounts.clone(),
+            missing_account_ttl: self.missing_account_ttl,
             program_verify_cache: self.program_verify_cache.clone(),
             programdata_index: self.programdata_index.clone(),
             programdata_sweep_cursor: self.programdata_sweep_cursor.clone(),
@@ -298,7 +336,7 @@ pub(crate) struct ProgramVerifyState {
     /// from the last load; `None` for loaders without programdata.
     pub(crate) programdata_header: Option<Vec<u8>>,
     /// When the program was last loaded or verified against remote state.
-    pub(crate) verified_at: std::time::Instant,
+    pub(crate) verified_at: Instant,
     /// A verification is scheduled for when the throttle window expires,
     /// covering notifications suppressed within the window.
     pub(crate) deferred_verify: bool,
@@ -409,6 +447,7 @@ where
             allowed_programs,
             risk_service,
             undelegation_request_sender,
+            Duration::from_secs(DEFAULT_MISSING_ACCOUNT_TTL_SECS),
         )
     }
 
@@ -421,6 +460,7 @@ where
         allowed_programs: Option<Vec<AllowedProgram>>,
         risk_service: Option<Arc<RiskService>>,
         undelegation_request_sender: broadcast::Sender<ObservedUndelegationRequest>,
+        missing_account_ttl: Duration,
     ) -> Arc<Self> {
         let validator_pubkey = engine.signer().pubkey();
         let allowed_programs =
@@ -433,6 +473,10 @@ where
             processed_updates_count: Arc::new(AtomicU64::new(0)),
             allowed_programs,
             known_empty_eatas: Arc::new(PlMutex::new(LruCache::new(KNOWN_EMPTY_EATAS_CAPACITY))),
+            known_missing_accounts: Arc::new(PlMutex::new(LruCache::new(
+                KNOWN_MISSING_ACCOUNTS_CAPACITY,
+            ))),
+            missing_account_ttl,
             program_verify_cache: Arc::new(PlMutex::new(LruCache::new(
                 PROGRAM_VERIFY_CACHE_CAPACITY,
             ))),
@@ -452,6 +496,65 @@ where
     /// Get the current fetch count
     pub fn fetch_count(&self) -> u64 {
         self.fetch_count.load(Ordering::Relaxed)
+    }
+
+    /// Transaction execution and simulation always revalidate absent keys so a
+    /// prior read miss cannot hide a newly created base-chain account.
+    pub(crate) fn allows_negative_cache(&self, entrypoint: AccountFetchEntrypoint) -> bool {
+        !self.missing_account_ttl.is_zero()
+            && !matches!(
+                entrypoint,
+                AccountFetchEntrypoint::SendTransaction(_)
+                    | AccountFetchEntrypoint::SimulateTransaction(_)
+            )
+    }
+
+    /// Removes any pubkeys with an unexpired negative-cache entry under a
+    /// single lock acquisition.
+    pub(crate) fn retain_not_known_missing(&self, pubkeys: &mut Vec<Pubkey>) {
+        if self.missing_account_ttl.is_zero() || pubkeys.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self.known_missing_accounts.lock();
+        pubkeys
+            .retain(|pubkey| !is_cached_missing(&mut cache, pubkey, now, self.missing_account_ttl));
+    }
+
+    fn record_known_missing_batch(&self, entries: impl IntoIterator<Item = (Pubkey, u64)>) {
+        if self.missing_account_ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let mut cache = self.known_missing_accounts.lock();
+        for (pubkey, slot) in entries {
+            let slot = cache.peek(&pubkey).map_or(slot, |existing| existing.slot.max(slot));
+            cache.put(pubkey, CachedMissing { recorded_at: now, slot });
+        }
+    }
+
+    /// Accepts a subscription-observed `Found` update only if it is strictly
+    /// newer than any confirmed miss slot for an absent account, clearing the
+    /// negative-cache entry when accepted.
+    fn accept_observed_remote_account(&self, pubkey: &Pubkey, update_slot: u64) -> bool {
+        if self.missing_account_ttl.is_zero() {
+            return true;
+        }
+        let mut cache = self.known_missing_accounts.lock();
+        if let Some(&entry) = cache.peek(pubkey) {
+            if update_slot <= entry.slot && !self.contains_account(pubkey) {
+                return false;
+            }
+            cache.pop(pubkey);
+        }
+        true
+    }
+
+    pub(crate) fn clear_known_missing(&self, pubkey: &Pubkey) {
+        if self.missing_account_ttl.is_zero() {
+            return;
+        }
+        self.known_missing_accounts.lock().pop(pubkey);
     }
 
     async fn classify_dlp_program_update_interest(
@@ -706,8 +809,12 @@ where
             ChainlinkEmptyPlaceholderStage::CloneSubmitted,
             Outcome::Success,
         );
+        let pubkey = request.pubkey;
         let result =
             cloner::clone_account(&self.engine, accessor, request, retry_lifecycle_conflicts).await;
+        if result.is_ok() && !is_empty_placeholder {
+            self.clear_known_missing(&pubkey);
+        }
         metrics::inc_chainlink_clone_accounts_total_with_context(
             fetch_context.clone(),
             remote_result,
@@ -1249,7 +1356,12 @@ where
             None
         };
         let account = match update.account {
-            RemoteAccount::Found(state) => state.account,
+            RemoteAccount::Found(state) => {
+                if !self.accept_observed_remote_account(&pubkey, state.account.slot()) {
+                    return;
+                }
+                state.account
+            }
             RemoteAccount::NotFound(slot) => {
                 if let Some(watch) = watch
                     && let Err(error) =
@@ -2791,6 +2903,13 @@ where
     }
 
     /// Fetches absent requested accounts under their Engine leases.
+    ///
+    /// Probes base RPC before subscribing so non-existent accounts never acquire
+    /// upstream subscriptions or materialize `AccountMode::Missing` entries into
+    /// the Engine account cache. Confirmed misses are recorded in the bounded
+    /// TTL negative cache; existing accounts follow up with subscribe-then-fetch
+    /// via `try_get_multi` to close the probe-to-subscribe race window.
+    ///
     /// Returns the number of requested remote accounts claimed by this call.
     #[instrument(skip(self, accessors))]
     pub(crate) async fn fetch_and_clone_requested_accounts(
@@ -2798,17 +2917,88 @@ where
         accessors: Vec<AccountAccessor<'_>>,
         fetch_origin: AccountFetchEntrypoint,
     ) -> ChainlinkResult<u64> {
+        // Re-check the negative cache under one lock after acquiring Engine
+        // leases so a waiter blocked behind a concurrent read probe sees the
+        // freshly cached miss instead of issuing a duplicate RPC call.
+        let accessors = if !self.allows_negative_cache(fetch_origin) {
+            accessors
+        } else {
+            let now = Instant::now();
+            let mut cache = self.known_missing_accounts.lock();
+            accessors
+                .into_iter()
+                .filter(|accessor| {
+                    !is_cached_missing(
+                        &mut cache,
+                        &accessor.pubkey(),
+                        now,
+                        self.missing_account_ttl,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        if accessors.is_empty() {
+            return Ok(0);
+        }
+
         let fetch_context = AccountFetchContext::from(fetch_origin);
         let pubkeys = accessors.iter().map(|accessor| accessor.pubkey()).collect::<Vec<_>>();
+        self.fetch_count.fetch_add(pubkeys.len() as u64, Ordering::Relaxed);
+
+        let probed = self
+            .remote_account_provider
+            .probe_multi_rpc_only(&pubkeys, fetch_context.clone())
+            .await
+            .inspect_err(|_| {
+                for _ in &pubkeys {
+                    metrics::inc_chainlink_clone_accounts_total_with_context(
+                        fetch_context.clone(),
+                        ChainlinkCloneRemoteResult::Failed,
+                        ChainlinkCloneIntent::Unknown,
+                        ChainlinkCloneOutcome::Skipped,
+                    );
+                }
+            })?;
+
+        let mut found = Vec::new();
+        let mut missing_accessors = Vec::new();
+        let mut missing_entries = Vec::new();
+        let mut max_probe_slot: Option<u64> = None;
+        for (accessor, (pubkey, exists, slot)) in accessors.into_iter().zip(probed) {
+            if exists {
+                max_probe_slot = Some(max_probe_slot.map_or(slot, |cur| cur.max(slot)));
+                found.push((accessor, slot));
+            } else {
+                missing_entries.push((pubkey, slot));
+                // Retain the Engine lease until the negative-cache entry is
+                // published so a concurrent waiter cannot wake up early and
+                // duplicate the probe.
+                missing_accessors.push(accessor);
+            }
+        }
+        if !missing_entries.is_empty() {
+            self.record_known_missing_batch(missing_entries);
+        }
+        drop(missing_accessors);
+
+        if found.is_empty() {
+            return Ok(fetch_context.remote_account_claims_value());
+        }
+
+        let min_slot =
+            max_probe_slot.map(|slot| slot.max(self.remote_account_provider.chain_slot()));
         let accs = self
-            .fetch_accounts(&pubkeys, Some(&pubkeys), None, fetch_context.clone())
+            .fetch_found_at_least_probe_slot(&found, min_slot, fetch_context.clone())
             .await?;
+
+        let mut probe_slots = std::collections::HashMap::with_capacity(found.len());
         let mut classified = ClassifiedAccounts::default();
         let mut plain = Vec::new();
         let mut complex = Vec::new();
         let mut images = accs.into_iter();
-        for accessor in accessors {
+        for (accessor, probe_slot) in found {
             let pubkey = accessor.pubkey();
+            probe_slots.insert(pubkey, probe_slot);
             match images.next().and_then(|acc| classified.classify(acc, pubkey)) {
                 Some(request) => plain.push((accessor, request)),
                 None => complex.push(pubkey),
@@ -2828,15 +3018,21 @@ where
         }
 
         let complex_result = if !complex.is_empty() {
-            self.clone_accounts(
-                &complex,
-                classified,
-                Some(&complex),
-                None,
-                fetch_context.clone(),
-            )
-            .await
-            .map(|_| ())
+            self.clone_accounts(&complex, classified, None, min_slot, fetch_context.clone())
+                .await
+                .map(|batch| {
+                    let confirmed_missing: Vec<(Pubkey, u64)> = batch
+                        .result
+                        .not_found_on_chain
+                        .into_iter()
+                        .filter(|(pubkey, slot)| {
+                            probe_slots.get(pubkey).is_none_or(|&floor| *slot >= floor)
+                        })
+                        .collect();
+                    if !confirmed_missing.is_empty() {
+                        self.record_known_missing_batch(confirmed_missing);
+                    }
+                })
         } else {
             Ok(())
         };
@@ -2845,6 +3041,55 @@ where
         }
         complex_result?;
         Ok(fetch_context.remote_account_claims_value())
+    }
+
+    /// Subscribes and fetches positively probed accounts via `try_get_multi`,
+    /// retrying any entry whose result came from joining an older concurrent
+    /// in-flight fetch (`slot < probe_slot`).
+    async fn fetch_found_at_least_probe_slot(
+        &self,
+        found: &[(AccountAccessor<'_>, u64)],
+        min_slot: Option<u64>,
+        fetch_context: AccountFetchContext,
+    ) -> ChainlinkResult<Vec<RemoteAccount>> {
+        let found_pubkeys = found.iter().map(|(accessor, _)| accessor.pubkey()).collect::<Vec<_>>();
+        let mut accs = self
+            .remote_account_provider
+            .try_get_multi(&found_pubkeys, None, fetch_context.clone(), min_slot)
+            .await
+            .inspect_err(|_| {
+                for _ in &found_pubkeys {
+                    metrics::inc_chainlink_clone_accounts_total_with_context(
+                        fetch_context.clone(),
+                        ChainlinkCloneRemoteResult::Failed,
+                        ChainlinkCloneIntent::Unknown,
+                        ChainlinkCloneOutcome::Skipped,
+                    );
+                }
+            })?;
+
+        let mut stale_indices = Vec::new();
+        let mut stale_pubkeys = Vec::new();
+        let mut stale_min_slot = min_slot;
+        for (idx, ((accessor, probe_slot), acc)) in found.iter().zip(&accs).enumerate() {
+            if acc.slot() < *probe_slot {
+                stale_indices.push(idx);
+                stale_pubkeys.push(accessor.pubkey());
+                stale_min_slot =
+                    Some(stale_min_slot.map_or(*probe_slot, |cur| cur.max(*probe_slot)));
+            }
+        }
+        if !stale_pubkeys.is_empty() {
+            let refreshed = self
+                .remote_account_provider
+                .try_get_multi(&stale_pubkeys, None, fetch_context.clone(), stale_min_slot)
+                .await?;
+            for (idx, acc) in stale_indices.into_iter().zip(refreshed) {
+                accs[idx] = acc;
+            }
+        }
+
+        Ok(accs)
     }
 
     /// Rechecks present Undelegating accounts against their delegation records

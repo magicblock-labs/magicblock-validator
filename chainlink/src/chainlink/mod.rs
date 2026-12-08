@@ -212,6 +212,7 @@ impl InnerChainlink<ChainRpcClientImpl, SubMuxClient<ChainUpdatesClient>> {
             chainlink_config.allowed_programs.clone(),
             risk_service,
             undelegation_request_sender.clone(),
+            chainlink_config.missing_account_ttl,
         );
 
         Self::try_new_with_undelegation_request_sender(
@@ -382,7 +383,8 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> InnerChainlink<T, U> {
 
     /// Ensures absent accounts are materialized locally and refreshes Undelegating
     /// accounts whose undelegation completed without a subscription update.
-    /// Missing remote accounts are represented as placeholders.
+    /// Non-existent remote accounts are negative-cached in memory without
+    /// acquiring upstream subscriptions or occupying Engine cache slots.
     /// Returns the number of requested remote accounts claimed by this call.
     /// If we're offline and not syncing accounts then this is a no-op.
     pub async fn ensure_accounts(
@@ -395,28 +397,49 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> InnerChainlink<T, U> {
         };
 
         tokio::time::timeout(ENSURE_ACCOUNTS_TIMEOUT, async {
-            let transients = {
+            let use_negative_cache = fetch_cloner.allows_negative_cache(fetch_origin);
+            let (transients, to_ensure) = {
                 let accounts = self.engine.accounts();
                 let loader = accounts.loader();
                 let mut transients = Vec::new();
+                let mut absent = Vec::new();
+                let mut to_ensure = Vec::with_capacity(pubkeys.len());
                 for &pubkey in pubkeys {
-                    if loader.read(&pubkey, |account| account.mode()).map_err(KeeperError::from)?
-                        == Some(AccountMode::Undelegating)
+                    match loader
+                        .read(&pubkey, |account| account.mode())
+                        .map_err(KeeperError::from)?
                     {
-                        transients.push(pubkey);
+                        Some(AccountMode::Undelegating) => {
+                            transients.push(pubkey);
+                            to_ensure.push(pubkey);
+                        }
+                        Some(_) => {
+                            // Keep resident keys so `engine.missing_accounts`
+                            // promotes them in Engine's recency cache.
+                            to_ensure.push(pubkey);
+                        }
+                        None => absent.push(pubkey),
                     }
                 }
-                transients
+                if use_negative_cache {
+                    fetch_cloner.retain_not_known_missing(&mut absent);
+                }
+                to_ensure.extend(absent);
+                (transients, to_ensure)
             };
-            let pending = self
-                .engine
-                .missing_accounts(pubkeys)
-                .await
-                .map_err(cloner::errors::ClonerError::from)?;
-            let claimed = if pending.is_empty() {
+            let claimed = if to_ensure.is_empty() {
                 0
             } else {
-                fetch_cloner.fetch_and_clone_requested_accounts(pending, fetch_origin).await?
+                let pending = self
+                    .engine
+                    .missing_accounts(&to_ensure)
+                    .await
+                    .map_err(cloner::errors::ClonerError::from)?;
+                if pending.is_empty() {
+                    0
+                } else {
+                    fetch_cloner.fetch_and_clone_requested_accounts(pending, fetch_origin).await?
+                }
             };
             Ok(claimed
                 + fetch_cloner

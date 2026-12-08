@@ -69,6 +69,9 @@ pub const DEFAULT_RESUBSCRIPTION_DELAY_MS: u64 = 50;
 /// Default period in seconds for scanning DLP undelegation request accounts.
 pub const DEFAULT_UNDELEGATION_REQUEST_POLL_INTERVAL_SECS: u64 = 5 * 60;
 
+/// Default TTL in seconds for caching requested accounts confirmed missing on base chain.
+pub const DEFAULT_MISSING_ACCOUNT_TTL_SECS: u64 = 10;
+
 /// Default URL of the risk server that performs address risk assessments.
 /// Matches the PER risk server's default `risk_listen_addr` (port 3001).
 pub const DEFAULT_RISK_SERVER_URL: &str = "http://127.0.0.1:3001";

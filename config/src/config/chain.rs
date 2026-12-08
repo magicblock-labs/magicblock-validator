@@ -45,6 +45,12 @@ pub struct ChainLinkConfig {
     /// unset.
     pub ws_subs_per_connection: Option<usize>,
 
+    /// TTL for the in-memory negative cache of requested accounts confirmed
+    /// missing on base chain. Set to 0s to disable negative caching (missing
+    /// accounts still will not acquire subscriptions or enter the Engine LRU).
+    #[serde(with = "humantime")]
+    pub missing_account_ttl: Duration,
+
     /// Address risk checks for post-delegation actions via the risk server.
     pub risk: RiskConfig,
 }
@@ -58,6 +64,7 @@ impl Default for ChainLinkConfig {
                 consts::DEFAULT_UNDELEGATION_REQUEST_POLL_INTERVAL_SECS,
             ),
             ws_subs_per_connection: None,
+            missing_account_ttl: Duration::from_secs(consts::DEFAULT_MISSING_ACCOUNT_TTL_SECS),
             risk: RiskConfig::default(),
         }
     }

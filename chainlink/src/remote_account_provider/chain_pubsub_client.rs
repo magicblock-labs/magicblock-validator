@@ -537,6 +537,19 @@ pub mod mock {
             .await;
         }
 
+        pub async fn send_program_update(&self, pubkey: Pubkey, slot: Slot, account: &Account) {
+            let _ = self
+                .updates_sndr
+                .send(SubscriptionUpdate {
+                    pubkey,
+                    slot,
+                    account: account.clone(),
+                    source: SubscriptionSource::Program,
+                })
+                .await
+                .inspect_err(|err| error!(error = ?err, "Failed to send program update"));
+        }
+
         pub fn disable_reconnect(&self) {
             *self.reconnectable.lock() = false;
         }
