@@ -203,6 +203,7 @@ pub(crate) async fn clone_account<'a>(
     engine: &'a Engine,
     mut accessor: AccountAccessor<'a>,
     request: AccountCloneRequest,
+    retry_lifecycle_conflicts: bool,
 ) -> ClonerResult<()> {
     let ata_projection = request.is_ata_projection();
     let mut actions = match request.post_delegation_mode {
@@ -218,7 +219,9 @@ pub(crate) async fn clone_account<'a>(
     let empty_placeholder = incoming.is(AccountMode::Missing) && actions.is_none();
     const LIFECYCLE_CONFLICT: TransactionError =
         TransactionError::InstructionError(1, InstructionError::InvalidArgument);
-    let mut retries = 3;
+    // A caller holding a subscription lock must release it before retrying a
+    // lease: cache eviction and pending fetches also need both resources.
+    let mut retries = if retry_lifecycle_conflicts { 3 } else { 0 };
     loop {
         // Recheck each lease: completing undelegation must advance the current
         // delegation stamp, which Delegated -> Undelegating preserves.
@@ -386,7 +389,7 @@ mod tests {
                 delegated_to_other: None,
                 source_slots: None,
             };
-            let clone = clone_account(&engine, accessor, request);
+            let clone = clone_account(&engine, accessor, request, true);
             tokio::pin!(clone);
             // Submit once, then keep recovery suspended until the local close.
             assert!(futures_util::poll!(&mut clone).is_pending());

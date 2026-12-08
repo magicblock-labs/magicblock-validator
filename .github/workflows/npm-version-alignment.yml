@@ -1,0 +1,25 @@
+name: npm version alignment
+
+on:
+  push:
+    branches: [master, 'V[0-9]*']
+    paths: &npm-manifests
+      - .github/packages/npm-package/package.json
+      - .github/packages/npm-package/package.json.tmpl
+      - .github/workflows/npm-version-alignment.yml
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths: *npm-manifests
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    name: Check npm package versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: .github/version-align.sh --check

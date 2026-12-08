@@ -1350,7 +1350,7 @@ mod tests {
 
         assert_eq!(u1.pubkey, pk);
         assert_eq!(u2.pubkey, pk);
-        let lamports = |u: &SubscriptionUpdate| u.account.as_ref().unwrap().lamports;
+        let lamports = |u: &SubscriptionUpdate| u.account.lamports;
         let mut lams = vec![lamports(&u1), lamports(&u2)];
         lams.sort();
         assert_eq!(lams, vec![10, 20]);
@@ -1385,7 +1385,7 @@ mod tests {
             .expect("update expected")
             .expect("stream open");
         assert_eq!(update.pubkey, pk);
-        assert_eq!(update.account.unwrap().lamports, 42);
+        assert_eq!(update.account.lamports, 42);
 
         mux.shutdown().await.unwrap();
     }
@@ -1657,7 +1657,7 @@ mod tests {
         let update = |slot, lamports| SubscriptionUpdate {
             pubkey,
             slot,
-            account: Some(account_with_lamports(lamports)),
+            account: account_with_lamports(lamports),
             source: SubscriptionSource::Account,
         };
         // (arrival time, incoming slot, expected slot, expected lamports)
@@ -1706,7 +1706,7 @@ mod tests {
                 selected.slot, expected_slot,
                 "arrival at {millis}ms, slot {slot}"
             );
-            assert_eq!(selected.account.unwrap().lamports, expected_lamports);
+            assert_eq!(selected.account.lamports, expected_lamports);
         }
     }
 
