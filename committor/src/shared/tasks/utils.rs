@@ -17,7 +17,7 @@ use wheels::DataLayoutError;
 use crate::shared::tasks::{
     BaseActionTask, BaseActionTaskV1, BaseActionTaskV2, Task,
     commit_delivery::CommitDelivery,
-    commit_finalize_task::CommitFinalizeTask,
+    commit_task::CommitTask,
     task_strategist::{TaskStrategistError, TaskStrategistResult},
 };
 
@@ -51,16 +51,16 @@ fn commit_delivery(account: &CommittedAccount, base_account: Option<Account>) ->
 }
 
 /// Builds a combined commit and finalization task for `account`.
-pub(crate) fn create_commit_finalize_task(
+pub(crate) fn create_commit_task(
     commit_id: u64,
     allow_undelegation: bool,
     account: CommittedAccount,
     base_account: Option<Account>,
-) -> CommitFinalizeTask {
+) -> CommitTask {
     let current_data_len = base_account.as_ref().map(|account| account.data.len());
     let delivery_details = commit_delivery(&account, base_account);
 
-    CommitFinalizeTask {
+    CommitTask {
         version: Default::default(),
         commit_id,
         allow_undelegation,

@@ -119,7 +119,7 @@ impl TaskStrategist {
         const MAX_UNITED_TASKS_LEN: usize = 22;
         // Combined commits need no empty follow-up transaction.
         if follow_up_tasks.is_empty()
-            && commit_tasks.iter().any(|task| matches!(task, Task::CommitFinalize(_)))
+            && commit_tasks.iter().any(|task| matches!(task, Task::Commit(_)))
         {
             return Self::build_strategy(commit_tasks, authority, uniqueness_nonce).map(Into::into);
         }
@@ -389,19 +389,15 @@ mod tests {
             tasks::{
                 BaseActionTask, BaseActionTaskV1, UndelegateTask,
                 commit_delivery::CommitDelivery,
-                commit_finalize_task::CommitFinalizeTask,
-                utils::{COMMIT_STATE_SIZE_THRESHOLD, create_commit_finalize_task},
+                commit_task::CommitTask,
+                utils::{COMMIT_STATE_SIZE_THRESHOLD, create_commit_task},
             },
         },
         test_utils::{self, MockInfoProvider},
     };
 
     // Helper to create a simple commit task
-    fn create_test_commit_task(
-        commit_id: u64,
-        data_size: usize,
-        diff_len: usize,
-    ) -> CommitFinalizeTask {
+    fn create_test_commit_task(commit_id: u64, data_size: usize, diff_len: usize) -> CommitTask {
         let committed_account = CommittedAccount {
             commit_id: 1,
             pubkey: Pubkey::new_unique(),
@@ -414,7 +410,7 @@ mod tests {
         };
 
         if diff_len == 0 {
-            create_commit_finalize_task(commit_id, false, committed_account, None)
+            create_commit_task(commit_id, false, committed_account, None)
         } else {
             let base_account = {
                 let mut acc = committed_account.account.clone();
@@ -424,7 +420,7 @@ mod tests {
                 }
                 acc
             };
-            create_commit_finalize_task(commit_id, false, committed_account, Some(base_account))
+            create_commit_task(commit_id, false, committed_account, Some(base_account))
         }
     }
 
@@ -449,7 +445,7 @@ mod tests {
     }
 
     fn commit_delivery(task: &Task) -> &CommitDelivery {
-        let Task::CommitFinalize(task) = task else {
+        let Task::Commit(task) = task else {
             panic!("expected a combined commit");
         };
         &task.delivery
@@ -798,7 +794,7 @@ mod tests {
         assert!(matches!(
             strategy.tasks.as_slice(),
             [
-                Task::CommitFinalize(task),
+                Task::Commit(task),
                 Task::Undelegate(_),
                 Task::BaseAction(_),
                 Task::Undelegate(_),
@@ -854,7 +850,7 @@ mod tests {
         let commits = TaskBuilder::commit_tasks(&provider, &intent).await.unwrap();
         assert!(matches!(
             commits.as_slice(),
-            [Task::CommitFinalize(task)]
+            [Task::Commit(task)]
                 if matches!(task.delivery, CommitDelivery::StateInBuffer)
         ));
 
@@ -936,8 +932,8 @@ mod tests {
                     let follow_ups =
                         TaskBuilder::follow_up_tasks(&info_provider, &intent).await.unwrap();
                     assert_eq!(commits.len(), 1 + usize::from(combined));
-                    let Task::CommitFinalize(task) = &mut commits[0] else {
-                        panic!("all commit intents must use CommitFinalize");
+                    let Task::Commit(task) = &mut commits[0] else {
+                        panic!("all commit intents must use Commit");
                     };
                     assert_eq!(task.commit_id, 41, "use the reserved ID, not metadata + 1");
                     assert_eq!(task.allow_undelegation, undelegate);
@@ -1000,8 +996,8 @@ mod tests {
             assert!(plan.follow_up.is_none());
             let strategy = plan.current;
             assert!(!strategy.uses_alts());
-            let Task::CommitFinalize(task) = &strategy.tasks[1] else {
-                panic!("format fallback must retain CommitFinalize");
+            let Task::Commit(task) = &strategy.tasks[1] else {
+                panic!("format fallback must retain Commit");
             };
             assert_eq!(
                 matches!(task.delivery, CommitDelivery::StateInBuffer),

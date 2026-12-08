@@ -37,7 +37,7 @@ pub(in crate::execution) fn recovery_commit_nonces(tasks: &[Task]) -> Vec<(Pubke
     tasks
         .iter()
         .filter_map(|task| match task {
-            Task::CommitFinalize(task) => Some((task.committed_account.pubkey, task.commit_id)),
+            Task::Commit(task) => Some((task.committed_account.pubkey, task.commit_id)),
             _ => None,
         })
         .collect()
@@ -188,7 +188,7 @@ pub(in crate::execution) async fn resolve_pending_signature(
 /// alias its signature. Such intents must carry a per-intent uniqueness noop.
 pub(in crate::execution) fn requires_uniqueness_nonce(commit_tasks: &[Task]) -> bool {
     commit_tasks.iter().any(|task| match task {
-        Task::CommitFinalize(task) => task.commit_id <= 1,
+        Task::Commit(task) => task.commit_id <= 1,
         _ => false,
     })
 }
@@ -199,8 +199,7 @@ pub(in crate::execution) fn split_for_follow_up(
     strategy: TransactionStrategy,
 ) -> (TransactionStrategy, TransactionStrategy) {
     // Keep tasks through the last commit together; the remaining tasks form the follow-up.
-    let last_commit_ind =
-        strategy.tasks.iter().rposition(|el| matches!(el, Task::CommitFinalize(_)));
+    let last_commit_ind = strategy.tasks.iter().rposition(|el| matches!(el, Task::Commit(_)));
     let (mut commit_tasks, mut follow_up_tasks) = (vec![], vec![]);
     for (i, el) in strategy.tasks.into_iter().enumerate() {
         if Some(i) <= last_commit_ind {
