@@ -3,17 +3,23 @@ use std::{
     time::Duration,
 };
 
-use ::metrics::metrics::{AccountFetchContext, AccountFetchEntrypoint};
+use ::metrics::metrics::{
+    AccountFetchContext, AccountFetchEntrypoint, AccountFetchReason, ChainlinkCompanionFetchKind,
+};
 use aml::RiskService;
 use config::config::ChainLinkConfig;
+use delegation_program_api::{
+    pda::delegation_record_pda_from_delegated_account, state::DelegationRecord,
+};
 use engine::Engine;
 use errors::{ChainlinkError, ChainlinkResult};
 use fetch_cloner::FetchCloner;
 use keeper::error::KeeperError;
-use mbv_core::token_programs::{is_ata, try_derive_eata_address_and_bump};
+use mbv_core::token_programs::{EATA_PROGRAM_ID, is_ata, try_derive_eata_address_and_bump};
 use solana_account::{AccountMode, AccountSharedData, ReadableAccount};
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
+use solana_signer::Signer;
 use tokio::{
     sync::{broadcast, mpsc},
     task::{self, JoinSet},
@@ -488,6 +494,97 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> InnerChainlink<T, U> {
             .collect())
     }
 
+    /// Read-only delegation session check for a committed eATA.
+    ///
+    /// Checks `candidate_atas` in the local account loader without materializing
+    /// or mutating them. When one is locally protected in `recovered_slot`, reads
+    /// only the eATA's delegation-record PDA with a read-only RPC snapshot.
+    pub async fn projected_ata_delegation_session(
+        &self,
+        eata_pubkey: Pubkey,
+        candidate_atas: &[Pubkey],
+        recovered_slot: u64,
+        fetch_origin: AccountFetchEntrypoint,
+    ) -> ChainlinkResult<Option<(Pubkey, AccountDelegationSession)>> {
+        let local = {
+            let accessor = self.engine.accounts();
+            let loader = accessor.loader();
+            let mut best = None;
+            for &ata in candidate_atas {
+                let Some((mode, remote_slot)) =
+                    loader.read(&ata, |a| (a.mode(), a.slot())).map_err(KeeperError::from)?
+                else {
+                    continue;
+                };
+                let locally_protected =
+                    matches!(mode, AccountMode::Delegated | AccountMode::Undelegating);
+                let session = AccountDelegationSession { locally_protected, remote_slot };
+                let matches_slot =
+                    locally_protected && (recovered_slot == 0 || recovered_slot == remote_slot);
+                let rank = (
+                    matches_slot,
+                    locally_protected,
+                    mode != AccountMode::Missing,
+                );
+                if best.is_none_or(|(_, _, prev)| rank > prev) {
+                    best = Some((ata, session, rank));
+                }
+            }
+            best
+        };
+
+        let Some((ata_pubkey, local_session, (true, _, _))) = local else {
+            return Ok(local.map(|(ata, session, _)| (ata, session)));
+        };
+        let Some(fetch_cloner) = self.fetch_cloner() else {
+            return Ok(Some((ata_pubkey, local_session)));
+        };
+
+        let record_pubkey = delegation_record_pda_from_delegated_account(&eata_pubkey);
+        let provider = fetch_cloner.remote_account_provider();
+        let accounts = provider
+            .fetch_snapshot_until_slot(
+                &[record_pubkey],
+                provider.chain_slot().max(local_session.remote_slot),
+                AccountFetchContext::from(fetch_origin)
+                    .with_reason(AccountFetchReason::DelegationRecord),
+                Some(ChainlinkCompanionFetchKind::DelegationRecord),
+            )
+            .await?;
+        let [remote_record] = accounts.as_slice() else {
+            return Err(ChainlinkError::UnexpectedAccountCount(format!(
+                "expected 1 delegation record for eATA {eata_pubkey}, got {}",
+                accounts.len()
+            )));
+        };
+
+        let record = remote_record
+            .fresh_account()
+            .filter(|a| a.owner() == &delegation_program_api::id())
+            .and_then(|a| a.data().get(..DelegationRecord::size_with_discriminator()))
+            .and_then(|data| DelegationRecord::try_from_bytes_with_discriminator(data).ok());
+
+        let validator = self.engine.signer().pubkey();
+        let session = match record {
+            Some(r)
+                if r.owner == EATA_PROGRAM_ID
+                    && r.authority == validator
+                    && r.delegation_slot == local_session.remote_slot =>
+            {
+                local_session
+            }
+            Some(r) => AccountDelegationSession {
+                locally_protected: false,
+                remote_slot: r.delegation_slot,
+            },
+            None => AccountDelegationSession {
+                locally_protected: false,
+                remote_slot: remote_record.slot(),
+            },
+        };
+        Ok(Some((ata_pubkey, session)))
+    }
+
     #[instrument(skip(self, pubkeys, fetch_context))]
     #[deprecated(
         note = "use AccountDelegationStatus directly; this bool treats missing-on-ER as not delegated"
@@ -708,5 +805,213 @@ mod tests {
 
         assert!(subscribe_result.is_ok());
         assert!(remote_account_provider.is_watching(&pubkey));
+    }
+
+    /// Proves eATA recovery checks local candidates first without materializing
+    /// unused addresses, reads only the eATA delegation record read-only, and
+    /// separates ended/mismatched sessions from RPC errors without mutating an
+    /// Undelegating projected ATA.
+    #[tokio::test]
+    async fn projected_ata_delegation_session_checks_record_readonly() {
+        use delegation_program_api::state::DelegationRecord;
+        use solana_account::{Account, AccountBuilder, AccountMode};
+
+        use super::{AccountDelegationSession, AccountFetchEntrypoint, errors::ChainlinkError};
+        use crate::testing::{
+            context::TestContext,
+            deleg::{
+                add_delegation_record_for, add_delegation_record_with_actions_for,
+                add_delegation_record_with_slot_for, delegation_record_to_vec,
+            },
+            eatas::{
+                EATA_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, create_ata_account, create_eata_account,
+                derive_ata, derive_ata_with_token_program, derive_eata,
+            },
+        };
+
+        let ctx = TestContext::init(100).await;
+        let (owner, mint) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let ata = derive_ata(&owner, &mint);
+        let ata_2022 = derive_ata_with_token_program(&owner, &mint, &TOKEN_2022_PROGRAM_ID);
+        let eata = derive_eata(&owner, &mint);
+        let candidates = [ata_2022, ata];
+        let local_state =
+            |pk| ctx.bank.accounts().loader().read(&pk, |a| (a.mode(), a.slot())).unwrap();
+        let session = |ata_pk, locally_protected, remote_slot| {
+            Some((
+                ata_pk,
+                AccountDelegationSession { locally_protected, remote_slot },
+            ))
+        };
+        let check = |eata_pk, cands: [Pubkey; 2], slot| {
+            let chainlink = ctx.chainlink.clone();
+            async move {
+                chainlink
+                    .projected_ata_delegation_session(
+                        eata_pk,
+                        &cands,
+                        slot,
+                        AccountFetchEntrypoint::Internal,
+                    )
+                    .await
+            }
+        };
+
+        // Missing locally: skips RPC.
+        let fetches = ctx.rpc_client.multi_account_fetches();
+        assert_eq!(check(eata, candidates, 100).await.unwrap(), None);
+        assert_eq!(ctx.rpc_client.multi_account_fetches(), fetches);
+
+        // Project delegated ATA at slot 100 and include trailing action bytes on the record.
+        ctx.rpc_client.add_account(ata, create_ata_account(&owner, &mint));
+        ctx.rpc_client.add_account(eata, create_eata_account(&owner, &mint, 200, true));
+        let record_pda =
+            add_delegation_record_for(&ctx.rpc_client, eata, ctx.validator_pubkey, EATA_PROGRAM_ID);
+        ctx.ensure_account(&ata).await.unwrap();
+        add_delegation_record_with_actions_for(
+            &ctx.rpc_client,
+            eata,
+            ctx.validator_pubkey,
+            EATA_PROGRAM_ID,
+            EATA_PROGRAM_ID,
+        );
+
+        // Different recovered slot fails locally with zero RPC calls.
+        let fetches = ctx.rpc_client.multi_account_fetches();
+        assert_eq!(
+            check(eata, candidates, 50).await.unwrap(),
+            session(ata, true, 100)
+        );
+        assert_eq!(ctx.rpc_client.multi_account_fetches(), fetches);
+
+        // Active delegated ATA reads only the record PDA and leaves unused ATA absent/unwatched.
+        assert_eq!(
+            check(eata, candidates, 100).await.unwrap(),
+            session(ata, true, 100)
+        );
+        assert_eq!(ctx.rpc_client.multi_account_fetches(), fetches + 1);
+        assert_eq!(local_state(ata_2022), None);
+        assert!(!ctx.chainlink.is_watching(&ata_2022));
+        assert!(!ctx.chainlink.is_watching(&record_pda));
+
+        // Undelegating ATA still matches while base record matches (including recovered_slot == 0).
+        ctx.force_undelegation(&ata).await;
+        ctx.rpc_client.set_slot(120);
+        assert_eq!(
+            check(eata, candidates, 100).await.unwrap(),
+            session(ata, true, 100)
+        );
+        assert_eq!(
+            check(eata, candidates, 0).await.unwrap(),
+            session(ata, true, 100)
+        );
+
+        // Ended or mismatched base records report ended session without mutating local ATA.
+        ctx.rpc_client.remove_account(&record_pda);
+        assert_eq!(
+            check(eata, candidates, 100).await.unwrap(),
+            session(ata, false, 120)
+        );
+
+        add_delegation_record_with_slot_for(
+            &ctx.rpc_client,
+            eata,
+            ctx.validator_pubkey,
+            EATA_PROGRAM_ID,
+            120,
+            1,
+        );
+        assert_eq!(
+            check(eata, candidates, 0).await.unwrap(),
+            session(ata, false, 120)
+        );
+
+        add_delegation_record_with_slot_for(
+            &ctx.rpc_client,
+            eata,
+            Pubkey::new_unique(),
+            EATA_PROGRAM_ID,
+            100,
+            1,
+        );
+        assert_eq!(
+            check(eata, candidates, 100).await.unwrap(),
+            session(ata, false, 100)
+        );
+
+        add_delegation_record_with_slot_for(
+            &ctx.rpc_client,
+            eata,
+            ctx.validator_pubkey,
+            Pubkey::new_unique(),
+            100,
+            1,
+        );
+        assert_eq!(
+            check(eata, candidates, 100).await.unwrap(),
+            session(ata, false, 100)
+        );
+
+        let spoofed = DelegationRecord {
+            authority: ctx.validator_pubkey,
+            owner: EATA_PROGRAM_ID,
+            delegation_slot: 100,
+            lamports: 1,
+            commit_frequency_ms: 2_000,
+        };
+        ctx.rpc_client.add_account(
+            record_pda,
+            Account {
+                owner: Pubkey::new_unique(),
+                data: delegation_record_to_vec(&spoofed),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            check(eata, candidates, 100).await.unwrap(),
+            session(ata, false, 120)
+        );
+
+        // RPC read error returns Err and preserves the Undelegating local ATA.
+        ctx.rpc_client.set_current_slot(99);
+        assert!(matches!(
+            check(eata, candidates, 100).await,
+            Err(ChainlinkError::RemoteAccountProviderError(_))
+        ));
+        assert_eq!(local_state(ata), Some((AccountMode::Undelegating, 100)));
+        assert_eq!(local_state(ata_2022), None);
+
+        // Local mismatch prefers a real Mirrored ATA over a Missing placeholder without RPC.
+        let (owner2, mint2) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let ata2 = derive_ata(&owner2, &mint2);
+        let ata2_2022 = derive_ata_with_token_program(&owner2, &mint2, &TOKEN_2022_PROGRAM_ID);
+        ctx.bank
+            .account(ata2_2022)
+            .await
+            .unwrap()
+            .materialize(
+                AccountBuilder::default().mode(AccountMode::Missing).slot(120),
+                None,
+            )
+            .await
+            .unwrap();
+        ctx.bank
+            .account(ata2)
+            .await
+            .unwrap()
+            .materialize(
+                AccountBuilder::from(create_ata_account(&owner2, &mint2))
+                    .mode(AccountMode::Mirrored)
+                    .slot(105),
+                None,
+            )
+            .await
+            .unwrap();
+        let fetches = ctx.rpc_client.multi_account_fetches();
+        assert_eq!(
+            check(derive_eata(&owner2, &mint2), [ata2_2022, ata2], 100).await.unwrap(),
+            session(ata2, false, 105)
+        );
+        assert_eq!(ctx.rpc_client.multi_account_fetches(), fetches);
     }
 }
