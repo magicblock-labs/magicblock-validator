@@ -174,6 +174,7 @@ impl SignatureConfirmer {
             enable_received_notification: Some(false),
         };
         let subscribe_timeout = fallback_delay.saturating_sub(start.elapsed());
+        metrics::subscription_attempt();
         let (mut notifications, unsubscribe) = match timeout(
             subscribe_timeout,
             pubsub_client.signature_subscribe(signature, Some(config)),
@@ -220,7 +221,6 @@ impl SignatureConfirmer {
                 let _ = timeout(WS_UNSUBSCRIBE_TIMEOUT, unsubscribe()).await;
             });
         };
-        metrics::subscribe();
 
         let fallback_delay = fallback_delay.saturating_sub(start.elapsed());
         let fallback = async {
@@ -245,6 +245,7 @@ impl SignatureConfirmer {
                         }
                         None => {
                             unsubscribe_in_background();
+                            metrics::fallback();
                             let remaining = timeout_duration.remaining_after(start.elapsed());
                             return self
                                 .wait_with_batched_polling(

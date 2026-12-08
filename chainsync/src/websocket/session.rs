@@ -4,8 +4,11 @@ use super::{
     ConnectionId, Error, Event, Result,
     transport::{self, MAX_MESSAGE, Reader, Writer},
 };
-use crate::AccountSubscription;
-use crate::rpc::{AccountConfig, ContextValue, Error as RpcError, Request, WireAccount};
+use crate::{
+    AccountSubscription,
+    metrics::{ActiveSession, Transport},
+    rpc::{AccountConfig, ContextValue, Error as RpcError, Request, WireAccount},
+};
 use ahash::AHashMap;
 use fastwebsockets::{Frame, OpCode, Payload};
 use futures::{
@@ -108,6 +111,7 @@ impl Session {
             let (reader, writer) = time::timeout(TIMEOUT, transport::connect(&url))
                 .await
                 .map_err(|_| Error::Timeout("connect"))??;
+            let _active = ActiveSession::start(Transport::WebSocket);
             let mut session = Self {
                 writer,
                 sequence: 0,

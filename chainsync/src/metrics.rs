@@ -3,7 +3,7 @@
 use std::{sync::OnceLock, time::Duration};
 
 use nucleus::metrics::{
-    Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGaugeVec,
+    Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
     MetricOperation, MetricSpec, OperationCounters, OperationTimer, counter, counter_vec,
     gauge_value, gauge_vec, histogram_vec, with_metrics,
 };
@@ -63,6 +63,8 @@ pub(crate) enum Transport {
 }
 
 impl Transport {
+    const ALL: [Self; 2] = [Self::WebSocket, Self::Grpc];
+
     fn label(self) -> &'static str {
         match self {
             Self::WebSocket => "ws",
@@ -78,7 +80,7 @@ struct Metrics {
     /// End-to-end ensure duration, including missing-account selection.
     ensure: HistogramVec,
     /// The common zero-round success buckets, cached to avoid a label lookup per call.
-    ensure_local: [Histogram; EnsureCaller::LABELS.len()],
+    ensure_zero_round: [Histogram; EnsureCaller::LABELS.len()],
     /// Requested entries per logical batch, not per provider attempt.
     http_batch_size: HistogramVec,
     /// Active account subscriptions grouped by WebSocket-only, gRPC-only, or both transports.
@@ -91,6 +93,7 @@ struct Metrics {
     alt_undelegation_transactions: IntCounter,
     /// Completed HTTP attempts grouped by result category.
     http_attempts: IntCounterVec,
+    active_sessions: [IntGauge; Transport::ALL.len()],
     /// WS attempt and gRPC outer-session failures grouped by transport.
     transport_failures: IntCounterVec,
     ws_subscription_rejections: IntCounterVec,
@@ -103,77 +106,92 @@ pub(crate) fn init() {
         let ensure = histogram_vec(
             HistogramOpts::new(
                 "engine_chainsync_ensure_duration_seconds",
-                "Completed ensure duration in seconds, including missing-account selection",
+                "Account ensure duration in seconds by caller, acquisition rounds, and outcome. Includes missing-account selection.",
             )
             .buckets(vec![
                 0.000_01, 0.000_05, 0.000_2, 0.001, 0.005, 0.025, 0.1, 0.5, 2.0, 10.0, 30.0,
             ]),
             &["caller", "rounds", "outcome"],
         );
-        let ensure_local =
+        let ensure_zero_round =
             EnsureCaller::LABELS.map(|caller| ensure.with_label_values(&[caller, "0", "ok"]));
+        let sessions = gauge_vec(
+            spec(
+                "chainsync_active_sessions",
+                "Open upstream WebSocket connections and outer gRPC subscriptions. A gRPC subscription can remain open during an internal reconnect.",
+            ),
+            &["transport"],
+        );
         Metrics {
             durations: OperationCounters::new(spec(
                 "chainsync_duration_micros",
-                "ChainSync operation duration in microseconds",
+                "ChainSync operation duration in microseconds.",
             )),
             ensure,
-            ensure_local,
+            ensure_zero_round,
             http_batch_size: histogram_vec(
                 HistogramOpts::new(
                     "engine_chainsync_http_batch_size",
-                    "Requested account entries per completed logical HTTP batch, excluding retries",
+                    "Account entries requested per completed logical HTTP batch, excluding retries.",
                 )
                 .buckets(vec![1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0]),
                 &["kind", "outcome"],
             ),
             coverage: gauge_vec(
-                spec("chainsync_coverage", "Logical subscriptions by coverage"),
+                spec(
+                    "chainsync_coverage",
+                    "Tracked account subscriptions by transport coverage. gRPC coverage is recorded when the filter is sent, not when the provider acknowledges it.",
+                ),
                 &["coverage"],
             ),
             coverage_losses: counter_vec(
                 spec(
                     "chainsync_coverage_losses",
-                    "Unexpected final-source losses",
+                    "Tracked account subscriptions that unexpectedly lost their last covering transport, by source.",
                 ),
                 &["source"],
             ),
             activation_failures: counter_vec(
                 spec(
                     "chainsync_activation_failures",
-                    "AML assessment errors, dependency depth exhaustion, and completed rescue attempts by outcome",
+                    "Activation errors and completed rescue attempts, grouped by outcome.",
                 ),
                 &["outcome"],
             ),
             alt_undelegation_transactions: counter(
                 spec(
                     "chainsync_alt_undelegation_transactions",
-                    "Confirmed gRPC transaction observations using address lookups that yielded an undelegation",
+                    "Confirmed gRPC transaction observations with address lookups that yielded an undelegation. Repeat observations are counted again.",
                 ),
                 0,
             ),
             http_attempts: counter_vec(
-                spec("chainsync_http_attempts", "HTTP attempt results"),
+                spec(
+                    "chainsync_http_attempts",
+                    "Completed upstream HTTP account-fetch attempts by outcome, including retries.",
+                ),
                 &["outcome"],
             ),
+            active_sessions: Transport::ALL
+                .map(|transport| sessions.with_label_values(&[transport.label()])),
             transport_failures: counter_vec(
                 spec(
                     "chainsync_transport_failures",
-                    "WS attempt and gRPC outer-session failures",
+                    "Upstream WebSocket connection or session failures and gRPC outer-session failures. Excludes internal gRPC reconnects.",
                 ),
                 &["transport"],
             ),
             ws_subscription_rejections: counter_vec(
                 spec(
                     "chainsync_ws_subscription_rejections",
-                    "WebSocket subscription admission rejections",
+                    "Upstream WebSocket account subscription admission rejections, by reason.",
                 ),
                 &["reason"],
             ),
             grpc_clock_slot: gauge_vec(
                 spec(
                     "chainsync_grpc_clock_slot",
-                    "Last confirmed Clock slot received per configured gRPC stream",
+                    "Last confirmed Clock slot received per configured gRPC stream. Can move backward during replay.",
                 ),
                 &["stream"],
             ),
@@ -195,7 +213,7 @@ pub(crate) fn ensure(caller: EnsureCaller, rounds: usize, ok: bool, elapsed: Dur
     with_metrics(&METRICS, |metrics| {
         let caller = caller as usize;
         if rounds == 0 && ok {
-            metrics.ensure_local[caller].observe(elapsed.as_secs_f64());
+            metrics.ensure_zero_round[caller].observe(elapsed.as_secs_f64());
             return;
         }
         let caller = EnsureCaller::LABELS[caller];
@@ -265,6 +283,23 @@ pub(crate) fn alt_undelegation_transaction() {
     with_metrics(&METRICS, |metrics| {
         metrics.alt_undelegation_transactions.inc()
     });
+}
+
+/// Counts an open session until its task exits or is cancelled.
+pub(crate) struct ActiveSession(&'static IntGauge);
+
+impl ActiveSession {
+    pub(crate) fn start(transport: Transport) -> Option<Self> {
+        let gauge = &METRICS.get()?.active_sessions[transport as usize];
+        gauge.inc();
+        Some(Self(gauge))
+    }
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.0.dec();
+    }
 }
 
 /// Counts one failed WS attempt or gRPC outer session by transport.
