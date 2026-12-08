@@ -15,6 +15,7 @@ use std::{
 
 use futures_util::future::try_join_all;
 use json::json;
+use serde::de::DeserializeOwned;
 use signature_confirmer::{SignatureConfirmer, SignatureConfirmerConfig};
 use solana_account::Account;
 use solana_account_decoder_client_types::UiAccountEncoding;
@@ -832,14 +833,25 @@ impl MagicblockRpcClient {
         signature: &Signature,
         config: Option<RpcTransactionConfig>,
     ) -> MagicBlockRpcClientResult<EncodedConfirmedTransactionWithStatusMeta> {
+        self.request_transaction(signature, config).await
+    }
+
+    async fn request_transaction<T: DeserializeOwned>(
+        &self,
+        signature: &Signature,
+        config: Option<RpcTransactionConfig>,
+    ) -> MagicBlockRpcClientResult<T> {
         let config = config.unwrap_or_else(|| RpcTransactionConfig {
             commitment: Some(self.commitment()),
             ..Default::default()
         });
-        self.client
-            .get_transaction_with_config(signature, config)
-            .await
-            .map_err(|e| MagicBlockRpcClientError::RpcClientError(Box::new(e)))
+        Ok(self
+            .client
+            .send(
+                RpcRequest::GetTransaction,
+                json!([signature.to_string(), config]),
+            )
+            .await?)
     }
 
     pub fn get_logs_from_transaction(
@@ -861,13 +873,14 @@ impl MagicblockRpcClient {
         tx.transaction.meta.as_ref()?.compute_units_consumed.clone().into()
     }
 
+    /// Returns no CU data if the transaction or its CU metadata is unavailable.
     pub async fn get_transaction_cus(
         &self,
         signature: &Signature,
         config: Option<RpcTransactionConfig>,
     ) -> MagicBlockRpcClientResult<Option<u64>> {
-        let tx = self.get_transaction(signature, config).await?;
-        Ok(Self::get_cus_from_transaction(&tx))
+        let tx: Option<_> = self.request_transaction(signature, config).await?;
+        Ok(tx.as_ref().and_then(Self::get_cus_from_transaction))
     }
 
     pub fn get_inner(&self) -> &Arc<RpcClient> {
