@@ -33,7 +33,7 @@ runs:
       uses: actions/checkout@v5
       with:
         repository: magicblock-labs/redsuite
-        ref: dlp-v2
+        ref: d20def5f0765225a858735b91619bf8b59f71ee5
         path: redsuite
         persist-credentials: false
 
@@ -41,7 +41,7 @@ runs:
       uses: actions/checkout@v5
       with:
         repository: magicblock-labs/ephemeral-rollups-sdk
-        ref: dlp-v2
+        ref: 70bdced910c920c8dc3cae157aa4fcd09740a11b
         path: ephemeral-rollups-sdk
         persist-credentials: false
 
