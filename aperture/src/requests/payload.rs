@@ -1,45 +1,14 @@
-use std::{
-    convert::Infallible,
-    pin::Pin,
-    task::{Context, Poll},
-};
-
-use hyper::body::{Body, Bytes, Frame, SizeHint};
+use hyper::body::Bytes;
 use json::Value;
 use mbv_core::Slot;
 use serde::Serialize;
+use solana_rpc_client_api::response::{Response, RpcResponseContext};
 
-use crate::{RpcResult, error::RpcError, state::subscriptions::SubscriptionID};
+use crate::{RpcResult, error::RpcError, requests::SubscriptionId};
 
-/// Serialized JSON bytes shared by RPC envelope encoders and HTTP transport.
-pub(crate) struct JsonBody(pub(crate) Vec<u8>);
-
-impl JsonBody {
-    pub(crate) fn encode(value: impl Serialize) -> RpcResult<Self> {
-        json::to_vec(&value)
-            .map(Self)
-            .map_err(|error| RpcError::internal(format!("response serialization failed: {error}")))
-    }
-}
-
-impl Body for JsonBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.0.len() as u64)
-    }
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if self.0.is_empty() {
-            Poll::Ready(None)
-        } else {
-            Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut self.0).into()))))
-        }
-    }
+fn encode_json(value: impl Serialize) -> RpcResult<Vec<u8>> {
+    json::to_vec(&value)
+        .map_err(|error| RpcError::internal(format!("response serialization failed: {error}")))
 }
 
 /// Represents a JSON-RPC 2.0 Notification object, used for pub/sub updates.
@@ -64,7 +33,7 @@ pub(crate) struct ResponsePayload<'id, R> {
 #[derive(Serialize)]
 pub(crate) struct ResponseErrorPayload<'id> {
     jsonrpc: &'static str,
-    error: RpcError,
+    error: &'id RpcError,
     /// The request ID, serialized as `null` when it could not be read (e.g. parse errors).
     id: Option<&'id Value>,
 }
@@ -73,37 +42,20 @@ pub(crate) struct ResponseErrorPayload<'id> {
 #[derive(Serialize)]
 struct NotificationParams<R> {
     result: R,
-    subscription: SubscriptionID,
+    subscription: SubscriptionId,
 }
 
-/// A standard wrapper that pairs a response `value` with a `context` object,
-/// as is common in the Solana RPC API.
-#[derive(Serialize)]
-pub(crate) struct PayloadResult<T> {
-    context: PayloadContext,
-    value: T,
-}
-
-/// The `context` object for a response, containing the `slot` at which the data is relevant.
-#[derive(Serialize)]
-struct PayloadContext {
-    slot: u64,
-}
-
-impl<T: Serialize> NotificationPayload<PayloadResult<T>> {
+impl<T: Serialize> NotificationPayload<Response<T>> {
     /// Serializes a notification that includes a standard `context` object (with a `slot`).
     /// Returns the raw `Bytes` suitable for sending over a WebSocket.
     pub(crate) fn encode(
         value: T,
         slot: u64,
         method: &'static str,
-        subscription: SubscriptionID,
+        subscription: SubscriptionId,
     ) -> RpcResult<Bytes> {
-        let context = PayloadContext { slot };
-        let result = PayloadResult { value, context };
-        let params = NotificationParams { result, subscription };
-        let notification = Self { jsonrpc: "2.0", method, params };
-        JsonBody::encode(notification).map(|body| Bytes::from(body.0))
+        let context = RpcResponseContext { slot, api_version: None };
+        Self::encode_no_context(Response { value, context }, method, subscription)
     }
 }
 
@@ -113,33 +65,30 @@ impl<T: Serialize> NotificationPayload<T> {
     pub(crate) fn encode_no_context(
         result: T,
         method: &'static str,
-        subscription: SubscriptionID,
+        subscription: SubscriptionId,
     ) -> RpcResult<Bytes> {
         let params = NotificationParams { result, subscription };
         let notification = Self { jsonrpc: "2.0", method, params };
-        JsonBody::encode(notification).map(|body| Bytes::from(body.0))
+        encode_json(notification).map(Bytes::from)
     }
 }
 
 impl<'id> ResponseErrorPayload<'id> {
-    pub(crate) fn encode(id: Option<&'id Value>, error: RpcError) -> RpcResult<JsonBody> {
-        JsonBody::encode(Self { jsonrpc: "2.0", error, id })
+    pub(crate) fn encode(id: Option<&'id Value>, error: &'id RpcError) -> RpcResult<Vec<u8>> {
+        encode_json(Self { jsonrpc: "2.0", error, id })
     }
 }
 
-impl<'id, T: Serialize> ResponsePayload<'id, PayloadResult<T>> {
-    pub(crate) fn encode(id: &'id Value, value: T, slot: Slot) -> RpcResult<JsonBody> {
-        let result = PayloadResult {
-            value,
-            context: PayloadContext { slot },
-        };
-        JsonBody::encode(Self { jsonrpc: "2.0", id, result })
+impl<'id, T: Serialize> ResponsePayload<'id, Response<T>> {
+    pub(crate) fn encode(id: &'id Value, value: T, slot: Slot) -> RpcResult<Vec<u8>> {
+        let context = RpcResponseContext { slot, api_version: None };
+        Self::encode_no_context(id, Response { value, context })
     }
 }
 
 impl<'id, T: Serialize> ResponsePayload<'id, T> {
-    pub(crate) fn encode_no_context(id: &'id Value, result: T) -> RpcResult<JsonBody> {
-        JsonBody::encode(Self { jsonrpc: "2.0", id, result })
+    pub(crate) fn encode_no_context(id: &'id Value, result: T) -> RpcResult<Vec<u8>> {
+        encode_json(Self { jsonrpc: "2.0", id, result })
     }
 }
 
@@ -148,9 +97,9 @@ mod tests {
     use super::*;
 
     fn encode_error(id: Option<&Value>) -> Value {
-        let body = ResponseErrorPayload::encode(id, RpcError::internal("boom"))
+        let body = ResponseErrorPayload::encode(id, &RpcError::internal("boom"))
             .expect("error payload should encode");
-        json::from_str(&String::from_utf8(body.0).unwrap()).unwrap()
+        json::from_slice(&body).unwrap()
     }
 
     #[test]

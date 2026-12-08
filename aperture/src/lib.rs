@@ -1,6 +1,5 @@
 #![doc = include_str!("../README.md")]
 
-use account::Accounts;
 use chainsync::ChainSync;
 use engine::Engine;
 use nucleus::shutdown::{ShutdownHandle, ShutdownReason};
@@ -63,8 +62,7 @@ impl Aperture {
         let ws_addr = ws.local_addr()?;
 
         let websocket = WebsocketServer::new(ws, engine.clone(), cancel.clone());
-        let accounts = Accounts::new(engine.clone(), chainsync);
-        let handlers = RpcHandlers::new(engine.clone(), accounts, blocktime);
+        let handlers = RpcHandlers::new(engine.clone(), chainsync, blocktime);
         let http = HttpServer::new(http, handlers.clone(), cancel.clone());
         let yellowstone = match config.yellowstone_listen {
             Some(addr) => Some(yellowstone::Listener::bind(addr.0, engine).await?),
@@ -121,11 +119,9 @@ impl Aperture {
 }
 
 mod account;
-mod encoder;
 mod error;
 mod requests;
 mod server;
-mod state;
 mod transaction;
 mod yellowstone;
 

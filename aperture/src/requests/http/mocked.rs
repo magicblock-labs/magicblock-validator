@@ -14,26 +14,21 @@ use solana_rpc_client_api::response::{
 };
 
 use super::{HandlerResult, RpcHandlers};
-use crate::requests::{
-    JsonHttpRequest as JsonRequest, params::Serde32Bytes, payload::ResponsePayload,
-};
+use crate::requests::{JsonHttpRequest as JsonRequest, params::Base58, payload::ResponsePayload};
 
 impl RpcHandlers {
     /// Handles the `getSlotLeader` RPC request.
     /// This is a **mocked implementation** that always returns the validator's own
     /// identity as the current slot leader.
     pub(crate) fn get_slot_leader(&self, request: &JsonRequest) -> HandlerResult {
-        ResponsePayload::encode_no_context(&request.id, Serde32Bytes::from(self.engine.authority()))
+        ResponsePayload::encode_no_context(&request.id, Base58(self.engine.authority()))
     }
 
     /// Handles the `getSlotLeaders` RPC request.
     /// This is a **mocked implementation** that always returns a list containing
     /// only the validator's own identity.
     pub(crate) fn get_slot_leaders(&self, request: &JsonRequest) -> HandlerResult {
-        ResponsePayload::encode_no_context(
-            &request.id,
-            [Serde32Bytes::from(self.engine.authority())],
-        )
+        ResponsePayload::encode_no_context(&request.id, [Base58(self.engine.authority())])
     }
 
     pub(crate) fn mock_empty_context(&self, request: &JsonRequest) -> HandlerResult {
@@ -85,10 +80,7 @@ impl RpcHandlers {
     /// Handles the `getGenesisHash` RPC request.
     /// This is a **placeholder implementation** that returns a default hash.
     pub(crate) fn get_genesis_hash(&self, request: &JsonRequest) -> HandlerResult {
-        ResponsePayload::encode_no_context(
-            &request.id,
-            Serde32Bytes::from(solana_hash::Hash::default()),
-        )
+        ResponsePayload::encode_no_context(&request.id, Base58(solana_hash::Hash::default()))
     }
 
     /// Handles the `getEpochInfo` RPC request.

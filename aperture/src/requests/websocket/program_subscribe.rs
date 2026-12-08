@@ -1,4 +1,5 @@
 use solana_account::ReadableAccount;
+use solana_pubkey::Pubkey;
 
 use super::prelude::*;
 use crate::{
@@ -11,7 +12,7 @@ impl WsDispatcher {
         &mut self,
         request: &JsonRequest,
     ) -> RpcResult<SubResult> {
-        let pubkey = request.required::<Serde32Bytes>(0)?.into();
+        let pubkey = request.required::<Base58<Pubkey>>(0)?.0;
         let ProgramConfig { config, filters } =
             request.optional::<ProgramConfig>(1)?.unwrap_or_default();
 

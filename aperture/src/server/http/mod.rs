@@ -44,7 +44,6 @@ impl HttpServer {
         connections.spawn(async move {
             let builder = conn::auto::Builder::new(executor);
             let connection = builder.serve_connection(io, handler);
-            tokio::pin!(connection);
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {},
@@ -74,4 +73,4 @@ impl<F: Future + Send + 'static> Executor<F> for StreamExecutor {
     }
 }
 
-pub(crate) mod dispatch;
+mod dispatch;

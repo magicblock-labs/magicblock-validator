@@ -1,4 +1,4 @@
-use super::{HandlerResult, RpcHandlers, get_token_accounts::TokenAccountAuthority};
+use super::{HandlerResult, RpcHandlers, tokens::TokenAccountAuthority};
 use crate::metrics;
 use crate::{error::RpcError, requests::JsonHttpRequest};
 
@@ -57,7 +57,7 @@ impl RpcHandlers {
             GetVersion => self.get_version(request),
             GetVoteAccounts => self.get_vote_accounts(request),
             IsBlockhashValid => self.is_blockhash_valid(request),
-            RequestAirdrop => self.request_airdrop(request).await,
+            RequestAirdrop => Err(RpcError::invalid_request("free airdrop faucet is disabled")),
             SendTransaction => self.send_transaction(request, fetches).await,
             SimulateTransaction => self.simulate_transaction(request, fetches).await,
             GetRoutes => self.mock_empty(request),

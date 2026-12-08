@@ -1,5 +1,6 @@
 use std::{error::Error, fmt::Display};
 
+use hyper::StatusCode;
 use serde::Serialize;
 use solana_transaction_error::TransactionError;
 
@@ -32,7 +33,7 @@ pub(crate) struct RpcError {
     // upstream retry-aware proxies can absorb the failure instead of
     // forwarding a JSON-RPC error body to the client.
     #[serde(skip)]
-    http_status: u16,
+    http_status: StatusCode,
 }
 
 impl From<hyper::Error> for RpcError {
@@ -43,13 +44,8 @@ impl From<hyper::Error> for RpcError {
 
 impl From<TransactionError> for RpcError {
     fn from(value: TransactionError) -> Self {
-        // ClusterMaintenance is returned when the scheduler channels are
-        // closed during shutdown. Surface it as HTTP 503 so the upstream
-        // retry buffer can absorb the brief restart gap.
-        let http_status =
-            if matches!(value, TransactionError::ClusterMaintenance) { 503 } else { 200 };
         Self {
-            http_status,
+            http_status: scheduler_status(&value),
             ..Self::transaction_verification(value)
         }
     }
@@ -66,7 +62,7 @@ impl From<engine::EngineError> for RpcError {
             // Transient shutdown: surface as HTTP 503 so retry-aware proxies
             // can absorb the brief validator restart gap.
             ServiceUnavailable(_) => Self {
-                http_status: 503,
+                http_status: StatusCode::SERVICE_UNAVAILABLE,
                 ..Self::internal(value)
             },
             _ => Self::internal(value),
@@ -75,86 +71,62 @@ impl From<engine::EngineError> for RpcError {
 }
 
 impl RpcError {
-    pub(crate) fn http_status(&self) -> u16 {
+    pub(crate) fn http_status(&self) -> StatusCode {
         self.http_status
     }
 
     pub(crate) fn invalid_params<E: Display>(error: E) -> Self {
-        Self {
-            code: INVALID_PARAMS,
-            message: format!("invalid request params: {error}"),
-            http_status: 200,
-        }
+        Self::new(INVALID_PARAMS, format!("invalid request params: {error}"))
     }
 
-    pub(crate) fn transaction_simulation<E: Display>(error: E) -> Self {
-        Self {
-            code: TRANSACTION_SIMULATION,
-            message: error.to_string(),
-            http_status: 200,
-        }
-    }
-
-    /// Maps a scheduler simulation error to an `RpcError`, preserving the
-    /// `TRANSACTION_SIMULATION` JSON-RPC code while surfacing the transient
-    /// shutdown case (`ClusterMaintenance`) as HTTP 503 so upstream retry
-    /// proxies can absorb the validator restart gap. Mirrors the behavior of
-    /// `From<TransactionError> for RpcError`, which routes scheduler errors
-    /// from `send_transaction` / `execute` through HTTP 503 the same way.
     pub(crate) fn transaction_simulation_from_scheduler(error: TransactionError) -> Self {
-        let http_status =
-            if matches!(error, TransactionError::ClusterMaintenance) { 503 } else { 200 };
         Self {
-            http_status,
-            ..Self::transaction_simulation(error)
+            http_status: scheduler_status(&error),
+            ..Self::custom(error, TRANSACTION_SIMULATION)
         }
     }
 
     pub(crate) fn transaction_verification<E: Display>(error: E) -> Self {
-        Self {
-            code: TRANSACTION_VERIFICATION,
-            message: format!("transaction verification error: {error}"),
-            http_status: 200,
-        }
+        Self::new(
+            TRANSACTION_VERIFICATION,
+            format!("transaction verification error: {error}"),
+        )
     }
 
     pub(crate) fn invalid_request<E: Display>(error: E) -> Self {
-        Self {
-            code: INVALID_REQUEST,
-            message: format!("invalid request: {error}"),
-            http_status: 200,
-        }
+        Self::new(INVALID_REQUEST, format!("invalid request: {error}"))
     }
 
     pub(crate) fn method_not_found() -> Self {
-        Self {
-            code: METHOD_NOT_FOUND,
-            message: "Method not found".to_owned(),
-            http_status: 200,
-        }
+        Self::new(METHOD_NOT_FOUND, "Method not found".to_owned())
     }
 
     pub(crate) fn parse_error<E: Error>(error: E) -> Self {
-        Self {
-            code: PARSE_ERROR,
-            message: format!("error parsing request body: {error}"),
-            http_status: 200,
-        }
+        Self::new(PARSE_ERROR, format!("error parsing request body: {error}"))
     }
 
     pub(crate) fn internal<E: Display>(error: E) -> Self {
-        Self {
-            code: INTERNAL_ERROR,
-            message: format!("internal server error: {error}"),
-            http_status: 200,
-        }
+        Self::new(INTERNAL_ERROR, format!("internal server error: {error}"))
     }
 
     pub(crate) fn custom<E: Display>(error: E, code: i16) -> Self {
+        Self::new(code, error.to_string())
+    }
+
+    fn new(code: i16, message: String) -> Self {
         Self {
             code,
-            message: error.to_string(),
-            http_status: 200,
+            message,
+            http_status: StatusCode::OK,
         }
+    }
+}
+
+/// A closed scheduler is retryable for both submission and simulation.
+fn scheduler_status(error: &TransactionError) -> StatusCode {
+    if matches!(error, TransactionError::ClusterMaintenance) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
     }
 }

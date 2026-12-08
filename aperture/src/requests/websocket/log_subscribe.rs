@@ -1,14 +1,16 @@
 use serde::Serialize;
+use solana_pubkey::Pubkey;
+use solana_signature::Signature;
 use solana_svm::transaction_processing_result::TransactionProcessingResultExtensions;
 use solana_transaction_error::TransactionError;
 
 use super::prelude::*;
-use crate::requests::{params::SerdeSignature, payload::NotificationPayload};
+use crate::requests::payload::NotificationPayload;
 
 /// The value carried by a `logsNotification`.
 #[derive(Serialize)]
 struct LogsValue<'a> {
-    signature: SerdeSignature,
+    signature: Base58<Signature>,
     err: Option<TransactionError>,
     logs: &'a [String],
 }
@@ -20,13 +22,13 @@ impl WsDispatcher {
         enum LogFilter {
             #[serde(alias = "allWithVotes")]
             All,
-            Mentions([Serde32Bytes; 1]),
+            Mentions([Base58<Pubkey>; 1]),
         }
 
         let filter = request.required::<LogFilter>(0)?;
 
         let pubkey = match filter {
-            LogFilter::Mentions([pubkey]) => pubkey.into(),
+            LogFilter::Mentions([pubkey]) => pubkey.0,
             LogFilter::All => {
                 return Err(crate::error::RpcError::invalid_params(
                     "logsSubscribe 'all' filter is not supported",
@@ -39,7 +41,7 @@ impl WsDispatcher {
         Ok(self.forward(rx, move |id, transaction| {
             let execution = transaction.execution.result.processed_transaction();
             let value = LogsValue {
-                signature: SerdeSignature(transaction.transaction.signatures()[0]),
+                signature: Base58(transaction.transaction.signatures()[0]),
                 err: transaction.execution.result.flattened_result().err(),
                 logs: execution
                     .and_then(|execution| execution.execution_details.log_messages.as_deref())

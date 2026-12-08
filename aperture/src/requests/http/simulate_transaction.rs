@@ -34,8 +34,7 @@ impl RpcHandlers {
         }
         let encoding = config.encoding.unwrap_or(UiTransactionEncoding::Base58);
 
-        let mut transaction =
-            self.accounts.prepare_transaction(transaction_str, encoding, fetches).await?;
+        let mut transaction = self.prepare_transaction(transaction_str, encoding, fetches).await?;
         let number_of_accounts = transaction.static_account_keys().len();
 
         let replacement_blockhash = if config.replace_recent_blockhash {
@@ -104,7 +103,7 @@ impl RpcHandlers {
                     .map(|address| address.parse::<Pubkey>().map_err(RpcError::invalid_params))
                     .collect::<Result<Vec<_>, _>>()?;
                 // Keep synchronization and fetch accounting even for simulated images.
-                self.accounts.ensure(&pubkeys, fetches).await;
+                self.ensure_accounts(&pubkeys, fetches).await;
                 Some(encode_simulated_accounts(
                     &self.engine,
                     accounts_encoding,

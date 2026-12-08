@@ -13,10 +13,12 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::dispatch::WsDispatcher;
 use crate::{
     error::RpcError,
-    requests::payload::{ResponseErrorPayload, ResponsePayload},
+    requests::{
+        payload::{ResponseErrorPayload, ResponsePayload},
+        websocket::WsDispatcher,
+    },
 };
 
 /// A type alias for the underlying WebSocket stream provided by `fastwebsockets`.
@@ -38,6 +40,7 @@ pub(super) struct ConnectionHandler {
     dispatcher: WsDispatcher,
     /// Bounded notification queue fed by this connection's subscription tasks.
     updates_rx: Receiver<Bytes>,
+    cancel: CancellationToken,
 }
 
 impl ConnectionHandler {
@@ -47,9 +50,14 @@ impl ConnectionHandler {
     pub(super) fn new(ws: WebsocketStream, engine: Engine, cancel: CancellationToken) -> Self {
         let (tx, updates_rx) = mpsc::channel(4096);
 
-        // The dispatcher is tied to this specific connection via its channel.
-        let dispatcher = WsDispatcher::new(engine, tx, cancel.child_token());
-        Self { dispatcher, ws, updates_rx }
+        let cancel = cancel.child_token();
+        let dispatcher = WsDispatcher::new(engine, tx, cancel.clone());
+        Self {
+            dispatcher,
+            ws,
+            updates_rx,
+            cancel,
+        }
     }
 
     /// The main event loop for the WebSocket connection.
@@ -69,9 +77,9 @@ impl ConnectionHandler {
             ws,
             mut dispatcher,
             mut updates_rx,
+            cancel,
         } = self;
         let (mut reader, mut writer) = ws.split(tokio::io::split);
-        let cancel = dispatcher.cancel.clone();
         let cancelled = cancel.cancelled();
         reader.set_auto_pong(false);
         let mut last_activity = Instant::now();
@@ -165,9 +173,9 @@ impl ConnectionHandler {
                         .and_then(|result| {
                             ResponsePayload::encode_no_context(&last_request, result)
                         })
-                        .or_else(|error| ResponseErrorPayload::encode(Some(&last_request), error))
+                        .or_else(|error| ResponseErrorPayload::encode(Some(&last_request), &error))
                 }
-                Err(error) => ResponseErrorPayload::encode(None, error),
+                Err(error) => ResponseErrorPayload::encode(None, &error),
             };
             let payload = match response {
                 Ok(payload) => payload,
@@ -176,7 +184,7 @@ impl ConnectionHandler {
                     break;
                 }
             };
-            if let Err(error) = write_frame(&mut writer, Frame::text(payload.0.into())).await {
+            if let Err(error) = write_frame(&mut writer, Frame::text(payload.into())).await {
                 warn!(?error, %last_request, replies, "WebSocket reply failed");
                 return;
             }

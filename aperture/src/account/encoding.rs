@@ -22,7 +22,7 @@ use spl_token_2022::{
     state::Mint,
 };
 
-use crate::{RpcResult, error::RpcError, requests::params::Serde32Bytes};
+use crate::{RpcResult, error::RpcError, requests::params::Base58};
 
 pub(crate) struct AccountEncoder {
     encoding: UiAccountEncoding,
@@ -40,7 +40,7 @@ impl From<RpcAccountInfoConfig> for AccountEncoder {
 
 #[derive(Serialize)]
 pub(crate) struct KeyedAccount {
-    pubkey: Serde32Bytes,
+    pubkey: Base58<Pubkey>,
     account: UiAccount,
 }
 
@@ -103,7 +103,7 @@ impl AccountEncoder {
                 .program(program, |pubkey, account| {
                     accepts(account).then(|| -> RpcResult<KeyedAccount> {
                         Ok(KeyedAccount {
-                            pubkey: (*pubkey).into(),
+                            pubkey: Base58(*pubkey),
                             account: self.encode_checked(pubkey, account, None)?,
                         })
                     })
@@ -163,7 +163,7 @@ impl AccountEncoder {
         account: UiAccount,
     ) -> Option<KeyedAccount> {
         (!self.parses_token_program(program) || matches!(account.data, UiAccountData::Json(_)))
-            .then(|| KeyedAccount { pubkey: pubkey.into(), account })
+            .then_some(KeyedAccount { pubkey: Base58(pubkey), account })
     }
 
     fn parses_token_program(&self, program: &Pubkey) -> bool {
@@ -283,5 +283,44 @@ impl TokenMint {
                 .ok()
                 .map(|config| (*config, unix_timestamp)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use solana_account::AccountBuilder;
+
+    use super::*;
+    use crate::error::INVALID_REQUEST;
+
+    /// Rejects oversized base58 HTTP reads but encodes a slice at the byte limit.
+    #[test]
+    fn base58_limit_applies_to_the_encoded_slice() {
+        let data = vec![7; MAX_BASE58_BYTES + 1];
+        let expected = bs58::encode(&data[1..]).into_string();
+        let account = AccountBuilder::default().data(data).build();
+        let pubkey = Pubkey::new_unique();
+
+        let unsliced = AccountEncoder::new(UiAccountEncoding::Base58, None);
+        let Err(error) = unsliced.encode_checked(&pubkey, &account, None) else {
+            panic!("oversized base58 data should be rejected");
+        };
+        assert_eq!(
+            json::to_value(&error).expect("serialize RPC error")["code"],
+            INVALID_REQUEST
+        );
+
+        // The slice asks for more bytes than remain after the offset.
+        let slice = UiDataSliceConfig {
+            offset: 1,
+            length: MAX_BASE58_BYTES + 1,
+        };
+        let sliced = AccountEncoder::new(UiAccountEncoding::Base58, Some(slice));
+        let encoded =
+            sliced.encode_checked(&pubkey, &account, None).expect("slice at base58 limit");
+        assert_eq!(
+            encoded.data,
+            UiAccountData::Binary(expected, UiAccountEncoding::Base58)
+        );
     }
 }
