@@ -689,7 +689,7 @@ where
         accessor: AccountAccessor<'_>,
         request: AccountCloneRequest,
         fetch_context: AccountFetchContext,
-        retry_lifecycle_conflicts: bool,
+        retry_conflicts: bool,
     ) -> ClonerResult<()> {
         let remote_result = Self::clone_remote_result_for_request(&request);
         let clone_intent = Self::clone_intent_for_request(&request);
@@ -706,8 +706,7 @@ where
             ChainlinkEmptyPlaceholderStage::CloneSubmitted,
             Outcome::Success,
         );
-        let result =
-            cloner::clone_account(&self.engine, accessor, request, retry_lifecycle_conflicts).await;
+        let result = cloner::clone_account(&self.engine, accessor, request, retry_conflicts).await;
         metrics::inc_chainlink_clone_accounts_total_with_context(
             fetch_context.clone(),
             remote_result,
@@ -925,9 +924,7 @@ where
                 Ok(ProgramDataWatch::Installed)
             );
 
-        let Some(accessor) =
-            cloner::claim_materialization(&self.engine, request.pubkey, false).await?
-        else {
+        let Some(accessor) = cloner::claim_materialization(&self.engine, &request).await? else {
             metrics::inc_chainlink_clone_accounts_total_with_context(
                 fetch_context,
                 remote_result,
@@ -1026,13 +1023,7 @@ where
             None
         };
 
-        let Some(accessor) = cloner::claim_materialization(
-            &self.engine,
-            request.pubkey,
-            request.is_ata_projection(),
-        )
-        .await?
-        else {
+        let Some(accessor) = cloner::claim_materialization(&self.engine, &request).await? else {
             return Ok(None);
         };
         if request.account.read().is(AccountMode::Delegated)
@@ -1056,8 +1047,9 @@ where
         } else {
             None
         };
+        let retry_conflicts = watch.is_none();
         let Some((source_program, dependencies)) = activation else {
-            self.submit_account(accessor, request, fetch_context, watch.is_none()).await?;
+            self.submit_account(accessor, request, fetch_context, retry_conflicts).await?;
             return Ok(watch_guard);
         };
         let actions = mem::replace(
@@ -1066,7 +1058,8 @@ where
         );
         if let Err(err) = dependencies {
             drop(actions);
-            self.rescue_failed_activation(accessor, request, fetch_context, err).await?;
+            self.rescue_failed_activation(accessor, request, fetch_context, err, retry_conflicts)
+                .await?;
             return Ok(watch_guard);
         }
         // Retain the rescue request and share its account buffer; only the
@@ -1077,7 +1070,7 @@ where
             ..request
         };
         let err = match self
-            .submit_account(accessor, activation, fetch_context.clone(), watch.is_none())
+            .submit_account(accessor, activation, fetch_context.clone(), retry_conflicts)
             .await
         {
             Ok(()) => return Ok(watch_guard),
@@ -1089,13 +1082,7 @@ where
         // cancellation does not authorize another mutation. Reacquire and
         // reclassify before fallback so a concurrent materialization
         // cannot be overwritten or have its actions replayed.
-        let Some(accessor) = cloner::claim_materialization(
-            &self.engine,
-            request.pubkey,
-            request.is_ata_projection(),
-        )
-        .await?
-        else {
+        let Some(accessor) = cloner::claim_materialization(&self.engine, &request).await? else {
             return Ok(None);
         };
         let watch_guard = if let Some(watch) = watch {
@@ -1106,8 +1093,14 @@ where
         } else {
             None
         };
-        self.rescue_failed_activation(accessor, request, fetch_context, err.into())
-            .await?;
+        self.rescue_failed_activation(
+            accessor,
+            request,
+            fetch_context,
+            err.into(),
+            retry_conflicts,
+        )
+        .await?;
         Ok(watch_guard)
     }
 
@@ -1117,6 +1110,7 @@ where
         request: AccountCloneRequest,
         fetch_context: AccountFetchContext,
         err: ChainlinkError,
+        retry_conflicts: bool,
     ) -> ChainlinkResult<()> {
         let pubkey = request.pubkey;
         warn!(
@@ -1124,8 +1118,7 @@ where
             error = ?err,
             "Post-delegation actions could not be satisfied; undelegating"
         );
-        // Rescue requests materialize a delegation, not a Missing image.
-        match self.submit_account(accessor, request, fetch_context, false).await {
+        match self.submit_account(accessor, request, fetch_context, retry_conflicts).await {
             Ok(()) => Ok(()),
             Err(undelegation_err) => {
                 warn!(

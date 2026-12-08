@@ -194,12 +194,46 @@ async fn undelegation_completion_requires_newer_base_slot() {
         .accounts()
         .store(&[(pubkey, transient)])
         .expect("seed transient account");
+
     ctx.chainlink
         .undelegation_requested(pubkey)
         .await
         .expect("watch undelegating account");
 
+    let fetch = ctx.chainlink.fetch_cloner().unwrap();
+    let provider = fetch.remote_account_provider();
+    let watch = provider.undelegation_watch(&pubkey).await.unwrap();
+    let activation = |slot| AccountCloneRequest {
+        pubkey,
+        post_delegation_mode: ClonePostDelegationMode::RescueUndelegate(owner),
+        ..request(AccountBuilder::from(remote_account(0)).mode(AccountMode::Delegated).slot(slot))
+    };
     ctx.rpc_client.block_fetches();
+    for slot in [99, 100] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            fetch.clone_account_for_watch(
+                activation(slot),
+                AccountFetchContext::internal(AccountFetchReason::UndelegatingRefresh),
+                Some(watch),
+            ),
+        )
+        .await
+        .expect("duplicate activation must not wait for the commit sequence")
+        .unwrap();
+        assert!(
+            result.is_none(),
+            "must not hand off the watch for slot {slot}"
+        );
+    }
+    assert_eq!(provider.undelegation_watch(&pubkey).await, Some(watch));
+    assert!(
+        cloner::claim_materialization(&ctx.bank, &activation(101))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
     for (slot, byte, expected_mode, expected_slot, expected_byte) in [
         (99, 0, AccountMode::Undelegating, 100, 7),
         (100, 0, AccountMode::Undelegating, 100, 7),
