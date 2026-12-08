@@ -132,8 +132,10 @@ impl CommitTask {
                 *validator,
                 cluster,
                 self.committed_account.pubkey,
+                dpi::payload_buffer_pda(validator, &self.committed_account.pubkey),
                 dpi::CommitStagedArgs {
                     commit_seq,
+                    payload_generation: u64::from(commit_seq),
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if base_account.is_some() {
                         dpi::CommitPayloadKind::Diff

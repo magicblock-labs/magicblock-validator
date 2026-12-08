@@ -155,12 +155,12 @@ impl TaskBuilder {
             account: &CommittedAccount,
             metadata: &DelegationInfo,
         ) -> TaskBuilderResult<Task> {
-            let state_buffer_commit_seq = match metadata.version {
+            let payload_generation = match metadata.version {
                 DelegationVersion::V2 { .. }
                     if account.account.data.len()
-                        > dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE =>
+                        > dpi::PayloadBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE =>
                 {
-                    Some(checked_v2_commit_seq(account.commit_id)?)
+                    Some(u64::from(checked_v2_commit_seq(account.commit_id)?))
                 }
                 _ => None,
             };
@@ -170,7 +170,7 @@ impl TaskBuilder {
                 owner_program: account.account.owner,
                 rent_reimbursement: metadata.rent_payer,
                 settlement_lamports: account.account.lamports,
-                state_buffer_commit_seq,
+                payload_generation,
                 include_undelegation_request: metadata.undelegation_requester
                     == UndelegationRequester::OwnerProgram,
             }
@@ -256,7 +256,7 @@ fn build_commit_tasks(
         task.version = metadata.version;
         if allow_undelegation
             && matches!(metadata.version, DelegationVersion::V2 { .. })
-            && account.account.data.len() > dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE
+            && account.account.data.len() > dpi::PayloadBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE
         {
             // Large undelegation reuses this finalized full-state buffer as
             // the owner callback source, so a diff buffer is not sufficient.
