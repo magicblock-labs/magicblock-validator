@@ -231,16 +231,20 @@ impl TokenMint {
         Self { address, program }
     }
 
+    /// Metadata for a mint whose decimals the protocol fixes, so no account is needed
+    ///
+    /// Only legacy SPL wrapped SOL qualifies. The Token-2022 native mint is a different
+    /// address under a different program and is read like any other mint.
+    pub(crate) fn native_metadata(self) -> Option<SplTokenAdditionalDataV2> {
+        (self.program == spl_token::id() && self.address == spl_token::native_mint::id())
+            .then(|| SplTokenAdditionalDataV2::with_decimals(spl_token::native_mint::DECIMALS))
+    }
+
     pub(crate) fn resolve(
         self,
         load: impl FnOnce(Self) -> Option<SplTokenAdditionalDataV2>,
     ) -> Option<SplTokenAdditionalDataV2> {
-        if self.program == spl_token::id() && self.address == spl_token::native_mint::id() {
-            return Some(SplTokenAdditionalDataV2::with_decimals(
-                spl_token::native_mint::DECIMALS,
-            ));
-        }
-        load(self)
+        self.native_metadata().or_else(|| load(self))
     }
 
     pub(crate) fn read(
@@ -250,22 +254,25 @@ impl TokenMint {
     ) -> Option<SplTokenAdditionalDataV2> {
         loader
             .read(&self.address, |account| {
-                self.decode(account, unix_timestamp)
+                self.decode(account, unix_timestamp).ok()
             })
             .ok()?
             .flatten()
     }
 
+    /// Validates the mint against its expected program and decodes its UI amount extensions
     pub(crate) fn decode(
         self,
         account: &AccountSharedData,
         unix_timestamp: i64,
-    ) -> Option<SplTokenAdditionalDataV2> {
+    ) -> RpcResult<SplTokenAdditionalDataV2> {
         if *account.owner() != self.program {
-            return None;
+            return Err(RpcError::invalid_params("invalid mint owner"));
         }
-        let mint = StateWithExtensions::<Mint>::unpack(account.data()).ok()?;
-        Some(SplTokenAdditionalDataV2 {
+        // `unpack` rejects an uninitialized mint, so no separate check is needed.
+        let mint = StateWithExtensions::<Mint>::unpack(account.data())
+            .map_err(|_| RpcError::invalid_params("invalid mint account data"))?;
+        Ok(SplTokenAdditionalDataV2 {
             decimals: mint.base.decimals,
             interest_bearing_config: mint
                 .get_extension::<InterestBearingConfig>()

@@ -163,7 +163,7 @@ fn encode_simulated_accounts(
     let unix_timestamp = engine.blocks().latest().time;
     let encoder = AccountEncoder::new(encoding, None);
     let load_mint = |mint: TokenMint| match post_accounts.get(&mint.address) {
-        Some(account) => mint.decode(account, unix_timestamp),
+        Some(account) => mint.decode(account, unix_timestamp).ok(),
         None => mint.read(&loader, unix_timestamp),
     };
 

@@ -33,8 +33,6 @@ pub(crate) const TOKEN_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 pub(crate) const TOKEN_2022_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
-pub(crate) const NATIVE_MINT: Pubkey =
-    Pubkey::from_str_const("So11111111111111111111111111111111111111112");
 pub(crate) const PROGRAM_ID: Pubkey = V42_ID;
 pub(crate) const REMOTE_ACCOUNT_CLAIMS_HEADER: &str = "X-MB-Remote-Account-Claims";
 
@@ -224,7 +222,7 @@ impl RpcTestEnv {
     /// Stores an account holding wrapped SOL without storing the native mint, which
     /// the validator has no reason to clone.
     pub(crate) fn create_native_token_account(&self, owner: Pubkey) -> Pubkey {
-        self.store_token_account(NATIVE_MINT, owner, TOKEN_PROGRAM_ID)
+        self.store_token_account(spl_token::native_mint::id(), owner, TOKEN_PROGRAM_ID)
     }
 
     fn store_token_account(&self, mint: Pubkey, owner: Pubkey, program: Pubkey) -> Pubkey {
