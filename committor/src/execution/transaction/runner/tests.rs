@@ -236,7 +236,10 @@ async fn unconfirmed_commit_is_resolved_before_it_is_resent() {
     for status in [LANDED, "[null]"] {
         let mut ctx = executor(vec![], None).await;
         let mut mocks = MocksMap::default();
-        mock_response(&mut mocks, RpcRequest::IsBlockhashValid, false);
+        // The confirmation wait sees expiry, then pending-signature recovery verifies it.
+        for _ in 0..2 {
+            mock_response(&mut mocks, RpcRequest::IsBlockhashValid, false);
+        }
         mock_response(&mut mocks, RpcRequest::GetSignatureStatuses, status);
         let sender = MockSender::new_with_mocks_map("succeeds", mocks);
         let config = RpcClientConfig::with_commitment(CommitmentConfig::confirmed());

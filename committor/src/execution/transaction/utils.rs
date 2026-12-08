@@ -9,6 +9,7 @@ use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction::versioned::VersionedTransaction;
+use solana_transaction_status_client_types::TransactionStatus;
 use tokio::time::sleep;
 use tracing::{error, info};
 
@@ -69,8 +70,9 @@ pub(crate) async fn prepare_transaction<T: TransactionPreparator + ?Sized>(
 pub(in crate::execution) enum PendingSignatureStatus {
     /// The transaction landed successfully.
     Succeeded,
-    /// Not found on-chain yet, but its blockhash is still within its valid
-    /// window - it may still land. Callers must not resend.
+    /// Not found on-chain yet while its blockhash is still within its valid
+    /// window, or found below the client's commitment - its outcome may
+    /// still change. Callers must not resend.
     Pending,
     /// The transaction landed and failed, or its blockhash has expired
     /// without landing - guaranteed dead, safe to send a new transaction.
@@ -106,13 +108,16 @@ pub(in crate::execution) async fn check_pending_signature(
         .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
 
     let statuses = client
-        .get_signature_statuses_with_history_at_commitment(std::slice::from_ref(&pending.signature))
+        .get_signature_statuses_with_history(std::slice::from_ref(&pending.signature))
         .await
         .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
 
     match statuses.first() {
-        Some(Some(Ok(()))) => Ok(PendingSignatureStatus::Succeeded),
-        Some(Some(Err(err))) => {
+        Some(Some(status)) if !status.satisfies_commitment(client.commitment()) => {
+            Ok(PendingSignatureStatus::Pending)
+        }
+        Some(Some(TransactionStatus { err: None, .. })) => Ok(PendingSignatureStatus::Succeeded),
+        Some(Some(TransactionStatus { err: Some(err), .. })) => {
             info!(pending_signature = ?pending.signature, error = ?err, "Transaction corresponding to pending signature failed");
             Ok(PendingSignatureStatus::Rejected)
         }

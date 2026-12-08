@@ -10,6 +10,7 @@ use std::{
 use futures_util::StreamExt;
 use metrics::metrics;
 use solana_commitment_config::CommitmentConfig;
+use solana_hash::Hash;
 use solana_pubsub_client::nonblocking::pubsub_client::PubsubClient;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_rpc_client_api::{config::RpcSignatureSubscribeConfig, response::RpcSignatureResult};
@@ -27,6 +28,27 @@ const DEFAULT_STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_WS_FALLBACK_DELAY: Duration = Duration::from_secs(2);
 const WS_UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_POLL_COALESCE_DELAY: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Copy)]
+pub(crate) enum StatusDeadline {
+    After(Duration),
+    Blockhash(Hash),
+}
+
+impl StatusDeadline {
+    fn remaining_after(self, elapsed: Duration) -> Self {
+        match self {
+            Self::After(wait) => Self::After(wait.saturating_sub(elapsed)),
+            Self::Blockhash(_) => self,
+        }
+    }
+}
+
+impl From<Duration> for StatusDeadline {
+    fn from(duration: Duration) -> Self {
+        Self::After(duration)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct SignatureConfirmerConfig {
@@ -83,10 +105,11 @@ impl SignatureConfirmer {
         &self,
         signature: &Signature,
         commitment: CommitmentConfig,
-        timeout_duration: Duration,
+        timeout_duration: impl Into<StatusDeadline>,
         poll_interval: Duration,
     ) -> Option<TransactionResult<()>> {
-        if timeout_duration.is_zero() {
+        let timeout_duration = timeout_duration.into();
+        if matches!(timeout_duration, StatusDeadline::After(Duration::ZERO)) {
             return self.cached_status(signature, commitment).await;
         }
 
@@ -108,11 +131,14 @@ impl SignatureConfirmer {
         &self,
         signature: &Signature,
         commitment: CommitmentConfig,
-        timeout_duration: Duration,
+        timeout_duration: StatusDeadline,
         poll_interval: Duration,
     ) -> Option<TransactionResult<()>> {
         let start = Instant::now();
-        let fallback_delay = std::cmp::min(timeout_duration, self.config.websocket_fallback_delay);
+        let fallback_delay = match timeout_duration {
+            StatusDeadline::After(wait) => wait.min(self.config.websocket_fallback_delay),
+            StatusDeadline::Blockhash(_) => self.config.websocket_fallback_delay,
+        };
         let pubsub_client = match timeout(fallback_delay, self.pubsub_client()).await {
             Ok(Some(pubsub_client)) => pubsub_client,
             Ok(None) => {
@@ -121,7 +147,7 @@ impl SignatureConfirmer {
                     .wait_with_batched_polling(
                         signature,
                         commitment,
-                        timeout_duration.saturating_sub(start.elapsed()),
+                        timeout_duration.remaining_after(start.elapsed()),
                         poll_interval,
                     )
                     .await;
@@ -136,7 +162,7 @@ impl SignatureConfirmer {
                     .wait_with_batched_polling(
                         signature,
                         commitment,
-                        timeout_duration.saturating_sub(start.elapsed()),
+                        timeout_duration.remaining_after(start.elapsed()),
                         poll_interval,
                     )
                     .await;
@@ -182,7 +208,7 @@ impl SignatureConfirmer {
                     .wait_with_batched_polling(
                         signature,
                         commitment,
-                        timeout_duration.saturating_sub(start.elapsed()),
+                        timeout_duration.remaining_after(start.elapsed()),
                         poll_interval,
                     )
                     .await;
@@ -200,7 +226,7 @@ impl SignatureConfirmer {
         let fallback = async {
             sleep(fallback_delay).await;
             metrics::inc_rpc_client_signature_ws_fallback_count();
-            let remaining = timeout_duration.saturating_sub(start.elapsed());
+            let remaining = timeout_duration.remaining_after(start.elapsed());
             self.wait_with_batched_polling(signature, commitment, remaining, poll_interval)
                 .await
         };
@@ -219,7 +245,7 @@ impl SignatureConfirmer {
                         }
                         None => {
                             unsubscribe_in_background();
-                            let remaining = timeout_duration.saturating_sub(start.elapsed());
+                            let remaining = timeout_duration.remaining_after(start.elapsed());
                             return self
                                 .wait_with_batched_polling(
                                     signature,
@@ -283,10 +309,10 @@ impl SignatureConfirmer {
         &self,
         signature: &Signature,
         commitment: CommitmentConfig,
-        timeout_duration: Duration,
+        timeout_duration: StatusDeadline,
         poll_interval: Duration,
     ) -> Option<TransactionResult<()>> {
-        if timeout_duration.is_zero() {
+        if matches!(timeout_duration, StatusDeadline::After(Duration::ZERO)) {
             return self.cached_status(signature, commitment).await;
         }
 
@@ -318,10 +344,24 @@ impl SignatureConfirmer {
             });
         }
 
-        match timeout(timeout_duration, receiver).await {
-            Ok(Ok(status)) => Some(status),
-            Ok(Err(_)) => None,
-            Err(_) => {
+        let expired = async {
+            match timeout_duration {
+                StatusDeadline::After(duration) => sleep(duration).await,
+                StatusDeadline::Blockhash(hash) => loop {
+                    sleep(super::REBROADCAST_INTERVAL).await;
+                    if matches!(
+                        self.rpc_client.is_blockhash_valid(&hash, commitment).await,
+                        Ok(false)
+                    ) {
+                        break;
+                    }
+                },
+            }
+        };
+        tokio::select! {
+            biased;
+            status = receiver => status.ok(),
+            () = expired => {
                 self.remove_waiter(signature, waiter_id).await;
                 None
             }
