@@ -3,6 +3,7 @@
 mod activation;
 
 use delegation_program_api::state::DelegationRecord;
+use engine::AccountAccessor;
 use magic_program_api::{
     MAGIC_CONTEXT_PUBKEY,
     args::{CommitAndUndelegateArgs, CommitTypeArgs, MagicIntentBundleArgs, UndelegateTypeArgs},
@@ -56,6 +57,17 @@ pub(crate) fn account(account: AccountBuilder, record: &DelegationRecord) -> Acc
     } else {
         account.lamports(record.lamports).mode(AccountMode::Delegated)
     }
+}
+
+/// An undelegating image already consumed the activation for its delegation slot.
+pub(crate) fn activation_superseded(
+    accessor: &AccountAccessor<'_>,
+    mode: AccountMode,
+    slot: u64,
+) -> bool {
+    accessor.skipped(mode, slot).is_some()
+        || (mode == AccountMode::Delegated
+            && accessor.observed() == Some((AccountMode::Undelegating, slot)))
 }
 
 /// Builds commit-and-undelegate for either a local request or failed-activation rescue.

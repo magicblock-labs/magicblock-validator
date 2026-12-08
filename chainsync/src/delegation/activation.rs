@@ -10,7 +10,7 @@ use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use tracing::{error, warn};
 
-use super::{Delegation, appended, undelegation_action};
+use super::{Delegation, activation_superseded, appended, undelegation_action};
 use crate::{
     AccountProperty,
     AccountProperty::{Program, Readonly, Writable},
@@ -110,11 +110,8 @@ impl ChainSync {
         let slot = account.read().slot();
         let accessor = self.engine.account(pubkey).await?;
         // Skip rescue for an already handled delegation, newer state, or confined account.
-        let superseded = match accessor.observed() {
-            Some((AccountMode::Magic, _)) => true,
-            Some((AccountMode::Undelegating, observed)) if observed == slot => true,
-            _ => accessor.skipped(AccountMode::Delegated, slot).is_some(),
-        };
+        let superseded = matches!(accessor.observed(), Some((AccountMode::Magic, _)))
+            || activation_superseded(&accessor, AccountMode::Delegated, slot);
         if superseded {
             metrics::activation_failed("rescue_superseded");
             return Ok(());

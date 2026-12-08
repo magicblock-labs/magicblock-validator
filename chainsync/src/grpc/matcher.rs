@@ -68,10 +68,15 @@ impl Matcher {
         }
     }
 
+    /// Pending account and record updates never carry over to a new subscription.
+    pub(super) fn reset(&mut self) {
+        self.pending.clear();
+    }
+
     /// Discards incomplete matches whenever the stream changes slots.
     pub(super) fn set_slot(&mut self, slot: u64) {
         if self.slot != slot {
-            self.pending.clear();
+            self.reset();
             self.slot = slot;
         }
     }

@@ -1,6 +1,6 @@
 //! Streams confirmed updates for tracked accounts and discovers DLP delegation events.
 //!
-//! Yellowstone reconnects and may replay, but does not guarantee gapless delivery.
+//! Each session reconnects with its own Yellowstone replay checkpoint.
 //! Delegation matching requires same-slot updates to the account and its derived
 //! delegation-record PDA. It assumes at most one delegation per account per slot.
 //! Undelegation detection uses static transaction keys, not lookup-table addresses.
@@ -90,7 +90,7 @@ pub(super) enum Event {
         /// Generation assigned by the coverage registry to reject stale confirmations.
         generation: u64,
     },
-    /// The outer stream attempt ended; Yellowstone's internal reconnect does not emit this.
+    /// An established subscription ended and no longer covers its accounts.
     Lost(usize),
 }
 

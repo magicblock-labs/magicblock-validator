@@ -1,6 +1,6 @@
 use super::{
     matcher::Matcher,
-    session::{CANDIDATES_FILTER, CONFINED_FILTER, RECORDS_FILTER, Session, TrackedAccount},
+    session::{Session, TrackedAccount},
     transaction::undelegated_accounts,
     *,
 };
@@ -292,7 +292,7 @@ async fn only_clock_advances_watermark_and_only_canonical_requests_emit_events()
     engine.close().await;
 }
 
-/// The actual plugin applies ChainSync's confirmed Clock, cuckoo, DLP owner, and authority filters to replay.
+/// The plugin replays Clock, retained accounts, DLP-owned accounts, and the block checkpoint.
 #[tokio::test]
 async fn plugin_applies_account_and_dlp_filters_and_preserves_clock_after_rebuild() {
     let engine = TestEngine::new().await;
@@ -303,51 +303,19 @@ async fn plugin_applies_account_and_dlp_filters_and_preserves_clock_after_rebuil
     clock_account.data = vec![];
     let retained = Account::new(Pubkey::new_unique());
     let unrelated = Account::new(Pubkey::new_unique());
-    let metadata = DelegationRecord {
-        authority: session.authority,
-        owner: Pubkey::new_unique(),
-        delegation_slot: DELEGATION_SLOT,
-        lamports: DELEGATION_LAMPORTS,
-        commit_frequency_ms: 1,
-    };
     let mut record = Account::new(Pubkey::new_unique());
     record.owner = delegation_program_api::id();
-    record.data.resize(DelegationRecord::size_with_discriminator(), 0);
-    metadata.to_bytes_with_discriminator(&mut record.data).unwrap();
     let mut wrong_owner = record.clone();
     wrong_owner.key = Pubkey::new_unique();
     wrong_owner.owner = Pubkey::new_unique();
-    let mut wrong_authority = record.clone();
-    wrong_authority.key = Pubkey::new_unique();
-    DelegationRecord {
-        authority: Pubkey::new_unique(),
-        ..metadata
-    }
-    .to_bytes_with_discriminator(&mut wrong_authority.data)
-    .unwrap();
-    let mut confined = record.clone();
-    confined.key = Pubkey::new_unique();
-    DelegationRecord {
-        authority: Pubkey::default(),
-        ..metadata
-    }
-    .to_bytes_with_discriminator(&mut confined.data)
-    .unwrap();
+    let mut expected = vec![clock::ID, retained.key, record.key];
+    session.retained_filter.insert(retained.key).unwrap();
     server
         .seed(
             DELEGATION_SLOT,
-            &[
-                clock_account,
-                retained.clone(),
-                unrelated,
-                record.clone(),
-                wrong_owner,
-                wrong_authority.clone(),
-                confined.clone(),
-            ],
+            &[clock_account, retained, unrelated, record, wrong_owner],
         )
         .await;
-    session.retained_filter.insert(retained.key).unwrap();
     let mut client = GeyserGrpcClient::build_from_shared(server.endpoint.to_string())
         .unwrap()
         .connect()
@@ -358,22 +326,19 @@ async fn plugin_applies_account_and_dlp_filters_and_preserves_clock_after_rebuil
         .await
         .unwrap();
     let mut received = Vec::new();
-    let mut expected = vec![clock::ID, retained.key, record.key, wrong_authority.key, confined.key];
+    let mut saw_checkpoint = false;
     within(async {
-        while received.len() < expected.len() {
+        while received.len() < expected.len() || !saw_checkpoint {
             let update = stream.next().await.unwrap().unwrap();
-            if let Some(UpdateOneof::Account(account)) = update.update_oneof {
-                let key = pubkey(&account.account.unwrap().pubkey).unwrap();
-                if key == record.key {
-                    assert!(update.filters.iter().any(|label| label == RECORDS_FILTER));
-                } else if key == wrong_authority.key {
-                    // Other validators' records remain candidates but must not match an authority filter.
-                    assert_eq!(update.filters, vec![CANDIDATES_FILTER]);
-                } else if key == confined.key {
-                    assert!(update.filters.iter().any(|label| label == CONFINED_FILTER));
-                    assert!(!update.filters.iter().any(|label| label == RECORDS_FILTER));
+            match update.update_oneof {
+                Some(UpdateOneof::Account(account)) => {
+                    received.push(pubkey(&account.account.unwrap().pubkey).unwrap());
                 }
-                received.push(key);
+                Some(UpdateOneof::BlockMeta(block)) => {
+                    assert_eq!(block.slot, DELEGATION_SLOT);
+                    saw_checkpoint = true;
+                }
+                _ => {}
             }
         }
     })

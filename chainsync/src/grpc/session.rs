@@ -1,15 +1,8 @@
-use std::{
-    mem::{self, offset_of},
-    time::Duration,
-};
+use std::{mem, time::Duration};
 
 use ahash::AHashMap;
 use delegation_program_api::{
-    pda::undelegation_request_pda_from_delegated_account,
-    state::{
-        DelegationRecord, UndelegationRequest,
-        discriminator::{AccountDiscriminator, AccountWithDiscriminator},
-    },
+    pda::undelegation_request_pda_from_delegated_account, state::UndelegationRequest,
 };
 use engine::Engine;
 use futures::{SinkExt, StreamExt};
@@ -23,14 +16,11 @@ use tokio::{
 };
 use tracing::error;
 use yellowstone_grpc_client::{
-    ClientTlsConfig, GeyserGrpcClient, GeyserGrpcClientError, ReconnectConfig, SubscribeRequestSink,
+    ClientTlsConfig, GeyserGrpcClient, GeyserGrpcClientError, GeyserStream, SubscribeRequestSink,
 };
 use yellowstone_grpc_proto::{
     cuckoo::CompressedAccountFilterSet,
-    geyser::{
-        subscribe_request_filter_accounts_filter::Filter,
-        subscribe_request_filter_accounts_filter_memcmp::Data, subscribe_update::UpdateOneof,
-    },
+    geyser::subscribe_update::UpdateOneof,
     prelude::*,
     tonic::{self, codec::CompressionEncoding},
 };
@@ -71,13 +61,14 @@ impl Client {
 pub(crate) struct Session {
     id: usize,
     config: StreamConfig,
-    pub(super) authority: Pubkey,
     /// Account filter sent to Yellowstone; may retain removed keys until the next rebuild.
     pub(super) retained_filter: CompressedAccountFilterSet,
     /// Accounts to track, including WebSocket subscriptions still waiting for their gRPC copy.
     pub(super) desired: AHashMap<Pubkey, TrackedAccount>,
-    /// Stores the confirmed chain slot used to seed replay and constrain HTTP fetches.
+    /// Shares the latest observed chain slot with HTTP acquisition.
     engine: Engine,
+    /// Last confirmed block seen by this provider, seeded once from the persisted watermark.
+    replay_slot: u64,
     events: mpsc::Sender<Event>,
     matcher: Matcher,
 }
@@ -102,14 +93,13 @@ impl Session {
         if config.duplication_delay.is_zero() {
             return Err(Error::InvalidDuplicationDelay);
         }
-        let authority = engine.authority();
         Ok(Self {
             id,
             retained_filter: CompressedAccountFilterSet::with_capacity(u16::MAX as usize * 8)?,
             desired: AHashMap::new(),
-            matcher: Matcher::new(authority),
+            matcher: Matcher::new(engine.authority()),
             config,
-            authority,
+            replay_slot: engine.accounts().chain_slot(),
             engine,
             events,
         })
@@ -131,75 +121,129 @@ impl Session {
         Client { commands, hostname }
     }
 
-    /// Reports lost coverage before retrying recoverable stream failures.
-    /// Yellowstone's reconnect backoff begins only after a subscription succeeds;
-    /// initial connection and subscription failures need an outer retry delay.
+    /// Reports lost coverage before reopening from this session's checkpoint.
     async fn run(mut self, mut commands: UnboundedReceiver<Command>) -> Result<()> {
+        let mut backoff = RETRY_MIN;
+        #[allow(clippy::disallowed_methods)]
+        let retry = time::sleep(Duration::ZERO);
+        tokio::pin!(retry);
         loop {
-            let Err(error) = self.subscribe(&mut commands).await else { return Ok(()) };
+            tokio::select! {
+                biased;
+                _ = &mut retry => {}
+                command = commands.recv() => {
+                    let Some(command) = command else { return Ok(()) };
+                    self.command(command);
+                    continue;
+                }
+            }
+
+            let result = match self.subscribe().await {
+                Ok((sink, stream)) => {
+                    let result = self.receive(sink, stream, &mut commands, &mut backoff).await;
+                    self.send(Event::Lost(self.id)).await;
+                    result
+                }
+                Err(error) => Err(error),
+            };
+            let Err(error) = result else { return Ok(()) };
             let retryable = recoverable(&error);
             metrics::transport_failed(Transport::Grpc);
             let provider = self.config.endpoint.host_str();
             error!(provider, retryable, %error, "gRPC session failed");
-            let _ = self.events.send(Event::Lost(self.id)).await;
-            if retryable {
-                #[allow(clippy::disallowed_methods)]
-                time::sleep(RETRY_DELAY).await;
-            } else {
+            if !retryable {
                 return Err(error);
             }
+
+            retry.as_mut().reset(Instant::now() + backoff);
+            backoff = (backoff * 2).min(RETRY_MAX);
         }
     }
 
-    /// Opens a confirmed stream with replay, then processes commands, filter refreshes, and updates.
-    /// Only entries sent to Yellowstone are reported as confirmed coverage.
-    async fn subscribe(&mut self, commands: &mut UnboundedReceiver<Command>) -> Result<()> {
+    /// Opens a confirmed stream. Only the opening request carries the replay cursor.
+    async fn subscribe(&mut self) -> Result<(SubscribeRequestSink, GeyserStream)> {
         let mut builder = GeyserGrpcClient::build_from_shared(self.config.endpoint.to_string())?
             .x_token(self.config.token.clone())?
             .connect_timeout(TIMEOUT)
             .timeout(TIMEOUT)
             .accept_compressed(CompressionEncoding::Zstd)
-            .max_decoding_message_size(MAX_MESSAGE_SIZE)
-            .set_reconnect_config(ReconnectConfig::default());
+            .max_decoding_message_size(MAX_MESSAGE_SIZE);
         if self.config.endpoint.scheme() == "https" {
             builder = builder.tls_config(ClientTlsConfig::new().with_native_roots())?;
         }
-        let mut client = builder.connect().await?;
+        // Defer dialing to the subscribe RPC so connection failures use the same retry path.
+        let mut client = builder.connect_lazy()?;
         self.sync_filter()?;
-        // Set the replay start only when opening a stream; Yellowstone handles replay
-        // on its internal reconnects, and filter refreshes must not restart it.
-        let from_slot = self.engine.accounts().chain_slot().checked_sub(2).filter(|slot| *slot > 0);
+        let from_slot =
+            (self.replay_slot != 0).then(|| self.replay_slot.saturating_sub(REPLAY_OVERLAP).max(1));
         let request = self.request(from_slot);
-        let (mut sink, mut stream) = client.subscribe_with_request(Some(request)).await?;
-        // Yellowstone can reconnect without ending this outer subscription.
+        client.subscribe_with_request(Some(request)).await.map_err(Into::into)
+    }
+
+    /// Processes one subscription and reports coverage only for entries sent to Yellowstone.
+    async fn receive(
+        &mut self,
+        mut sink: SubscribeRequestSink,
+        mut stream: GeyserStream,
+        commands: &mut UnboundedReceiver<Command>,
+        backoff: &mut Duration,
+    ) -> Result<()> {
         let _active = ActiveSession::start(Transport::Grpc);
-        // Report only tracked accounts included in the initial filter, not those still waiting.
-        for (&pubkey, entry) in &self.desired {
-            if self.retained_filter.contains(pubkey) {
-                self.confirm([(pubkey, entry.generation)]).await;
-            }
-        }
+        self.matcher.reset();
         let mut tick = time::interval(self.config.duplication_delay);
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         tick.tick().await;
+        let mut ready = false;
         loop {
             tokio::select! {
                 command = commands.recv() => {
                     let Some(command) = command else { return Ok(()) };
-                    self.command(command).await;
+                    if let Some((pubkey, generation)) = self.command(command)
+                        && ready && self.retained_filter.contains(pubkey)
+                    {
+                        self.confirm(pubkey, generation).await;
+                    }
                 }
-                _ = tick.tick() => {
+                _ = tick.tick(), if ready => {
                     if let Some(added) = self.sync_filter()? {
                         // Confirm coverage only after sending the filter to Yellowstone.
                         self.refresh(&mut sink).await?;
-                        self.confirm(added).await;
+                        for (pubkey, generation) in added {
+                            self.confirm(pubkey, generation).await;
+                        }
                     }
                 }
                 update = stream.next() => {
-                    let update = update.ok_or(Error::Closed)?;
-                    self.process(update?, &mut sink).await?;
+                    let update = update.ok_or(Error::Closed)??;
+                    if !ready && self.start_coverage(&update).await {
+                        ready = true;
+                        *backoff = RETRY_MIN;
+                    }
+                    self.process(update, &mut sink).await?;
                 }
             }
         }
+    }
+
+    /// Waits for proof that Yellowstone applied the opening filter before reporting coverage.
+    /// Earlier refreshes can replace the opening request and discard its replay cursor.
+    async fn start_coverage(&mut self, update: &SubscribeUpdate) -> bool {
+        let slot = match &update.update_oneof {
+            Some(UpdateOneof::Account(account)) => account.slot,
+            Some(UpdateOneof::Transaction(transaction)) => transaction.slot,
+            Some(UpdateOneof::BlockMeta(block)) => block.slot,
+            _ => return false,
+        };
+        // A cold stream can disconnect after delivering data but before sending block metadata.
+        if self.replay_slot == 0 {
+            self.replay_slot = slot;
+        }
+        for (&pubkey, entry) in &self.desired {
+            if self.retained_filter.contains(pubkey) {
+                self.confirm(pubkey, entry.generation).await;
+            }
+        }
+        true
     }
 
     /// Routes relevant updates and answers provider pings; other update kinds are ignored.
@@ -212,6 +256,10 @@ impl Session {
             Some(UpdateOneof::Ping(_)) => self.ping(sink).await,
             Some(UpdateOneof::Account(account)) => self.account(account).await,
             Some(UpdateOneof::Transaction(transaction)) => self.transaction(transaction).await,
+            Some(UpdateOneof::BlockMeta(block)) => {
+                self.replay_slot = self.replay_slot.max(block.slot);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -221,14 +269,13 @@ impl Session {
         sink.send(self.request(None)).await.map_err(Into::into)
     }
 
-    /// Answers a server ping, then resends the full subscription request.
+    /// Answers a server ping without replacing the active filter.
     async fn ping(&mut self, sink: &mut SubscribeRequestSink) -> Result<()> {
         let request = SubscribeRequest {
             ping: Some(SubscribeRequestPing { id: PING_ID }),
             ..Default::default()
         };
-        sink.send(request).await?;
-        self.refresh(sink).await
+        sink.send(request).await.map_err(Into::into)
     }
 
     /// Forwards confirmed DLP undelegations from successful transactions, including CPI.
@@ -237,7 +284,7 @@ impl Session {
     async fn transaction(&mut self, update: SubscribeUpdateTransaction) -> Result<()> {
         self.matcher.set_slot(update.slot);
         let transaction = update.transaction.ok_or(Error::Protocol("missing transaction"))?;
-        let accounts = transaction::undelegated_accounts(&transaction, self.authority)?;
+        let accounts = transaction::undelegated_accounts(&transaction, self.engine.authority())?;
         if !accounts.is_empty() {
             let event = Event::Undelegated { accounts, slot: update.slot };
             self.send(event).await;
@@ -245,8 +292,8 @@ impl Session {
         Ok(())
     }
 
-    /// Updates tracked accounts; only a rebuild sends a changed filter to Yellowstone.
-    async fn command(&mut self, command: Command) {
+    /// Updates desired tracking. Only the live subscription can confirm coverage.
+    fn command(&mut self, command: Command) -> Option<(Pubkey, u64)> {
         match command {
             Command::Track { sub, generation } => {
                 let entry = TrackedAccount {
@@ -255,12 +302,11 @@ impl Session {
                     tracked_at: Instant::now(),
                 };
                 self.desired.insert(sub.pubkey, entry);
-                if self.retained_filter.contains(sub.pubkey) {
-                    self.confirm([(sub.pubkey, generation)]).await;
-                }
+                Some((sub.pubkey, generation))
             }
             Command::Remove(pubkey) => {
                 self.desired.remove(&pubkey);
+                None
             }
         }
     }
@@ -289,64 +335,47 @@ impl Session {
         Ok((!remove.is_empty() || !added.is_empty()).then_some(added))
     }
 
-    /// Reports accounts included in a sent filter; this is not a server acknowledgement.
-    async fn confirm(&self, confirmations: impl IntoIterator<Item = (Pubkey, u64)>) {
-        for (pubkey, generation) in confirmations {
-            self.send(Event::Confirmed {
-                stream: self.id,
-                pubkey,
-                generation,
-            })
-            .await;
-        }
+    /// Reports an account included in a sent filter; this is not a server acknowledgement.
+    async fn confirm(&self, pubkey: Pubkey, generation: u64) {
+        self.send(Event::Confirmed {
+            stream: self.id,
+            pubkey,
+            generation,
+        })
+        .await;
     }
 
-    /// Builds a request for Clock, tracked accounts, DLP-owned accounts, accepted delegation
-    /// records, and successful DLP transactions used to detect undelegation.
+    /// Builds the live filters, including confirmed block metadata for the replay checkpoint.
     pub(super) fn request(&mut self, from_slot: Option<u64>) -> SubscribeRequest {
-        let mut request = SubscribeRequest {
-            commitment: Some(CommitmentLevel::Confirmed as i32),
-            from_slot,
-            ..Default::default()
-        };
-        // Keep mandatory Clock coverage independent of retained-account rebuilds.
         let clock = SubscribeRequestFilterAccounts {
             account: vec![clock::ID.to_string()],
             ..Default::default()
         };
-        request.accounts.insert(CLOCK_FILTER.into(), clock);
+        let dlp_id = delegation_program_api::id().to_string();
+        // Records are already DLP-owned. The matcher checks their authority before activation.
+        let dlp = SubscribeRequestFilterAccounts {
+            owner: vec![dlp_id.clone()],
+            nonempty_txn_signature: Some(true),
+            ..Default::default()
+        };
+        let releases = SubscribeRequestFilterTransactions {
+            vote: Some(false),
+            failed: Some(false),
+            account_include: vec![dlp_id],
+            ..Default::default()
+        };
+        let mut request = SubscribeRequest {
+            commitment: Some(CommitmentLevel::Confirmed as i32),
+            from_slot,
+            accounts: [(CLOCK_FILTER.into(), clock), (CANDIDATES_FILTER.into(), dlp)].into(),
+            blocks_meta: [(CHECKPOINT_FILTER.into(), Default::default())].into(),
+            transactions: [(RELEASES_FILTER.into(), releases)].into(),
+            ..Default::default()
+        };
         if !self.retained_filter.is_empty() {
             self.retained_filter
                 .insert_into_subscribe_request(&mut request, RETAINED_FILTER);
         }
-        let dlp = SubscribeRequestFilterAccounts {
-            owner: vec![delegation_program_api::id().to_string()],
-            nonempty_txn_signature: Some(true),
-            ..Default::default()
-        };
-        request.accounts.insert(CANDIDATES_FILTER.into(), dlp.clone());
-
-        let authority_offset =
-            AccountDiscriminator::SPACE + offset_of!(DelegationRecord, authority);
-        let discriminator = DelegationRecord::discriminator().to_bytes().to_vec();
-        for (label, authority) in
-            [(RECORDS_FILTER, self.authority), (CONFINED_FILTER, Pubkey::default())]
-        {
-            let filters = vec![
-                memcmp(0, discriminator.clone()),
-                memcmp(authority_offset as u64, authority.to_bytes().to_vec()),
-            ];
-            let records = SubscribeRequestFilterAccounts { filters, ..dlp.clone() };
-            request.accounts.insert(label.into(), records);
-        }
-
-        let releases = SubscribeRequestFilterTransactions {
-            vote: Some(false),
-            failed: Some(false),
-            account_include: vec![delegation_program_api::id().to_string()],
-            ..Default::default()
-        };
-        request.transactions.insert(RELEASES_FILTER.into(), releases);
         request
     }
 
@@ -412,27 +441,18 @@ impl Session {
 
 const RETAINED_FILTER: &str = "retained";
 const CLOCK_FILTER: &str = "clock";
-pub(super) const CANDIDATES_FILTER: &str = "candidates";
-pub(super) const RECORDS_FILTER: &str = "records";
-pub(super) const CONFINED_FILTER: &str = "confined";
+const CHECKPOINT_FILTER: &str = "checkpoint";
+const CANDIDATES_FILTER: &str = "candidates";
 const RELEASES_FILTER: &str = "releases";
 const PING_ID: i32 = 1;
 const MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
-fn memcmp(offset: u64, bytes: Vec<u8>) -> SubscribeRequestFilterAccountsFilter {
-    let memcmp = SubscribeRequestFilterAccountsFilterMemcmp {
-        offset,
-        data: Some(Data::Bytes(bytes)),
-    };
-    SubscribeRequestFilterAccountsFilter {
-        filter: Some(Filter::Memcmp(memcmp)),
-    }
-}
-
 /// Yellowstone transport request and connection budget.
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Delay before reconnecting after a recoverable transport failure.
-const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Revisit the checkpoint boundary because updates within a block can arrive out of order.
+const REPLAY_OVERLAP: u64 = 2;
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Transport interruptions are retried; invalid configuration and stream data are terminal.
 fn recoverable(error: &Error) -> bool {
