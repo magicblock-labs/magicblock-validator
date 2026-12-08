@@ -8,6 +8,7 @@
 //! details). They ensure API compatibility with standard tools by
 //! returning default or empty responses, rather than 'method not found' errors.
 
+use serde::Serialize;
 use solana_account_decoder::parse_token::UiTokenAmount;
 use solana_rpc_client_api::response::{
     RpcBlockCommitment, RpcContactInfo, RpcSnapshotSlotInfo, RpcSupply, RpcVoteAccountStatus,
@@ -90,17 +91,28 @@ impl RpcHandlers {
     /// Handles the `getEpochInfo` RPC request.
     /// Derives epoch progress from Engine's schedule at the latest completed slot.
     pub(crate) fn get_epoch_info(&self, request: &JsonRequest) -> HandlerResult {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct EpochInfo {
+            epoch: u64,
+            slot_index: u64,
+            slots_in_epoch: u64,
+            absolute_slot: u64,
+            block_height: u64,
+            transaction_count: u64,
+        }
+
         let slot = self.engine.blocks().latest().slot;
         let schedule = self.engine.epoch_schedule();
         let (epoch, slot_index) = schedule.get_epoch_and_slot_index(slot);
-        let info = json::json! {{
-            "epoch": epoch,
-            "slotIndex": slot_index,
-            "slotsInEpoch": schedule.get_slots_in_epoch(epoch),
-            "absoluteSlot": slot,
-            "blockHeight": slot,
-            "transactionCount": Some(0),
-        }};
+        let info = EpochInfo {
+            epoch,
+            slot_index,
+            slots_in_epoch: schedule.get_slots_in_epoch(epoch),
+            absolute_slot: slot,
+            block_height: slot,
+            transaction_count: 0,
+        };
         ResponsePayload::encode_no_context(&request.id, info)
     }
 

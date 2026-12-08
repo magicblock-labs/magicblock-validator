@@ -1,6 +1,6 @@
 //! Transaction decoding and conversion into Solana RPC metadata.
 
-use base64::{Engine as _, prelude::BASE64_STANDARD};
+use base64_turbo::STANDARD as BASE64_STANDARD;
 use nucleus::runtime::{FullTransaction, TransactionView};
 use solana_transaction_status::UiTransactionEncoding;
 use std::{borrow::Cow, sync::Arc};

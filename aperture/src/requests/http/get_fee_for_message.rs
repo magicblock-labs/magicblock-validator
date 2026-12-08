@@ -1,4 +1,4 @@
-use base64::{Engine, prelude::BASE64_STANDARD};
+use base64_turbo::STANDARD as BASE64_STANDARD;
 use solana_message::{
     SanitizedMessage, SanitizedVersionedMessage, SimpleAddressLoader, VersionedMessage,
 };

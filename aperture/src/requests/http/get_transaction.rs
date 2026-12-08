@@ -22,7 +22,7 @@ impl RpcHandlers {
         let Some(transaction) =
             self.engine.transactions().get(signature).await.map_err(RpcError::internal)?
         else {
-            return ResponsePayload::encode_no_context(&request.id, json::Value::Null);
+            return ResponsePayload::encode_no_context(&request.id, ());
         };
         let slot = transaction.execution.header.slot;
         let block_time = self

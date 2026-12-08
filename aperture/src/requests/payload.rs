@@ -94,6 +94,8 @@ impl<'id, T: Serialize> ResponsePayload<'id, T> {
 
 #[cfg(test)]
 mod tests {
+    use json::JsonValueTrait;
+
     use super::*;
 
     fn encode_error(id: Option<&Value>) -> Value {
@@ -106,7 +108,7 @@ mod tests {
     fn error_response_without_id_serializes_null() {
         let payload = encode_error(None);
         // The `id` member must be present and `null`, not omitted.
-        assert_eq!(payload.get("id"), Some(&Value::Null));
+        assert!(payload.get("id").is_some_and(JsonValueTrait::is_null));
         assert!(payload.get("error").is_some());
     }
 

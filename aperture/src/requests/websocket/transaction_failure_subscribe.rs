@@ -1,6 +1,6 @@
 //! Failure-only diagnostics for the operator monitor, without replay or delivery guarantees.
 
-use base64::{Engine as _, prelude::BASE64_STANDARD};
+use base64_turbo::STANDARD as BASE64_STANDARD;
 use nucleus::runtime::FullTransaction;
 use serde::Serialize;
 use solana_pubkey::Pubkey;

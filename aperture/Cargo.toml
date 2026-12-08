@@ -54,7 +54,7 @@ spl-token-2022 = { package = "spl-token-2022-interface", version = "3.1" }
 
 
 # misc
-base64 = { workspace = true }
+base64-turbo = { workspace = true }
 bs58 = { workspace = true }
 json = { workspace = true }
 keeper = { workspace = true }

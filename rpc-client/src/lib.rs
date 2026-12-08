@@ -14,7 +14,6 @@ use std::{
 };
 
 use futures_util::future::try_join_all;
-use json::json;
 use serde::de::DeserializeOwned;
 use signature_confirmer::{SignatureConfirmer, SignatureConfirmerConfig};
 use solana_account::Account;
@@ -30,7 +29,6 @@ use solana_rpc_client_api::{
     client_error::{Error as RpcClientError, ErrorKind as RpcClientErrorKind},
     config::{RpcAccountInfoConfig, RpcSendTransactionConfig, RpcTransactionConfig},
     request::{RpcError, RpcRequest},
-    response::{Response, RpcBlockhash},
 };
 use solana_signature::Signature;
 use solana_transaction_error::{TransactionError, TransactionResult};
@@ -370,8 +368,13 @@ impl MagicblockRpcClient {
             return Ok(blockhash);
         }
 
-        let (blockhash, context_slot, last_valid_block_height) =
-            self.fetch_latest_blockhash_with_context().await?;
+        let response = self
+            .client
+            .get_latest_blockhash_with_commitment_and_context(self.commitment())
+            .await
+            .map_err(|error| MagicBlockRpcClientError::GetLatestBlockhash(Box::new(error)))?;
+        let (blockhash, last_valid_block_height) = response.value;
+        let context_slot = response.context.slot;
         Self::cache_blockhash(
             &mut cached,
             CachedBlockhash {
@@ -386,30 +389,6 @@ impl MagicblockRpcClient {
         self.record_observed_slot(context_slot).await;
 
         Ok(blockhash)
-    }
-
-    async fn fetch_latest_blockhash_with_context(
-        &self,
-    ) -> MagicBlockRpcClientResult<(Hash, Slot, u64)> {
-        let resp: Response<RpcBlockhash> = self
-            .client
-            .send(RpcRequest::GetLatestBlockhash, json!([self.commitment()]))
-            .await
-            .map_err(|e| MagicBlockRpcClientError::GetLatestBlockhash(Box::new(e)))?;
-        let blockhash = resp.value.blockhash.parse().map_err(|_| {
-            MagicBlockRpcClientError::GetLatestBlockhash(Box::new(
-                RpcClientError::new_with_request(
-                    RpcClientErrorKind::RpcError(RpcError::ParseError("Hash".to_string())),
-                    RpcRequest::GetLatestBlockhash,
-                ),
-            ))
-        })?;
-
-        Ok((
-            blockhash,
-            resp.context.slot,
-            resp.value.last_valid_block_height,
-        ))
     }
 
     pub async fn get_slot(&self) -> MagicBlockRpcClientResult<Slot> {
@@ -872,7 +851,7 @@ impl MagicblockRpcClient {
             .client
             .send(
                 RpcRequest::GetTransaction,
-                json!([signature.to_string(), config]),
+                serde_json::json!([signature.to_string(), config]),
             )
             .await?)
     }
@@ -917,6 +896,7 @@ mod tests {
 
     use async_trait::async_trait;
     use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
     use solana_rpc_client::{
         rpc_client::RpcClientConfig,
         rpc_sender::{RpcSender, RpcTransportStats},
@@ -937,7 +917,7 @@ mod tests {
 
     #[async_trait]
     impl RpcSender for CountingRpc {
-        async fn send(&self, request: RpcRequest, _: json::Value) -> RpcResult<json::Value> {
+        async fn send(&self, request: RpcRequest, _: Value) -> RpcResult<Value> {
             if request == RpcRequest::IsBlockhashValid {
                 return Ok(json!({ "context": { "slot": 1 }, "value": true }));
             }
@@ -1071,7 +1051,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();
             let message = socket.next().await.unwrap().unwrap();
-            let request: json::Value = json::from_str(message.to_text().unwrap()).unwrap();
+            let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
             assert_eq!(request["method"], "signatureSubscribe");
             let subscribed = json!({"jsonrpc": "2.0", "id": request["id"], "result": 1});
             let notification = json!({
@@ -1095,7 +1075,7 @@ mod tests {
         assert_eq!(outcome.unwrap().into_signature(), Signature::default());
 
         let message = timeout(REBROADCAST_INTERVAL, socket.next()).await.unwrap().unwrap().unwrap();
-        let request: json::Value = json::from_str(message.to_text().unwrap()).unwrap();
+        let request: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
         assert_eq!(request["method"], "signatureUnsubscribe");
         tokio::time::pause();
         tokio::time::sleep(2 * REBROADCAST_INTERVAL).await;

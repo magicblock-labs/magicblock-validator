@@ -83,7 +83,7 @@ mod tests {
             json::json!({"offset": 1, "encoding": "base64", "bytes": "AQ=="}),
             json::json!({"offset": 1, "encoding": "bytes", "bytes": [1]}),
         ] {
-            let config: ProgramConfig = json::from_value(json::json!({
+            let config: ProgramConfig = json::from_value(&json::json!({
                 "filters": [{"memcmp": filter}]
             }))
             .expect("parse program filters");

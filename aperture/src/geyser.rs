@@ -11,7 +11,7 @@ use agave_geyser_plugin_interface::geyser_plugin_interface::{
 };
 use agave_transaction_view::transaction_version::TransactionVersion;
 use engine::Engine;
-use json::Value;
+use json::{JsonValueTrait, Value};
 use keeper::error::KeeperError;
 use ledger::schema::Block;
 use libloading::{Library, Symbol};
