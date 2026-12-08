@@ -459,7 +459,7 @@ mod tests {
             owner_program: Pubkey::default(),
             rent_reimbursement: Pubkey::new_unique(),
             settlement_lamports: 0,
-            state_buffer_commit_seq: None,
+            payload_generation: None,
             include_undelegation_request: false,
         }
     }
@@ -826,7 +826,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_large_v2_undelegation_reuses_full_state_buffer() {
+    async fn test_large_v2_undelegation_reuses_full_payload_buffer() {
         let pubkey = Pubkey::new_unique();
         let cluster = Pubkey::new_unique();
         let mut intent = create_test_intent_bundle(0, &[], &[pubkey]).inner;
@@ -858,16 +858,19 @@ mod tests {
         let [Task::Undelegate(task)] = follow_ups.as_slice() else {
             panic!("expected one undelegation task");
         };
-        assert_eq!(task.state_buffer_commit_seq, Some(41));
+        assert_eq!(task.payload_generation, Some(41));
         let validator = Pubkey::new_unique();
         let instruction = task.instruction(&validator).unwrap();
-        assert_eq!(instruction.accounts.len(), 9);
-        assert_eq!(instruction.accounts[8].pubkey, validator);
-        assert!(instruction.accounts[8].is_writable);
+        assert_eq!(instruction.accounts.len(), 8);
+        assert_eq!(
+            instruction.accounts[7].pubkey,
+            dpi::payload_buffer_pda(&validator, &pubkey)
+        );
+        assert!(!instruction.accounts[7].is_writable);
         assert_eq!(
             dpi::UndelegateArgs::decode(&instruction.data[1..])
                 .unwrap()
-                .state_buffer_commit_seq(),
+                .payload_generation(),
             Some(41)
         );
     }
