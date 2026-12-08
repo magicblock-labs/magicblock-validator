@@ -1,6 +1,6 @@
 use std::{ops::Range, str::FromStr};
 
-use base64::{Engine as _, prelude::BASE64_STANDARD};
+use base64_turbo::STANDARD as BASE64_STANDARD;
 use engine::feed::{AccountSelector, Interest, Memcmp, TransactionCandidates};
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;

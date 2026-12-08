@@ -90,6 +90,7 @@ assert_matches = "1.5.0"
 async-stream = "0.3.6"
 async-trait = "0.1.92"
 base64 = "0.23.1"
+base64-turbo = "0.6.2"
 bincode = "1.3.3"
 borsh = { version = "1.8.1", features = ["derive", "unstable__schema"] }
 bytes = "1.12.0"
@@ -109,7 +110,7 @@ hydra-api = "0.2.2"
 hyper = "1.11.1"
 hyper-util = "0.1.20"
 isocountry = "0.3.2"
-json = { package = "serde_json", version = "1.0.151" }
+json = { package = "sonic-rs", version = "0.5.12" }
 lazy_static = "1.5.0"
 lru = "0.18.4"
 mimalloc = "0.1.52"

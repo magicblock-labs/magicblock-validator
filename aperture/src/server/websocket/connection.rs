@@ -83,7 +83,7 @@ impl ConnectionHandler {
         let cancelled = cancel.cancelled();
         reader.set_auto_pong(false);
         let mut last_activity = Instant::now();
-        let mut last_request = Value::Null;
+        let mut last_request = Value::default();
         let mut replies = 0_u64;
         let next_ping = time::sleep_until(Instant::now() + PING_PERIOD);
         tokio::pin!(cancelled, next_ping);

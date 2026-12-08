@@ -1,4 +1,4 @@
-use json::Value;
+use json::{JsonValueTrait, Value};
 use serde::Deserialize;
 
 use crate::{RpcResult, error::RpcError};

@@ -54,7 +54,7 @@ spl-token-2022 = { workspace = true }
 
 
 # misc
-base64 = { workspace = true }
+base64-turbo = { workspace = true }
 bs58 = { workspace = true }
 json = { workspace = true }
 keeper = { workspace = true }

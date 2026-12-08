@@ -1,4 +1,5 @@
 use chainsync::{AccountProperty, ChainSyncAccount, Result as ChainSyncResult};
+use serde::Serialize;
 use solana_account::{AccountMode, AccountSharedData, ReadableAccount};
 use solana_account_decoder::UiAccountEncoding;
 use solana_pubkey::Pubkey;
@@ -79,18 +80,20 @@ impl RpcHandlers {
         request: &JsonRequest,
         fetches: &mut u64,
     ) -> HandlerResult {
-        let pubkey = request.required::<Base58<Pubkey>>(0)?.0;
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct DelegationStatus {
+            is_delegated: bool,
+        }
 
-        let account = self
+        let pubkey = request.required::<Base58<Pubkey>>(0)?.0;
+        let is_delegated = self
             .read_account(&pubkey, fetches, |account| {
                 account.is(AccountMode::Delegated)
             })
-            .await;
-
-        let is_delegated = account.unwrap_or(false);
-
-        let payload = json::json!({ "isDelegated": is_delegated });
-
+            .await
+            .unwrap_or_default();
+        let payload = DelegationStatus { is_delegated };
         ResponsePayload::encode_no_context(&request.id, payload)
     }
 

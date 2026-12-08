@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -119,9 +119,11 @@ impl Sample {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        let data = json::to_vec(self)
+            .with_context(|| format!("encoding slot state {}", path.display()))?;
         let mut temp = NamedTempFile::new_in(directory)
             .with_context(|| format!("creating temporary slot state in {}", directory.display()))?;
-        json::to_writer(temp.as_file_mut(), self)
+        temp.write_all(&data)
             .with_context(|| format!("writing slot state {}", path.display()))?;
         temp.persist(path)
             .with_context(|| format!("replacing slot state {}", path.display()))?;
