@@ -53,11 +53,11 @@ impl PubsubClientConfig {
 pub enum SubscriptionSource {
     Account,
     Program,
-    /// Provider-initiated replay or catch-up. Used for subscription results
-    /// consumed by a failed fetch and for targeted RPC refreshes of accounts
-    /// whose pubsub stream may have missed an update during reconnect.
-    /// Must be processed regardless of the account's watch state.
+    /// A subscription result consumed by a failed fetch. Must be processed
+    /// regardless of the account's watch state.
     Replay,
+    /// RPC catch-up for a specific registration of an undelegation watch.
+    UndelegationRefresh(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -66,9 +66,8 @@ pub struct SubscriptionUpdate {
     pub pubkey: Pubkey,
     /// The remote slot at which the update occurred
     pub slot: Slot,
-    /// The updated account.
-    /// It is `None` if the [UiAccount] of an [RpcResponse] could not be decoded
-    pub account: Option<Account>,
+    /// The decoded account image.
+    pub account: Account,
     /// The upstream subscription stream that produced this update.
     pub source: SubscriptionSource,
 }
@@ -78,14 +77,13 @@ impl SubscriptionUpdate {
         pubkey: Pubkey,
         rpc_response: RpcResponse<UiAccount>,
         source: SubscriptionSource,
-    ) -> Self {
-        let account: Option<Account> = rpc_response.value.to_account();
-        Self {
+    ) -> Option<Self> {
+        Some(Self {
             pubkey,
             slot: rpc_response.context.slot,
-            account,
+            account: rpc_response.value.to_account()?,
             source,
-        }
+        })
     }
 }
 

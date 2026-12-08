@@ -372,11 +372,15 @@ pub(crate) async fn evict_uncovered_subscriptions<PubsubClient: ChainPubsubClien
         }
 
         if let Some(ownership) = subscription_ownership
-            && ownership.lock().await.get(&pubkey).is_some_and(|own| {
-                own.contains(SubscriptionReason::UndelegationTracking)
-                    || detected_at.is_some_and(|gap| {
-                        own.recovered_at.is_some_and(|recovered| recovered >= gap)
-                    })
+            && ownership.lock().await.get_mut(&pubkey).is_some_and(|own| {
+                if own.contains(SubscriptionReason::UndelegationTracking) {
+                    // An RPC read already in flight cannot establish freshness
+                    // across a transport gap. Keep the watch and poll again.
+                    own.renew_undelegation_watch();
+                    return true;
+                }
+                detected_at
+                    .is_some_and(|gap| own.recovered_at.is_some_and(|recovered| recovered >= gap))
             })
         {
             trace!(pubkey = %pubkey, "Keeping undelegation recovery watch");
