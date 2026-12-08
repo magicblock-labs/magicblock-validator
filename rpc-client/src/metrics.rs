@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 
 struct Metrics {
-    ws_subscribe: IntCounter,
+    ws_subscription_attempts: IntCounter,
     ws_notification: IntCounter,
     ws_fallback: IntCounter,
     status_batch: IntCounter,
@@ -15,46 +15,46 @@ struct Metrics {
 
 fn metrics() -> &'static Metrics {
     METRICS.get_or_init(|| Metrics {
-        ws_subscribe: counter(
+        ws_subscription_attempts: counter(
             Opts::new(
                 "rpc_client_signature_ws_subscription_attempts_total",
-                "Signature WebSocket subscription attempts",
+                "Attempts to open a WebSocket signature subscription on an available client.",
             ),
             0,
         ),
         ws_notification: counter(
             Opts::new(
                 "rpc_client_signature_ws_notifications_total",
-                "Signature WebSocket notifications",
+                "Terminal signature status notifications received over WebSocket.",
             ),
             0,
         ),
         ws_fallback: counter(
             Opts::new(
                 "rpc_client_signature_http_fallbacks_total",
-                "Signature confirmation fallbacks to HTTP",
+                "Fallback calls into the batched HTTP status path from WebSocket confirmation.",
             ),
             0,
         ),
         status_batch: counter(
             Opts::new(
                 "rpc_client_signature_status_batches_total",
-                "Signature status HTTP batches",
+                "HTTP signature status batch attempts, including failures.",
             ),
             0,
         ),
         status_signatures: counter(
             Opts::new(
                 "rpc_client_signature_status_entries_total",
-                "Signatures queried in HTTP status batches",
+                "Signature entries requested in HTTP status batch attempts.",
             ),
             0,
         ),
     })
 }
 
-pub(crate) fn subscribe() {
-    metrics().ws_subscribe.inc();
+pub(crate) fn subscription_attempt() {
+    metrics().ws_subscription_attempts.inc();
 }
 pub(crate) fn notification() {
     metrics().ws_notification.inc();

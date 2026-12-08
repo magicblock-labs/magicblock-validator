@@ -36,7 +36,7 @@ use yellowstone_grpc_proto::{
 };
 
 use super::{Error, Event, Result, StreamConfig, matcher::Matcher, transaction};
-use crate::metrics::{self, Transport};
+use crate::metrics::{self, ActiveSession, Transport};
 use crate::{AccountSubscription, delegation};
 
 /// Account-subscription changes processed by one Yellowstone stream.
@@ -171,6 +171,8 @@ impl Session {
         let from_slot = self.engine.accounts().chain_slot().checked_sub(2).filter(|slot| *slot > 0);
         let request = self.request(from_slot);
         let (mut sink, mut stream) = client.subscribe_with_request(Some(request)).await?;
+        // Yellowstone can reconnect without ending this outer subscription.
+        let _active = ActiveSession::start(Transport::Grpc);
         // Report only tracked accounts included in the initial filter, not those still waiting.
         for (&pubkey, entry) in &self.desired {
             if self.retained_filter.contains(pubkey) {

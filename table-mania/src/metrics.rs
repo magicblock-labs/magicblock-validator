@@ -15,14 +15,14 @@ fn metrics() -> &'static Metrics {
         fetches: counter(
             Opts::new(
                 "lookup_table_readiness_fetch_attempts_total",
-                "Remote lookup-table readiness fetch attempts",
+                "RPC batch attempts to fetch lookup table accounts at finalized commitment for readiness checks.",
             ),
             0,
         ),
         closure_checks: counter(
             Opts::new(
                 "lookup_table_closure_checks_total",
-                "Remote lookup-table closure checks",
+                "RPC account lookups attempting to verify lookup table closure.",
             ),
             0,
         ),

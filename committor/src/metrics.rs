@@ -34,46 +34,49 @@ fn metrics() -> &'static Metrics {
         scheduled: counter(
             Opts::new(
                 "committor_scheduled_intents_total",
-                "Live intents submitted for execution",
+                "Live intents accepted from the outbox before queue admission.",
             ),
             0,
         ),
         backlog: gauge(
             Opts::new(
                 "committor_backlog_intents",
-                "Intents queued in the account-backed backlog",
+                "Intents queued in the account-backed backlog.",
             ),
             0,
         ),
         inflight: gauge(
             Opts::new(
                 "committor_inflight_intents",
-                "Running intent tasks including retries",
+                "In-flight intent executions, including retry waits.",
             ),
             0,
         ),
         poisoned: gauge(
             Opts::new(
                 "committor_poisoned_keys",
-                "Keys poisoned in the intent scheduler",
+                "Keys currently poisoned in the intent scheduler.",
             ),
             0,
         ),
         voided: counter(
             Opts::new(
                 "committor_voided_intents_total",
-                "Intents voided by a poisoning cascade",
+                "Intents voided by a poisoning cascade.",
             ),
             0,
         ),
         failures: counter_vec(
-            Opts::new("committor_failed_intents_total", "Terminal intent failures"),
+            Opts::new(
+                "committor_failed_intents_total",
+                "Terminal intent execution failures by error class.",
+            ),
             &["error"],
         ),
         execution: histogram_vec(
             HistogramOpts::new(
                 "committor_intent_execution_duration_seconds",
-                "Intent execution duration including retries in seconds",
+                "Intent execution duration in seconds, including retries, by outcome.",
             )
             .buckets(DURATION_BUCKETS.to_vec()),
             &["outcome"],
@@ -81,7 +84,7 @@ fn metrics() -> &'static Metrics {
         task_preparation: histogram_vec(
             HistogramOpts::new(
                 "committor_task_preparation_duration_seconds",
-                "Task preparation duration in seconds",
+                "Task preparation duration in seconds by task type.",
             )
             .buckets(DURATION_BUCKETS.to_vec()),
             &["task"],
@@ -89,28 +92,28 @@ fn metrics() -> &'static Metrics {
         alt_preparation: histogram(
             HistogramOpts::new(
                 "committor_lookup_table_preparation_duration_seconds",
-                "Lookup-table preparation duration in seconds",
+                "Lookup-table preparation duration in seconds.",
             )
             .buckets(DURATION_BUCKETS.to_vec()),
         ),
         alt_count: histogram(
             HistogramOpts::new(
                 "committor_transaction_lookup_tables",
-                "Lookup tables per prepared transaction when present",
+                "Lookup tables prepared for a transaction, including zero for transactions without tables.",
             )
             .buckets(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0]),
         ),
         account_fetches: counter(
             Opts::new(
                 "committor_account_fetch_attempts_total",
-                "Task account RPC fetch attempts",
+                "RPC batch attempts to fetch accounts needed by a task.",
             ),
             0,
         ),
         history: histogram(
             HistogramOpts::new(
                 "committor_signature_history_query_duration_seconds",
-                "Recovery signature-history query duration in seconds",
+                "Recovery signature-history query duration in seconds.",
             )
             .buckets(DURATION_BUCKETS.to_vec()),
         ),
@@ -185,10 +188,10 @@ pub(crate) fn compute_units(units: u64) {
             gauge(
                 Opts::new(
                     "committor_intent_cu_usage",
-                    "Compute units used by the last observed intent",
+                    "Compute units summed across transactions of the last intent with complete compute usage data.",
                 ),
                 0,
             )
         })
-        .set(i64::try_from(units).unwrap_or(i64::MAX));
+        .set(gauge_value(units));
 }
