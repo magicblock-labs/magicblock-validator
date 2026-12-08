@@ -33,7 +33,7 @@ impl<'a> Operations<'a> {
         let slot = image.slot();
         let accessor = self.sync.engine.account(pubkey).await?;
         // An older or duplicate observation must not retire current coverage.
-        if accessor.skipped(image.mode(), slot).is_some() {
+        if delegation::activation_superseded(&accessor, image.mode(), slot) {
             return Ok(());
         }
         self.retire_tracking(pubkey).await?;
@@ -88,7 +88,8 @@ impl<'a> Operations<'a> {
         let mut base_layout_keys = Vec::new();
         for ata in ata::candidate_addresses(&backing.owner, &backing.mint) {
             let accessor = self.sync.engine.account(ata).await?;
-            let superseded = accessor.skipped(AccountMode::Delegated, slot).is_some();
+            let superseded =
+                delegation::activation_superseded(&accessor, AccountMode::Delegated, slot);
             let Some(base) = self
                 .read_account(ata, |account| match account.mode() {
                     // Magic ATA balances and approvals are merged separately at takeover.
