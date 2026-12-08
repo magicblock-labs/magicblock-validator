@@ -1,4 +1,4 @@
-use std::iter;
+use std::{iter, mem};
 
 use engine::{AccountAccessor, Engine, EngineError, PostFinalize};
 use errors::{ClonerError, ClonerResult};
@@ -150,18 +150,27 @@ impl CloneSourceSlots {
     }
 }
 
-/// Claims a remote image, protecting Magic state except validated ATA projections.
+/// Claims a remote image without reactivating a delegation already in handoff
+/// or replacing Magic state except through a validated ATA projection.
 /// The lease serializes maintenance, not ordinary transaction execution.
-pub(crate) async fn claim_materialization(
-    engine: &Engine,
-    pubkey: Pubkey,
-    ata_projection: bool,
-) -> ClonerResult<Option<AccountAccessor<'_>>> {
+pub(crate) async fn claim_materialization<'a>(
+    engine: &'a Engine,
+    request: &AccountCloneRequest,
+) -> ClonerResult<Option<AccountAccessor<'a>>> {
+    let pubkey = request.pubkey;
     let accessor = engine.account(pubkey).await?;
-    if !matches!(accessor.observed(), Some((AccountMode::Magic, _))) {
+    let observed = accessor.observed();
+    let incoming = request.account.read();
+    if let Some((AccountMode::Undelegating, delegation_slot)) = observed
+        && incoming.is(AccountMode::Delegated)
+        && incoming.slot() <= delegation_slot
+    {
+        return Ok(None);
+    }
+    if !matches!(observed, Some((AccountMode::Magic, _))) {
         return Ok(Some(accessor));
     }
-    if !ata_projection {
+    if !request.is_ata_projection() {
         return Ok(None);
     }
     let is_magic_ata = engine
@@ -202,11 +211,11 @@ fn undelegation_action(engine: &Engine, pubkey: Pubkey) -> Instruction {
 pub(crate) async fn clone_account<'a>(
     engine: &'a Engine,
     mut accessor: AccountAccessor<'a>,
-    request: AccountCloneRequest,
-    retry_lifecycle_conflicts: bool,
+    mut request: AccountCloneRequest,
+    retry_conflicts: bool,
 ) -> ClonerResult<()> {
     let ata_projection = request.is_ata_projection();
-    let mut actions = match request.post_delegation_mode {
+    let mut actions = match mem::take(&mut request.post_delegation_mode) {
         ClonePostDelegationMode::None => None,
         ClonePostDelegationMode::ExecuteActions(actions) => Some(actions.into_post_finalize()),
         ClonePostDelegationMode::RescueUndelegate(source_program) => Some(PostFinalize {
@@ -214,14 +223,13 @@ pub(crate) async fn clone_account<'a>(
             actions: vec![undelegation_action(engine, request.pubkey)],
         }),
     };
-    let account = request.account;
-    let incoming = account.read();
+    let incoming = request.account.read();
     let empty_placeholder = incoming.is(AccountMode::Missing) && actions.is_none();
     const LIFECYCLE_CONFLICT: TransactionError =
         TransactionError::InstructionError(1, InstructionError::InvalidArgument);
-    // A caller holding a subscription lock must release it before retrying a
-    // lease: cache eviction and pending fetches also need both resources.
-    let mut retries = if retry_lifecycle_conflicts { 3 } else { 0 };
+    // A pending fetch can hold the Engine lease while waiting for the
+    // subscription lock. Watched clones leave a conflict to a future refresh.
+    let mut retries = if retry_conflicts { 3 } else { 0 };
     loop {
         // Recheck each lease: completing undelegation must advance the current
         // delegation stamp, which Delegated -> Undelegating preserves.
@@ -235,11 +243,15 @@ pub(crate) async fn clone_account<'a>(
                 return Ok(());
             }
         }
+        let post_finalize = actions.take();
         let result =
             if ata_projection && accessor.skipped(incoming.mode(), incoming.slot()).is_none() {
-                ata::materialize(engine, accessor, account.clone(), actions).await
+                ata::materialize(engine, accessor, &request, post_finalize, retries).await
             } else {
-                accessor.materialize(account.clone(), actions).await.map_err(Into::into)
+                accessor
+                    .materialize(request.account.clone(), post_finalize)
+                    .await
+                    .map_err(Into::into)
             };
         let error = match result {
             Ok(()) => return Ok(()),
@@ -257,12 +269,11 @@ pub(crate) async fn clone_account<'a>(
         }
         // A queued creation can reject the placeholder, then close before recovery.
         // Preserve a live Magic image; otherwise reconcile using a fresh lease.
-        let Some(fresh) = claim_materialization(engine, request.pubkey, false).await? else {
+        let Some(fresh) = claim_materialization(engine, &request).await? else {
             return Ok(());
         };
         retries -= 1;
         accessor = fresh;
-        actions = None;
     }
 }
 
@@ -369,7 +380,14 @@ mod tests {
         let engine = TestEngine::new().await;
         for close_before_recovery in [false, true] {
             let pubkey = Pubkey::new_unique();
-            let accessor = claim_materialization(&engine, pubkey, false).await.unwrap().unwrap();
+            let request = AccountCloneRequest {
+                pubkey,
+                account: AccountBuilder::default().slot(11),
+                post_delegation_mode: ClonePostDelegationMode::None,
+                delegated_to_other: None,
+                source_slots: None,
+            };
+            let accessor = claim_materialization(&engine, &request).await.unwrap().unwrap();
             assert_eq!(accessor.observed(), None);
 
             let account = AccountBuilder::default()
@@ -382,13 +400,6 @@ mod tests {
             let created = engine.get_account(pubkey).unwrap();
 
             let mut failures = engine.transactions().subscribe_failures().await;
-            let request = AccountCloneRequest {
-                pubkey,
-                account: AccountBuilder::default().slot(11),
-                post_delegation_mode: ClonePostDelegationMode::None,
-                delegated_to_other: None,
-                source_slots: None,
-            };
             let clone = clone_account(&engine, accessor, request, true);
             tokio::pin!(clone);
             // Submit once, then keep recovery suspended until the local close.
