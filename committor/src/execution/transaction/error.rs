@@ -151,30 +151,32 @@ impl TransactionExecutionError {
                         signature,
                     )),
                     (Task::ResizeDelegatedAccount(_), err) => Err(tx_err_helper(err)),
-                    (Task::Commit(_), instruction_err) => match instruction_err {
-                        InstructionError::Custom(NONCE_OUT_OF_ORDER) => {
-                            Ok(TransactionExecutionError::CommitIDError(
-                                tx_err_helper(InstructionError::Custom(NONCE_OUT_OF_ORDER)),
+                    (Task::Commit(_) | Task::CommitMany(_), instruction_err) => {
+                        match instruction_err {
+                            InstructionError::Custom(NONCE_OUT_OF_ORDER) => {
+                                Ok(TransactionExecutionError::CommitIDError(
+                                    tx_err_helper(InstructionError::Custom(NONCE_OUT_OF_ORDER)),
+                                    signature,
+                                ))
+                            }
+                            instruction_err @ (InstructionError::Custom(
+                                COMMIT_STATE_INVALID_ACCOUNT_OWNER,
+                            )
+                            | InstructionError::Custom(
+                                COMMIT_STATE_ALREADY_INITIALIZED,
+                            )
+                            | InstructionError::Custom(
+                                COMMIT_RECORD_INVALID_ACCOUNT_OWNER,
+                            )
+                            | InstructionError::Custom(
+                                COMMIT_RECORD_ALREADY_INITIALIZED,
+                            )) => Ok(TransactionExecutionError::UnfinalizedAccountError(
+                                tx_err_helper(instruction_err),
                                 signature,
-                            ))
+                            )),
+                            err => Err(tx_err_helper(err)),
                         }
-                        instruction_err @ (InstructionError::Custom(
-                            COMMIT_STATE_INVALID_ACCOUNT_OWNER,
-                        )
-                        | InstructionError::Custom(
-                            COMMIT_STATE_ALREADY_INITIALIZED,
-                        )
-                        | InstructionError::Custom(
-                            COMMIT_RECORD_INVALID_ACCOUNT_OWNER,
-                        )
-                        | InstructionError::Custom(
-                            COMMIT_RECORD_ALREADY_INITIALIZED,
-                        )) => Ok(TransactionExecutionError::UnfinalizedAccountError(
-                            tx_err_helper(instruction_err),
-                            signature,
-                        )),
-                        err => Err(tx_err_helper(err)),
-                    },
+                    }
                     (Task::BaseAction(_), instruction_err) => {
                         Ok(TransactionExecutionError::ActionsError(
                             tx_err_helper(instruction_err),
