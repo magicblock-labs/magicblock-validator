@@ -48,6 +48,7 @@ pub(in crate::execution) struct TransactionExecutor<'a> {
     follow_up: Option<TransactionStrategy>,
     pending_transaction: Option<PendingTransaction>,
     current_attempt: u8,
+    final_attempt_error: Option<TransactionExecutionError>,
 }
 
 impl<'a> TransactionExecutor<'a> {
@@ -68,6 +69,7 @@ impl<'a> TransactionExecutor<'a> {
             follow_up,
             pending_transaction: None,
             current_attempt: 0,
+            final_attempt_error: None,
         }
     }
 
@@ -126,6 +128,9 @@ impl<'a> TransactionExecutor<'a> {
 
             match result {
                 Ok(signature) => {
+                    if let Some(err) = self.final_attempt_error.take() {
+                        self.report.add_patched_error(err);
+                    }
                     if let Some(follow_up) = self.follow_up.take() {
                         self.current = follow_up;
                         self.report.progress = ExecutionProgress {
@@ -205,6 +210,13 @@ impl<'a> TransactionExecutor<'a> {
                 return Ok(Ok(commit_signature));
             }
 
+            if self.current_attempt >= TRANSACTION_LOOP_CEILING {
+                error!("Transaction attempt limit reached");
+                let err = self.final_attempt_error.take().ok_or(
+                    IntentExecutorError::TransactionAttemptLimitReached(self.current_attempt),
+                )?;
+                return Ok(Err(err));
+            }
             self.current_attempt += 1;
 
             // Keep this attempt's resources outside the cancellable preparation future.
@@ -267,11 +279,10 @@ impl<'a> TransactionExecutor<'a> {
             if flow.is_break() {
                 return Ok(Err(execution_err));
             }
-            ctx.intent_client.invalidate_cached_blockhash().await;
-
             if let Some(commit_signature) = confirmed_commit
                 && self.current.tasks.is_empty()
             {
+                ctx.intent_client.invalidate_cached_blockhash().await;
                 // Failed actions can leave no work after a confirmed commit.
                 // Keep undelegation failures visible even when patching removes all tasks.
                 if matches!(execution_err, TransactionExecutionError::ActionsError(..)) {
@@ -282,11 +293,11 @@ impl<'a> TransactionExecutor<'a> {
             }
 
             if self.current_attempt >= TRANSACTION_LOOP_CEILING {
-                error!("CRITICAL! Recursion ceiling reached");
-                return Ok(Err(execution_err));
+                self.final_attempt_error = Some(execution_err);
             } else {
                 self.report.add_patched_error(execution_err);
             }
+            ctx.intent_client.invalidate_cached_blockhash().await;
         }
     }
 
