@@ -118,9 +118,7 @@ impl TaskStrategist {
     ) -> TaskStrategistResult<TransactionPlan> {
         const MAX_UNITED_TASKS_LEN: usize = 22;
         // Combined commits need no empty follow-up transaction.
-        if follow_up_tasks.is_empty()
-            && commit_tasks.iter().any(|task| matches!(task, Task::Commit(_)))
-        {
+        if follow_up_tasks.is_empty() && commit_tasks.iter().any(Task::is_commit) {
             return Self::build_strategy(commit_tasks, authority, uniqueness_nonce).map(Into::into);
         }
 
@@ -388,6 +386,7 @@ mod tests {
             account_state::DelegationVersion,
             tasks::{
                 BaseActionTask, BaseActionTaskV1, UndelegateTask,
+                buffer_task::BufferPreparation,
                 commit_delivery::CommitDelivery,
                 commit_task::CommitTask,
                 utils::{COMMIT_STATE_SIZE_THRESHOLD, create_commit_task},
@@ -873,6 +872,68 @@ mod tests {
                 .payload_generation(),
             Some(41)
         );
+    }
+
+    #[tokio::test]
+    async fn test_multiple_v2_commits_use_commit_many() {
+        let pubkeys = [Pubkey::new_unique(), Pubkey::new_unique()];
+        let cluster = Pubkey::new_unique();
+        let mut intent = create_test_intent_bundle(0, &pubkeys, &[]).inner;
+        for (index, account) in intent
+            .intent_bundle
+            .commit
+            .as_mut()
+            .unwrap()
+            .get_committed_accounts_mut()
+            .iter_mut()
+            .enumerate()
+        {
+            account.commit_id = index as u64 + 1;
+            account.account.data = vec![index as u8 + 1; 128];
+        }
+        let provider = Arc::new(MockInfoProvider {
+            delegation_versions: pubkeys
+                .into_iter()
+                .map(|pubkey| (pubkey, DelegationVersion::V2 { cluster }))
+                .collect(),
+            base_accounts: pubkeys
+                .into_iter()
+                .map(|pubkey| {
+                    (
+                        pubkey,
+                        Some(Account {
+                            data: vec![0; 128],
+                            ..Account::default()
+                        }),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        });
+
+        let mut tasks = TaskBuilder::commit_tasks(&provider, &intent).await.unwrap();
+        let [Task::CommitMany(task)] = tasks.as_mut_slice() else {
+            panic!("multiple compatible v2 commits must use CommitMany");
+        };
+        assert_eq!(task.commits.len(), 2);
+        let validator = Pubkey::new_unique();
+        assert!(
+            task.instruction(&validator)
+                .unwrap()
+                .data
+                .starts_with(&dpi::Instruction::CommitManyInline.to_vec())
+        );
+
+        assert!(task.try_use_buffer());
+        assert!(
+            task.instruction(&validator)
+                .unwrap()
+                .data
+                .starts_with(&dpi::Instruction::CommitManyStaged.to_vec())
+        );
+        let preparation = BufferPreparation::from_commit_many(task, &validator).unwrap().unwrap();
+        assert_eq!(preparation.pubkey.to_bytes(), task.buffer_id());
+        assert!(!preparation.buffer_data.is_empty());
     }
 
     #[tokio::test]

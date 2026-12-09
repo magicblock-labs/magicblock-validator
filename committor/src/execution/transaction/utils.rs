@@ -34,13 +34,17 @@ use crate::{
 const PENDING_SIGNATURE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(in crate::execution) fn recovery_commit_nonces(tasks: &[Task]) -> Vec<(Pubkey, u64)> {
-    tasks
-        .iter()
-        .filter_map(|task| match task {
-            Task::Commit(task) => Some((task.committed_account.pubkey, task.commit_id)),
-            _ => None,
-        })
-        .collect()
+    let mut nonces = Vec::new();
+    for task in tasks {
+        match task {
+            Task::Commit(task) => nonces.push((task.committed_account.pubkey, task.commit_id)),
+            Task::CommitMany(task) => nonces.extend(
+                task.commits.iter().map(|task| (task.committed_account.pubkey, task.commit_id)),
+            ),
+            _ => {}
+        }
+    }
+    nonces
 }
 
 pub(crate) async fn prepare_transaction<T: TransactionPreparator + ?Sized>(
@@ -189,6 +193,7 @@ pub(in crate::execution) async fn resolve_pending_signature(
 pub(in crate::execution) fn requires_uniqueness_nonce(commit_tasks: &[Task]) -> bool {
     commit_tasks.iter().any(|task| match task {
         Task::Commit(task) => task.commit_id <= 1,
+        Task::CommitMany(task) => task.commits.iter().any(|task| task.commit_id <= 1),
         _ => false,
     })
 }
@@ -199,7 +204,7 @@ pub(in crate::execution) fn split_for_follow_up(
     strategy: TransactionStrategy,
 ) -> (TransactionStrategy, TransactionStrategy) {
     // Keep tasks through the last commit together; the remaining tasks form the follow-up.
-    let last_commit_ind = strategy.tasks.iter().rposition(|el| matches!(el, Task::Commit(_)));
+    let last_commit_ind = strategy.tasks.iter().rposition(Task::is_commit);
     let (mut commit_tasks, mut follow_up_tasks) = (vec![], vec![]);
     for (i, el) in strategy.tasks.into_iter().enumerate() {
         if Some(i) <= last_commit_ind {

@@ -12,6 +12,7 @@ use crate::shared::{
     tasks::{
         Task, UndelegateTask, checked_v2_commit_seq,
         commit_delivery::CommitDelivery,
+        commit_many_task::CommitManyTask,
         utils::{create_action_tasks, create_commit_task},
     },
 };
@@ -247,7 +248,7 @@ fn build_commit_tasks(
     base_accounts: &mut HashMap<Pubkey, Account>,
     delegation_info: &HashMap<Pubkey, DelegationInfo>,
 ) -> TaskBuilderResult<Vec<Task>> {
-    let mut tasks = Vec::new();
+    let mut per_account = Vec::new();
     for account in commit_type.get_committed_accounts() {
         let nonce = account.commit_id;
         let base = base_accounts.remove(&account.pubkey);
@@ -262,10 +263,49 @@ fn build_commit_tasks(
             // the owner callback source, so a diff buffer is not sufficient.
             task.delivery = CommitDelivery::StateInBuffer;
         }
-        tasks.extend(task.resize_tasks()?);
-        tasks.push(task.into());
+        per_account.push((task.resize_tasks()?, task));
     }
-    Ok(tasks)
+
+    let commits = per_account.iter().map(|(_, commit)| commit).collect::<Vec<_>>();
+    let cluster = commits.first().and_then(|commit| match commit.version {
+        DelegationVersion::V2 { cluster } => Some(cluster),
+        DelegationVersion::Legacy => None,
+    });
+    let can_batch = commits.len() > 1
+        && cluster.is_some()
+        && commits.iter().all(|commit| {
+            matches!(
+                commit.version,
+                DelegationVersion::V2 { cluster: value }
+                    if Some(value) == cluster
+            )
+        })
+        // Large undelegation needs one full-state buffer per account for the
+        // owner callback, so it cannot use the shared CommitMany buffer.
+        && !commits.iter().any(|commit| commit.is_buffer());
+
+    if can_batch {
+        let Some(cluster) = cluster else {
+            return Err(wheels::DataLayoutError::InvalidDataLength.into());
+        };
+        let mut tasks = per_account
+            .iter_mut()
+            .flat_map(|(resize_tasks, _)| std::mem::take(resize_tasks))
+            .collect::<Vec<_>>();
+        tasks.push(
+            CommitManyTask::new(
+                cluster,
+                per_account.into_iter().map(|(_, commit)| commit).collect(),
+            )?
+            .into(),
+        );
+        return Ok(tasks);
+    }
+
+    Ok(per_account
+        .into_iter()
+        .flat_map(|(resize_tasks, commit)| resize_tasks.into_iter().chain([Task::Commit(commit)]))
+        .collect())
 }
 
 fn delegation_info_for_pubkey(

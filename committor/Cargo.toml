@@ -42,6 +42,7 @@ solana-pubkey = { workspace = true }
 solana-rpc-client = { workspace = true }
 solana-rpc-client-api = { workspace = true }
 solana-signature = { workspace = true }
+solana-sha256-hasher = { workspace = true }
 solana-signer = { workspace = true }
 solana-sdk-ids = { workspace = true }
 solana-transaction = { workspace = true, features = ["wincode"] }
