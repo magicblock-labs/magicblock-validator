@@ -110,7 +110,7 @@ pub struct UndelegateTask {
     pub owner_program: Pubkey,
     pub rent_reimbursement: Pubkey,
     pub settlement_lamports: u64,
-    pub state_buffer_commit_seq: Option<u32>,
+    pub payload_generation: Option<u64>,
     pub include_undelegation_request: bool,
 }
 
@@ -123,12 +123,12 @@ impl UndelegateTask {
                 self.owner_program,
                 cluster,
                 self.rent_reimbursement,
-                // V2 StateBuffers are written with the validator as both payer
-                // and authority.
-                self.state_buffer_commit_seq.map(|_| *validator),
+                self.payload_generation.map(|_| {
+                    dpi::payload_buffer_pda(validator, &self.delegated_account.to_bytes())
+                }),
                 dpi::UndelegateArgs {
                     settlement_lamports: self.settlement_lamports,
-                    state_buffer_commit_seq: self.state_buffer_commit_seq,
+                    payload_generation: self.payload_generation,
                 },
             );
         }
@@ -395,7 +395,7 @@ mod tests {
             owner_program: Pubkey::new_unique(),
             rent_reimbursement: Pubkey::new_unique(),
             settlement_lamports: 0,
-            state_buffer_commit_seq: None,
+            payload_generation: None,
             include_undelegation_request: true,
         }
         .instruction(&Pubkey::new_unique())
@@ -449,7 +449,14 @@ mod tests {
             info!(transaction_size = tx_size, "Cleanup task transaction size");
             assert!(tx_size <= MAX_TRANSACTION_WIRE_SIZE);
 
-            // One more unique task should overflow
+            // Eight legacy closes are the conservative mixed-batch limit. A
+            // v2 close is smaller, so adding one more does not necessarily
+            // overflow when this batch already contains v2 instructions.
+            if v2_count != 0 {
+                continue;
+            }
+
+            // One more unique legacy task should overflow.
             let overflow_task = BufferCleanup {
                 version: DelegationVersion::Legacy,
                 commit_id: base_commit_id + BufferCleanup::MAX_PER_TRANSACTION as u64,
