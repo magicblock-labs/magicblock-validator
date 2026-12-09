@@ -153,7 +153,8 @@ impl Preparator {
         let commit_seq =
             checked_v2_commit_seq(task.commit_id).map_err(BufferExecutionError::from)?;
         let generation = u64::from(commit_seq);
-        let (buffer_pda, bump) = dpi::payload_buffer_pda_with_bump(&authority_pubkey, &task.pubkey);
+        let buffer_id = task.pubkey.to_bytes();
+        let (buffer_pda, bump) = dpi::payload_buffer_pda_with_bump(&authority_pubkey, &buffer_id);
         let mut offset = 0;
         if let Some(account) = self.rpc_client.get_account(&buffer_pda).await?
             && !(account.owner == Pubkey::default()
@@ -170,7 +171,7 @@ impl Preparator {
                 || buffer.bump() != bump
                 || *buffer.authority() != authority_pubkey
                 || *buffer.rent_payer() != authority_pubkey
-                || *buffer.buffer_id() != task.pubkey
+                || *buffer.buffer_id() != buffer_id
                 || buffer.generation() > generation
                 || buffer.locked_by().is_some()
             {
@@ -841,10 +842,14 @@ mod tests {
             let upload = Arc::new(Mutex::new(Upload {
                 buffer: PayloadBuffer {
                     discriminator: PayloadBuffer::DISCRIMINATOR,
-                    bump: dpi::payload_buffer_pda_with_bump(&authority.pubkey(), &pubkey).1,
+                    bump: dpi::payload_buffer_pda_with_bump(
+                        &authority.pubkey(),
+                        &pubkey.to_bytes(),
+                    )
+                    .1,
                     authority: authority.pubkey(),
                     rent_payer: authority.pubkey(),
-                    buffer_id: pubkey,
+                    buffer_id: pubkey.to_bytes(),
                     generation: 1,
                     locked_by: None,
                     data_hash: [0; 32],

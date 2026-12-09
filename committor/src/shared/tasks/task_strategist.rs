@@ -864,7 +864,7 @@ mod tests {
         assert_eq!(instruction.accounts.len(), 8);
         assert_eq!(
             instruction.accounts[7].pubkey,
-            dpi::payload_buffer_pda(&validator, &pubkey)
+            dpi::payload_buffer_pda(&validator, &pubkey.to_bytes())
         );
         assert!(!instruction.accounts[7].is_writable);
         assert_eq!(

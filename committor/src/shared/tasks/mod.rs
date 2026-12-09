@@ -123,8 +123,9 @@ impl UndelegateTask {
                 self.owner_program,
                 cluster,
                 self.rent_reimbursement,
-                self.payload_generation
-                    .map(|_| dpi::payload_buffer_pda(validator, &self.delegated_account)),
+                self.payload_generation.map(|_| {
+                    dpi::payload_buffer_pda(validator, &self.delegated_account.to_bytes())
+                }),
                 dpi::UndelegateArgs {
                     settlement_lamports: self.settlement_lamports,
                     payload_generation: self.payload_generation,
