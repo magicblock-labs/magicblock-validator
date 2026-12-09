@@ -24,7 +24,7 @@ impl super::runner::TransactionExecutor<'_> {
     ) -> IntentExecutorResult<ControlFlow<()>> {
         let can_repair_commits = self.report.progress.confirmed_commit.is_none()
             && !self.committed_pubkeys.is_empty()
-            && self.current.tasks.iter().any(|task| matches!(task, Task::Commit(_)));
+            && self.current.tasks.iter().any(Task::is_commit);
         if !can_repair_commits && self.report.progress.confirmed_commit.is_none() {
             return Ok(ControlFlow::Break(()));
         }

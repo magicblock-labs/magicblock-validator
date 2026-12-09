@@ -176,6 +176,10 @@ impl Preparator {
     ) -> DeliveryPreparatorResult<(), InternalError> {
         let preparation_task = match task {
             Task::Commit(commit_task) => BufferPreparation::from_commit(commit_task),
+            Task::CommitMany(commit_task) => {
+                BufferPreparation::from_commit_many(commit_task, &authority.pubkey())
+                    .map_err(BufferExecutionError::from)?
+            }
             _ => None,
         };
         let Some(preparation_task) = preparation_task else {
@@ -292,6 +296,10 @@ impl Preparator {
         // Preparation failed due to buffer existing - cleanup and retry
         let preparation_task = match task {
             Task::Commit(commit_task) => BufferPreparation::from_commit(commit_task),
+            Task::CommitMany(commit_task) => {
+                BufferPreparation::from_commit_many(commit_task, &authority.pubkey())
+                    .map_err(BufferExecutionError::from)?
+            }
             _ => None,
         };
         let Some(preparation_task) = preparation_task else {

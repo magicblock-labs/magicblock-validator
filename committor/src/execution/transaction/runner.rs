@@ -340,7 +340,7 @@ impl<'a> TransactionExecutor<'a> {
         self.current
             .tasks
             .iter()
-            .rposition(|task| matches!(task, Task::Commit(_)))
+            .rposition(Task::is_commit)
             .is_some_and(|index| index + 1 < self.current.tasks.len())
     }
 }
