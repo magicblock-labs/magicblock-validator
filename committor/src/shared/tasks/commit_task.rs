@@ -132,7 +132,7 @@ impl CommitTask {
                 *validator,
                 cluster,
                 self.committed_account.pubkey,
-                dpi::payload_buffer_pda(validator, &self.committed_account.pubkey),
+                dpi::payload_buffer_pda(validator, &self.committed_account.pubkey.to_bytes()),
                 dpi::CommitStagedArgs {
                     commit_seq,
                     payload_generation: u64::from(commit_seq),

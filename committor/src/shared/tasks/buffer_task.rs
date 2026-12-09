@@ -99,7 +99,7 @@ impl BufferPreparation {
                         *authority,
                         *authority,
                         dpi::WriteBufferArgs {
-                            buffer_id: self.pubkey,
+                            buffer_id: self.pubkey.to_bytes(),
                             generation: u64::from(commit_seq),
                             total_len: self.buffer_data.len() as u32,
                             offset: offset as u32,
@@ -163,7 +163,7 @@ impl BufferCleanup {
     pub(crate) fn instruction(&self, authority: &Pubkey) -> Result<Instruction, DataLayoutError> {
         if matches!(self.version, DelegationVersion::V2 { .. }) {
             // The committor funds its own buffers, so it is also the stored rent payer.
-            return dpi::instruction::close_buffer(*authority, self.pubkey, *authority);
+            return dpi::instruction::close_buffer(*authority, self.pubkey.to_bytes(), *authority);
         }
         Ok(create_close_ix(CreateCloseIxArgs {
             authority: *authority,
@@ -180,7 +180,7 @@ impl BufferCleanup {
 
     pub(crate) fn buffer_pda(&self, authority: &Pubkey) -> Result<Pubkey, DataLayoutError> {
         if matches!(self.version, DelegationVersion::V2 { .. }) {
-            return Ok(dpi::payload_buffer_pda(authority, &self.pubkey));
+            return Ok(dpi::payload_buffer_pda(authority, &self.pubkey.to_bytes()));
         }
         Ok(pdas::buffer_pda(
             authority,
