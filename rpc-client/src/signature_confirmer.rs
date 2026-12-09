@@ -32,14 +32,14 @@ const DEFAULT_POLL_COALESCE_DELAY: Duration = Duration::from_millis(25);
 #[derive(Clone, Copy)]
 pub(crate) enum StatusDeadline {
     After(Duration),
-    Blockhash(Hash),
+    Blockhash { hash: Hash, until: tokio::time::Instant },
 }
 
 impl StatusDeadline {
     fn remaining_after(self, elapsed: Duration) -> Self {
         match self {
             Self::After(wait) => Self::After(wait.saturating_sub(elapsed)),
-            Self::Blockhash(_) => self,
+            Self::Blockhash { .. } => self,
         }
     }
 }
@@ -137,7 +137,7 @@ impl SignatureConfirmer {
         let start = Instant::now();
         let fallback_delay = match timeout_duration {
             StatusDeadline::After(wait) => wait.min(self.config.websocket_fallback_delay),
-            StatusDeadline::Blockhash(_) => self.config.websocket_fallback_delay,
+            StatusDeadline::Blockhash { .. } => self.config.websocket_fallback_delay,
         };
         let pubsub_client = match timeout(fallback_delay, self.pubsub_client()).await {
             Ok(Some(pubsub_client)) => pubsub_client,
@@ -347,15 +347,13 @@ impl SignatureConfirmer {
         let expired = async {
             match timeout_duration {
                 StatusDeadline::After(duration) => sleep(duration).await,
-                StatusDeadline::Blockhash(hash) => loop {
-                    sleep(super::REBROADCAST_INTERVAL).await;
-                    if matches!(
-                        self.rpc_client.is_blockhash_valid(&hash, commitment).await,
-                        Ok(false)
-                    ) {
-                        break;
-                    }
-                },
+                StatusDeadline::Blockhash { hash, until } => {
+                    let _ = tokio::time::timeout_at(
+                        until,
+                        self.wait_for_blockhash_expiry(&hash, commitment),
+                    )
+                    .await;
+                }
             }
         };
         tokio::select! {
@@ -364,6 +362,18 @@ impl SignatureConfirmer {
             () = expired => {
                 self.remove_waiter(signature, waiter_id).await;
                 None
+            }
+        }
+    }
+
+    async fn wait_for_blockhash_expiry(&self, hash: &Hash, commitment: CommitmentConfig) {
+        loop {
+            sleep(super::REBROADCAST_INTERVAL).await;
+            if matches!(
+                self.rpc_client.is_blockhash_valid(hash, commitment).await,
+                Ok(false)
+            ) {
+                return;
             }
         }
     }
