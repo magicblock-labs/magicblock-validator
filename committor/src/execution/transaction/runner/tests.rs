@@ -4,8 +4,14 @@ use mbv_core::intent::types::CommittedAccount;
 use program::outbox::{ExecutionStage, TwoStageProgress};
 use rpc_client::MagicblockRpcClient;
 use solana_account::Account;
-use solana_rpc_client::{mock_sender::MocksMap, nonblocking::rpc_client::RpcClient};
-use solana_rpc_client_api::request::RpcRequest;
+use solana_commitment_config::CommitmentConfig;
+use solana_rpc_client::{
+    mock_sender::{MockSender, MocksMap},
+    nonblocking::rpc_client::RpcClient,
+    rpc_client::RpcClientConfig,
+    rpc_sender::{RpcSender, RpcTransportStats},
+};
+use solana_rpc_client_api::{client_error::Result as RpcResult, request::RpcRequest};
 
 use super::*;
 use crate::{
@@ -195,6 +201,64 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
     };
     let receipt = crate::execution::report::build_sent_commit(meta, &result, &report);
     assert_eq!(receipt.chain_signatures, vec![commit_signature]);
+}
+
+/// Shows no status for a transaction until its blockhash is reported expired.
+struct UnconfirmedRpc(MockSender, std::sync::Mutex<bool>);
+
+#[async_trait::async_trait]
+impl RpcSender for UnconfirmedRpc {
+    async fn send(&self, request: RpcRequest, params: json::Value) -> RpcResult<json::Value> {
+        match request {
+            RpcRequest::IsBlockhashValid => *self.1.lock().unwrap() = true,
+            RpcRequest::GetSignatureStatuses if !*self.1.lock().unwrap() => {
+                return Ok(json::json!({ "context": { "slot": 1 }, "value": [null] }));
+            }
+            _ => {}
+        }
+        self.0.send(request, params).await
+    }
+
+    fn get_transport_stats(&self) -> RpcTransportStats {
+        self.0.get_transport_stats()
+    }
+
+    fn url(&self) -> String {
+        self.0.url()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_commit_is_resolved_before_it_is_resent() {
+    // Once the blockhash has expired the transaction is confirmed, or not found.
+    const LANDED: &str =
+        r#"[{"slot":1,"confirmations":1,"status":{"Ok":null},"confirmationStatus":"confirmed"}]"#;
+    for status in [LANDED, "[null]"] {
+        let mut ctx = executor(vec![], None).await;
+        let mut mocks = MocksMap::default();
+        // The confirmation wait sees expiry, then pending-signature recovery verifies it.
+        for _ in 0..2 {
+            mock_response(&mut mocks, RpcRequest::IsBlockhashValid, false);
+        }
+        mock_response(&mut mocks, RpcRequest::GetSignatureStatuses, status);
+        let sender = MockSender::new_with_mocks_map("succeeds", mocks);
+        let config = RpcClientConfig::with_commitment(CommitmentConfig::confirmed());
+        let rpc = RpcClient::new_sender(UnconfirmedRpc(sender, Default::default()), config);
+        ctx.intent_client = crate::execution::client::IntentExecutionClient::new(rpc.into(), 0);
+        let mut report = IntentExecutionReport::default();
+        let plan = strategy(vec![commit()]).into();
+        TransactionExecutor::new(&ctx, &mut report, 42, &[ACCOUNT], plan)
+            .execute(|| None)
+            .await
+            .unwrap();
+
+        // A landed transaction is not resent; an expired one reuses its reserved ID.
+        let prepared = ctx.transaction_preparator.prepared.lock().unwrap();
+        assert_eq!(prepared.len(), if status == LANDED { 1 } else { 2 });
+        assert!(prepared.iter().all(
+            |tasks| matches!(tasks.as_slice(), [Task::CommitFinalize(task)] if task.commit_id == 2)
+        ));
+    }
 }
 
 #[tokio::test(start_paused = true)]

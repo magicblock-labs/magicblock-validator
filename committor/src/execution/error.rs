@@ -71,6 +71,8 @@ pub enum IntentExecutorError {
     GetPendingSignatureStatusError(#[source] MagicBlockRpcClientError),
     #[error("Failed to resolve pending signature: {0}")]
     PendingSignatureResolutionError(Signature),
+    #[error("Transaction attempt limit reached after {0} attempts")]
+    TransactionAttemptLimitReached(u8),
     #[error("TaskBuilderError: {0}")]
     TaskBuilderError(#[from] TaskBuilderError),
     #[error("Transaction execution failed: {0}")]

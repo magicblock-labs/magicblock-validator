@@ -72,6 +72,9 @@ impl super::runner::TransactionExecutor<'_> {
                     );
                 }
             }
+            // The outcome is unknown. The runner resolves the kept signature, and resends
+            // the same reserved ID only once that transaction can no longer land.
+            _ if can_repair_commits && !err.is_rejected() && err.signature().is_some() => {}
             _ => return Ok(ControlFlow::Break(())),
         };
         Ok(ControlFlow::Continue(()))

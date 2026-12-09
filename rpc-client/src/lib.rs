@@ -144,6 +144,8 @@ pub type MagicBlockRpcClientResult<T> = Result<T, MagicBlockRpcClientError>;
 pub enum MagicBlockSendTransactionConfig {
     /// Just send the transaction and return the signature.
     Send,
+    /// Wait for commitment until blockhash expiry or twice the usual confirmation timeout.
+    ConfirmUntilBlockhashExpires,
     /// Send a transaction and confirm it with the given parameters.
     SendAndConfirm {
         /// If provided we will wait for the given blockhash to become valid if
@@ -205,23 +207,14 @@ impl MagicBlockSendTransactionConfig {
 
     /// Waits for committed stage results
     pub fn ensure_committed() -> Self {
-        Self::SendAndConfirm {
-            wait_for_blockhash_to_become_valid: Some(Duration::from_millis(2_000)),
-            wait_for_processed_level: None,
-            check_for_processed_interval: None,
-            // NOTE: we skip the processed check here and wait directly for
-            //       the commitment level, trusting the confirmed result
-            //       even if an earlier processed check would have failed.
-            //       Use the processed window for busy base-layer queues.
-            wait_for_commitment_level: Some(DEFAULT_MAX_TIME_TO_PROCESSED),
-            check_for_commitment_interval: Some(Duration::from_millis(400)),
-        }
+        Self::ConfirmUntilBlockhashExpires
     }
 
     pub fn ensures_committed(&self) -> bool {
         use MagicBlockSendTransactionConfig::*;
         match self {
             Send => false,
+            ConfirmUntilBlockhashExpires => true,
             SendAndConfirm { wait_for_commitment_level, .. } => wait_for_commitment_level.is_some(),
         }
     }
@@ -230,6 +223,7 @@ impl MagicBlockSendTransactionConfig {
     fn total_timeout(&self) -> Duration {
         match self {
             Self::Send => Duration::ZERO,
+            Self::ConfirmUntilBlockhashExpires => 2 * DEFAULT_MAX_TIME_TO_PROCESSED,
             Self::SendAndConfirm {
                 wait_for_processed_level,
                 wait_for_commitment_level,
@@ -671,7 +665,7 @@ impl MagicblockRpcClient {
         // a transaction can be lost if those slots are skipped. After acceptance,
         // resend the same signed bytes within the configured confirmation window.
         // Some callers handle a failed initial send by signing a new transaction.
-        let deadline = tokio::time::sleep(config.total_timeout());
+        let timeout = config.total_timeout();
         let outcome = self.await_outcome(sig, tx, config);
         tokio::pin!(outcome);
         let rebroadcast = async {
@@ -684,7 +678,7 @@ impl MagicblockRpcClient {
             biased;
             result = &mut outcome => result,
             // Stop resending while the confirmer finishes reporting its result.
-            () = deadline => outcome.await,
+            () = tokio::time::sleep(timeout) => outcome.await,
             () = rebroadcast => unreachable!("rebroadcast only ends when dropped"),
         }
     }
@@ -695,6 +689,35 @@ impl MagicblockRpcClient {
         tx: &impl SerializableTransaction,
         config: &MagicBlockSendTransactionConfig,
     ) -> MagicBlockRpcClientResult<MagicBlockSendTransactionOutcome> {
+        if matches!(
+            config,
+            MagicBlockSendTransactionConfig::ConfirmUntilBlockhashExpires
+        ) {
+            let commitment = self.commitment();
+            let status = self
+                .confirmer
+                .wait_for_status(
+                    &sig,
+                    commitment,
+                    signature_confirmer::StatusDeadline::Blockhash {
+                        hash: *tx.get_recent_blockhash(),
+                        until: tokio::time::Instant::now() + config.total_timeout(),
+                    },
+                    Duration::from_millis(400),
+                )
+                .await
+                .ok_or(
+                    MagicBlockRpcClientError::CannotConfirmTransactionSignatureStatus(
+                        sig,
+                        commitment.commitment,
+                    ),
+                )?;
+            return Ok(MagicBlockSendTransactionOutcome {
+                signature: sig,
+                processed_err: None,
+                confirmed_err: status.err(),
+            });
+        }
         let MagicBlockSendTransactionConfig::SendAndConfirm {
             wait_for_processed_level,
             check_for_processed_interval,
@@ -915,6 +938,9 @@ mod tests {
     #[async_trait]
     impl RpcSender for CountingRpc {
         async fn send(&self, request: RpcRequest, _: json::Value) -> RpcResult<json::Value> {
+            if request == RpcRequest::IsBlockhashValid {
+                return Ok(json!({ "context": { "slot": 1 }, "value": true }));
+            }
             if request == RpcRequest::SendTransaction {
                 self.sends.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(self.hold).await;
@@ -972,7 +998,32 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn resends_until_the_transaction_lands() {
-        assert_eq!(submissions(Duration::ZERO, 2).await, 2);
+        // The 27th submission lands after 52 seconds with the same valid blockhash.
+        assert_eq!(submissions(Duration::ZERO, 27).await, 27);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn returns_unconfirmed_when_rpc_keeps_reporting_a_valid_blockhash() {
+        let (client, tx, sends) = counting_client(Duration::ZERO, usize::MAX, None);
+        let config = MagicBlockSendTransactionConfig::ensure_committed();
+        let limit = 2 * DEFAULT_MAX_TIME_TO_PROCESSED;
+        let start = tokio::time::Instant::now();
+        let result = timeout(
+            limit + Duration::from_secs(1),
+            client.send_transaction(&tx, &config),
+        )
+        .await
+        .expect("confirmation must finish even when the RPC never reports expiry");
+        assert!(matches!(
+            result,
+            Err(MagicBlockRpcClientError::CannotConfirmTransactionSignatureStatus(sig, _))
+                if sig == tx.signatures[0]
+        ));
+        assert!(start.elapsed() >= limit);
+        let submissions = sends.load(Ordering::Relaxed);
+        assert!(submissions > 1);
+        tokio::time::sleep(REBROADCAST_INTERVAL).await;
+        assert_eq!(sends.load(Ordering::Relaxed), submissions);
     }
 
     #[tokio::test(start_paused = true)]
