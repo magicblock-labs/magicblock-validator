@@ -34,8 +34,8 @@ Domain registration is separate: use the [operator CLI](../magicblock/README.md)
 To let a verifier follow this leader, add its local public identity to
 `engine.replication.allowed-followers`. An empty list allows no followers.
 
-If a managed service exits unexpectedly, the process stops. Use its logs and
-[metrics](../../aperture/README.md#metrics) to investigate before restarting.
+If a managed service exits unexpectedly, the process stops. Check the logs
+before restarting.
 For a replication follower without application services, run the
 [verifier](../verifier/README.md).
 

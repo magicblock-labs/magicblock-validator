@@ -14,14 +14,14 @@ fn metrics() -> &'static Metrics {
     METRICS.get_or_init(|| Metrics {
         fetches: counter(
             Opts::new(
-                "lookup_table_readiness_fetch_attempts_total",
+                "mbv_lookup_table_readiness_fetch_attempts_total",
                 "RPC batch attempts to fetch lookup table accounts at finalized commitment for readiness checks.",
             ),
             0,
         ),
         closure_checks: counter(
             Opts::new(
-                "lookup_table_closure_checks_total",
+                "mbv_lookup_table_closure_checks_total",
                 "RPC account lookups attempting to verify lookup table closure.",
             ),
             0,
@@ -29,9 +29,11 @@ fn metrics() -> &'static Metrics {
     })
 }
 
+/// Counts one finalized readiness RPC attempt, regardless of the number of tables.
 pub(crate) fn readiness_fetch() {
     metrics().fetches.inc();
 }
+/// Counts a lookup for closure; a missing account is the evidence of closure.
 pub(crate) fn closure_check() {
     metrics().closure_checks.inc();
 }

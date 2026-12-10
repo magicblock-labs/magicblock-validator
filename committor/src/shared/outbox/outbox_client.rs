@@ -17,9 +17,12 @@ use solana_transaction_error::TransactionError;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, error};
 
-use crate::shared::outbox::{
-    OutboxClient,
-    outbox_intent_bundles_reader::{InternalOutboxIntentBundlesReader, fetch_outbox_intent},
+use crate::{
+    metrics,
+    shared::outbox::{
+        OutboxClient,
+        outbox_intent_bundles_reader::{InternalOutboxIntentBundlesReader, fetch_outbox_intent},
+    },
 };
 
 const ALREADY_PROCESSED_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -140,6 +143,7 @@ impl InternalOutboxClient {
             Err(err) => return (Vec::new(), Some(err)),
         };
 
+        metrics::pending_magic_context(scheduled_intents.len());
         let mut accepted = Vec::with_capacity(scheduled_intents.len());
         let mut remaining = scheduled_intents.into_iter();
         while !remaining.as_slice().is_empty() {

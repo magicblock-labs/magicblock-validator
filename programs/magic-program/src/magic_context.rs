@@ -6,7 +6,7 @@ use wincode::{
     config::{Configuration, deserialize, serialize_into, serialized_size},
 };
 
-use crate::magic_scheduled_base_intent::ScheduledIntentBundle;
+use crate::{magic_scheduled_base_intent::ScheduledIntentBundle, metrics};
 
 #[derive(Debug, Default, Serialize, Deserialize, SchemaRead, SchemaWrite)]
 pub struct MagicContext {
@@ -33,6 +33,7 @@ impl MagicContext {
         let size = serialized_size(self, magic_context_config())
             .map_err(|_| InstructionError::GenericError)?;
         if size > data.len() as u64 {
+            metrics::context_full();
             return Err(InstructionError::AccountDataTooSmall);
         }
 

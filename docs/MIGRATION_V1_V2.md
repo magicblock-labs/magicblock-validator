@@ -483,18 +483,18 @@ Start each verifier:
 
 Expect snapshot staging, an internal Engine restart, then a live stream. Check:
 
-- `replicator_client_stream_connected = 1` and catch-up within the chosen lag limit.
+- A live replication stream and catch-up within the chosen lag limit.
 - Agreement at a common sealed boundary: seal ID, transaction count, and
   persisted-state checksum; no replay/hash/seal mismatches.
 - If checkpoints are enabled, no `checkpoint state mismatch` errors between seals.
 - Known V2 writes present in verifier replay/state, and successful restart/resume.
 
-Monitor verifiers through logs and metrics; they don't expose application RPC
+Monitor verifiers through their logs; they don't expose application RPC
 or run settlement/tasks. Seal checksums cover persisted state, not volatile mirrors.
 
 Reopen ingress after leader and required verifier checks pass. Watch settlement
 recovery, task progress, replication lag/errors, and snapshot completion during
-the initial observation period. See [metrics scraping](../metrics/README.md#scraping-metrics) and
+the initial observation period. See
 [live failure monitoring](../bins/magicblock/README.md#monitor-failures).
 
 ## Upgrade to v2.1.0
@@ -511,5 +511,4 @@ the verifier cutover.
 - [v42 calculator](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.4/programs/v42-calculator-program/README.md) · [Runtime program persistence](../runtime/README.md)
 - [Leader](../bins/validator/README.md) · [Verifier](../bins/verifier/README.md)
 - [Configuration](../config/README.md) · [Operator commands](../bins/magicblock/README.md)
-- [Metrics](../metrics/README.md)
 - [Engine 0.26.4 replication](https://github.com/magicblock-labs/magicblock-engine/blob/0.26.4/replicator/README.md)
