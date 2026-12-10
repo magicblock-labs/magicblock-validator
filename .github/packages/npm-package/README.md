@@ -76,3 +76,16 @@ Run any command with `npx --package @magicblock-labs/ephemeral-validator <comman
 | `hydra-cranker` | Run the permissionless Hydra crank runner |
 
 Use individual commands when you need configuration beyond the stack overrides.
+
+Before running `ephemeral-validator` with a new identity or on a new base chain,
+use the `magicblock` CLI from the matching validator release to provision the
+identity's fee vault:
+
+```bash
+magicblock setup-validator --config ./leader.toml
+npx --package @magicblock-labs/ephemeral-validator ephemeral-validator ./leader.toml
+```
+
+Both commands must use the same effective identity and base-chain RPC,
+including any environment or validator command-line overrides. Routine restarts
+do not need setup.

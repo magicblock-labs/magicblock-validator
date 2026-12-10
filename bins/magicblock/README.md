@@ -37,8 +37,13 @@ Delegation Program. Setup does not fund or allowlist it. The command uses the
 identity to pay for and confirm one transaction that creates and delegates its
 Magic fee vault, or only delegates it if it already exists. If the vault is
 already delegated to that identity, setup sends no transaction. Failures exit
-nonzero; after correcting the cause, rerun setup before starting the leader.
-Routine restarts do not need setup.
+nonzero. Routine restarts do not need setup.
+
+If confirmation times out, check the printed transaction signature on the
+configured base chain before retrying. A confirmed successful transaction means
+setup completed, even if the fees put the identity below 5 SOL. If the
+transaction failed or expired without landing, correct the cause and rerun
+setup. A missing transaction status alone does not mean it expired.
 
 ## Fee claims
 

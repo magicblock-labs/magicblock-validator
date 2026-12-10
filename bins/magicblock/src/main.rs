@@ -15,7 +15,7 @@ use tracing_subscriber::EnvFilter;
 
 /// Operator commands that act on existing services rather than starting a validator.
 #[derive(Parser)]
-#[command(name = "magicblock", about = "MagicBlock operator tools")]
+#[command(name = "magicblock", version, about = "MagicBlock operator tools")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

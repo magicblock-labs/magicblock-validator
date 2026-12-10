@@ -18,7 +18,7 @@ import http from "http";
 import { tmpdir } from "os";
 import path from "path";
 import { parseStackArgs, vrfServiceConfigs } from "./mbStackConfig";
-import { findPackagedBinary } from "./nativeBinary";
+import { findNativeBinary } from "./nativeBinary";
 
 const HOST = "127.0.0.1";
 
@@ -413,7 +413,7 @@ function startService(svc: Service): ChildProcess {
 }
 
 async function setupLocalValidator(): Promise<void> {
-  const bin = findPackagedBinary("magicblock");
+  const bin = findNativeBinary("magicblock");
   const dir = await mkdtemp(path.join(tmpdir(), "mb-stack-"));
   const env = { ...process.env };
   // Match the leader's explicit CLI overrides without changing its identity overrides.
