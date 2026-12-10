@@ -174,7 +174,9 @@ runs:
 
     - name: Run RedSuite
       shell: bash
-      run: bash magicblock-validator/.github/scripts/run-redsuite.sh "$REDSUITE_FAMILY"
+      run: |
+        bash magicblock-validator/.github/scripts/native-crashes.sh run \
+          bash magicblock-validator/.github/scripts/run-redsuite.sh "$REDSUITE_FAMILY"
       env:
         REDSUITE_FAMILY: ${{ inputs.family }}
         REDSUITE_CLONE_URL: ${{ inputs.clone-url }}
@@ -212,3 +214,17 @@ runs:
         if [ -x ./redsuite-dist/redsuite ]; then
           ./redsuite-dist/redsuite stack down
         fi
+
+    - name: Collect native crashes
+      id: crashes
+      if: always()
+      shell: bash
+      run: bash magicblock-validator/.github/scripts/native-crashes.sh collect
+
+    - name: Upload native backtraces
+      if: always() && steps.crashes.outputs.found == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: native-backtraces-${{ inputs.family }}
+        path: ${{ runner.temp }}/native-crashes/reports/*.txt
+        retention-days: 3

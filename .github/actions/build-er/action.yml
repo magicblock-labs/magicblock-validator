@@ -8,6 +8,7 @@ runs:
       shell: bash
       run: |
         echo 'CARGO_PROFILE_DEV_DEBUG=line-tables-only' >> "$GITHUB_ENV"
+        echo 'CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=off' >> "$GITHUB_ENV"
         echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
 
     # Stage exact artifacts after restoring Cargo's potentially older target directory.
@@ -17,7 +18,7 @@ runs:
       with:
         path: er-dist/native
         key: >-
-          er-native-v3-${{ runner.os }}-${{ runner.arch }}-host-dev-lld-line-tables-${{ hashFiles(
+          er-native-v3-${{ runner.os }}-${{ runner.arch }}-host-dev-lld-embedded-line-tables-${{ hashFiles(
             'magicblock-validator/**',
             '!magicblock-validator/.git/**',
             '!magicblock-validator/.github/**',
