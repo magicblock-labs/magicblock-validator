@@ -15,11 +15,24 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Download RedSuite release artifacts
+    - name: Checkout RedSuite
+      uses: actions/checkout@v5
+      with:
+        repository: magicblock-labs/redsuite
+        ref: d4575392987ef94c96d02e4dd6c1d8122c75f2dd
+        path: redsuite
+        persist-credentials: false
+
+    - name: Build RedSuite runner
+      shell: bash
+      working-directory: redsuite
+      run: |
+        rustup toolchain install
+        cargo build --release --locked -p redsuite --target-dir target
+
+    - name: Download RedSuite fixtures
       id: redsuite
       shell: bash
-      env:
-        REDSUITE_VERSION: "3.8.5"
       run: |
         set -euo pipefail
 
@@ -36,11 +49,7 @@ runs:
 
         downloads=$(mktemp -d)
         trap 'rm -rf "$downloads"' EXIT
-        runner="redsuite-runner-$REDSUITE_VERSION-x86_64-unknown-linux-gnu"
-        download "$REDSUITE_VERSION" "$runner"
-        tar -xzf "$downloads/$runner.tar.gz" -C "$downloads"
-
-        pins=$(python3 - "$downloads/$runner/components.toml" <<'PYTHON'
+        pins=$(python3 - redsuite/shared/components.toml <<'PYTHON'
         import sys
         import tomllib
 
@@ -58,7 +67,7 @@ runs:
         download "$fixture_release" "$fixtures"
         mkdir -p redsuite-dist
         tar -xzf "$downloads/$fixtures.tar.gz" -C redsuite-dist
-        install -m 755 "$downloads/$runner/bin/redsuite" redsuite-dist/redsuite
+        install -m 755 redsuite/target/release/redsuite redsuite-dist/redsuite
 
         {
           echo "REDSUITE_ROOT=$GITHUB_WORKSPACE/runroot"
