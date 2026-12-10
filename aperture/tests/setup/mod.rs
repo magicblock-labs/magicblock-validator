@@ -8,6 +8,7 @@ use config::config::aperture::ApertureConfig;
 use engine::{Engine, testkit::TestEngine};
 use keeper::testkit::{V42_ID, load_v42_lamports, signed_view, store_v42};
 use magicblock_aperture::Aperture;
+use nucleus::shutdown::{Service, ShutdownManager, ShutdownReason};
 use solana_account::{AccountBuilder, AccountMode, AccountSharedData};
 use solana_instruction::Instruction;
 use solana_program_pack::Pack;
@@ -25,8 +26,6 @@ use spl_token_2022::{
     pod::PodMint,
     state::{Account as TokenAccount, AccountState, Mint},
 };
-use tokio::task::JoinHandle;
-use tokio_util::sync::{CancellationToken, DropGuard};
 use v42_calculator_interface::builder::Expr;
 
 pub(crate) const TOKEN_PROGRAM_ID: Pubkey =
@@ -53,8 +52,7 @@ pub(crate) fn transfer(from: Pubkey, to: Pubkey, amount: u64) -> Instruction {
 }
 
 pub(crate) struct RpcTestEnv {
-    cancel: DropGuard,
-    server: JoinHandle<()>,
+    shutdown: ShutdownManager,
     pub engine: TestEngine,
     pub rpc: RpcClient,
     pub pubsub: PubsubClient,
@@ -73,7 +71,6 @@ impl RpcTestEnv {
     }
 
     pub(crate) async fn with_engine(engine: TestEngine) -> Self {
-        let cancel = CancellationToken::new();
         let server = Aperture::bind(
             &ApertureConfig {
                 listen: "127.0.0.1:0".parse().expect("test listen address"),
@@ -82,28 +79,29 @@ impl RpcTestEnv {
             (*engine).clone(),
             chainlink(&engine),
             Duration::from_millis(100),
-            cancel.clone(),
         )
         .await
         .expect("initialize aperture test server");
         let rpc_url = format!("http://{}", server.http_addr());
         let pubsub_url = format!("ws://{}", server.ws_addr());
-        let server = tokio::spawn(server.run());
+        let mut shutdown = ShutdownManager::default();
+        shutdown.spawn_async(Service::Rpc, |stop| server.run(stop));
 
         Self {
             engine,
             rpc: RpcClient::new(rpc_url),
             pubsub: PubsubClient::new(&pubsub_url).await.expect("connect to aperture pubsub"),
-            cancel: cancel.drop_guard(),
-            server,
+            shutdown,
         }
     }
 
     /// Stops RPC tasks and Engine before releasing their temporary storage.
-    pub(crate) async fn close(self) {
-        drop(self.cancel);
+    pub(crate) async fn close(mut self) {
+        assert!(matches!(
+            self.shutdown.terminate().await,
+            ShutdownReason::Signalled
+        ));
         self.pubsub.shutdown().await.expect("close aperture pubsub client");
-        self.server.await.expect("aperture server shuts down");
         self.engine.close().await;
     }
 

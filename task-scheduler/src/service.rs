@@ -65,33 +65,23 @@ impl TaskSchedulerService {
 
     /// Runs the task scheduler and reports its terminal status.
     pub async fn run(mut self, shutdown: ShutdownHandle) -> ShutdownReason {
-        self.run_loop(&shutdown).await;
-        if shutdown.requested() {
-            ShutdownReason::Signalled
-        } else {
-            ShutdownReason::Unexpected
-        }
-    }
-
-    /// Main loop: serves runtime schedule/cancel requests until cancelled.
-    async fn run_loop(&mut self, shutdown: &ShutdownHandle) {
-        loop {
+        let reason = loop {
             let message = select! {
                 biased;
-                _ = shutdown.signalled() => break,
+                _ = shutdown.signalled() => break ShutdownReason::Signalled,
                 message = self.service_messages.recv() => message,
             };
             let Some(encoded) = message else {
-                info!("Service message stream closed, stopping task scheduler");
-                break;
+                break ShutdownReason::Unexpected;
             };
             // Keep the serial submission inside the service so it finishes before the join.
             if let Ok(request) = wincode::deserialize::<TaskRequest>(&encoded) {
                 self.processor.process(request).await;
             }
-        }
+        };
 
-        info!("TaskSchedulerService shutdown!");
+        info!(?reason, "Task scheduler stopped");
+        reason
     }
 }
 

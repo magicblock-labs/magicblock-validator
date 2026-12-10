@@ -18,7 +18,7 @@ hyper-util = { workspace = true, features = ["http1", "http2", "server"] }
 futures = { workspace = true }
 libloading = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 
 # magicblock
 accountsdb = { workspace = true }
