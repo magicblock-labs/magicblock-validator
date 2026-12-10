@@ -23,12 +23,58 @@ runs:
         path: redsuite
         persist-credentials: false
 
+    # Only reuse a finished binary for matching inputs. Bump the version if
+    # the build recipe changes.
+    - name: Restore RedSuite runner
+      id: runner
+      uses: actions/cache/restore@v6
+      with:
+        path: redsuite-dist/redsuite
+        key: >-
+          redsuite-runner-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(
+            'redsuite/**',
+            '!redsuite/.git/**',
+            '!redsuite/.github/**',
+            '!redsuite/target/**',
+            '!redsuite/docs/**',
+            '!redsuite/packaging/**',
+            '!redsuite/scripts/**',
+            '!redsuite/xtask/src/**',
+            '!redsuite/xtask/assets/**',
+            '!redsuite/**/*.md',
+            '!redsuite/.coderabbit.yaml',
+            '!redsuite/.gitignore',
+            '!redsuite/rustfmt.toml'
+          ) }}
+
+    - uses: ./magicblock-validator/.github/actions/setup-build-env
+      id: runner-build-env
+      if: steps.runner.outputs.cache-hit != 'true'
+      with:
+        workspace: redsuite
+        cache-key: redsuite-release
+
     - name: Build RedSuite runner
+      if: steps.runner.outputs.cache-hit != 'true'
       shell: bash
       working-directory: redsuite
       run: |
-        rustup toolchain install
         cargo build --release --locked -p redsuite --target-dir target
+        install -D -m 755 target/release/redsuite ../redsuite-dist/redsuite
+
+    - name: Save RedSuite runner
+      if: steps.runner.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: redsuite-dist/redsuite
+        key: ${{ steps.runner.outputs.cache-primary-key }}
+
+    - uses: ./magicblock-validator/.github/actions/save-build-cache
+      if: steps.runner-build-env.outputs.save-key != ''
+      with:
+        workspace: redsuite
+        key: ${{ steps.runner-build-env.outputs.save-key }}
+        path: ${{ steps.runner-build-env.outputs.cache-paths }}
 
     - name: Download RedSuite fixtures
       id: redsuite
@@ -65,9 +111,7 @@ runs:
 
         fixtures="redsuite-fixtures-$fixture_version"
         download "$fixture_release" "$fixtures"
-        mkdir -p redsuite-dist
         tar -xzf "$downloads/$fixtures.tar.gz" -C redsuite-dist
-        install -m 755 redsuite/target/release/redsuite redsuite-dist/redsuite
 
         {
           echo "REDSUITE_ROOT=$GITHUB_WORKSPACE/runroot"

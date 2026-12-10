@@ -18,7 +18,7 @@ runs:
       shell: bash
       working-directory: ${{ github.workspace }}/${{ inputs.workspace }}
       run: |
-        # Retain recent workspace outputs so successive PR pushes can reuse them.
+        # Keep old build outputs from accumulating across cache restores.
         for profile in target/{debug,release} target/*/{debug,release}; do
           for artifacts in "$profile"/{.fingerprint,build,deps}; do
             [ -d "$artifacts" ] || continue
