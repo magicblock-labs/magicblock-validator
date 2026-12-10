@@ -15,6 +15,7 @@ use std::{
 
 use futures_util::future::try_join_all;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 use signature_confirmer::{SignatureConfirmer, SignatureConfirmerConfig};
 use solana_account::Account;
 use solana_account_decoder_client_types::UiAccountEncoding;
@@ -851,7 +852,7 @@ impl MagicblockRpcClient {
             .client
             .send(
                 RpcRequest::GetTransaction,
-                serde_json::json!([signature.to_string(), config]),
+                json!([signature.to_string(), config]),
             )
             .await?)
     }

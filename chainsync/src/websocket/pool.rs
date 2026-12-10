@@ -146,22 +146,21 @@ impl Pool {
             capacity: 0,
             cursor: 0,
         };
-        let mut shutdown = manager.handle(Service::ChainSyncWebSocket);
-        tokio::spawn(async move {
+        manager.spawn_async(Service::ChainSyncWebSocket, |shutdown| async move {
             for provider in 0..registry.config.0.len() {
                 registry.open(provider);
             }
-            tokio::select! {
-                _ = shutdown.signalled() => {},
-                _ = events.closed() => {},
-                _ = registry.run(requests, incoming) => {},
-            }
+            let reason = tokio::select! {
+                biased;
+                _ = shutdown.signalled() => ShutdownReason::Signalled,
+                _ = events.closed() => ShutdownReason::Unexpected,
+                _ = registry.run(requests, incoming) => ShutdownReason::Unexpected,
+            };
             for socket in &mut registry.sockets {
                 socket.task.abort();
                 let _ = (&mut socket.task).await;
             }
-            drop(registry);
-            shutdown.terminate(ShutdownReason::Signalled);
+            reason
         });
         (Self { commands }, receiver)
     }

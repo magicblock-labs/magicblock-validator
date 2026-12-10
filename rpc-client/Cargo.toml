@@ -14,6 +14,7 @@ doctest = false
 nucleus = { workspace = true, features = ["metrics"] }
 futures-util = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 solana-account = { workspace = true }
 solana-account-decoder-client-types = { workspace = true }
 solana-address-lookup-table-interface = { workspace = true, features = ["bytemuck", "wincode"] }
@@ -35,7 +36,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 parking_lot = { workspace = true }
 async-trait = { workspace = true }
-serde_json = { workspace = true }
 solana-transaction = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 tokio-tungstenite = { workspace = true }

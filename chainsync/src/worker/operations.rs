@@ -1,6 +1,7 @@
 //! Account work never borrows coverage: checks and retirement go through the responsive worker.
 
 use engine::EngineError;
+use nucleus::shutdown::Service;
 use solana_account::{AccountBuilder, StateFlags};
 use solana_pubkey::Pubkey;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
@@ -145,8 +146,11 @@ impl Operations<'_> {
         make: impl FnOnce(oneshot::Sender<Result<T>>) -> Control,
     ) -> Result<T> {
         let (reply, result) = oneshot::channel();
-        self.controls.send(make(reply)).map_err(|_| EngineError::ShuttingDown)?;
-        result.await.map_err(|_| EngineError::ShuttingDown)?
+        let worker = Service::ChainSyncWorker;
+        self.controls
+            .send(make(reply))
+            .map_err(|_| EngineError::ServiceUnavailable(worker))?;
+        result.await.map_err(|_| EngineError::ServiceUnavailable(worker))?
     }
 
     /// Asks the worker to revoke all routes to a local account and queue transport removal.

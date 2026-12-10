@@ -10,6 +10,7 @@ use chainsync::{AccountProperty, ChainSyncAccount};
 use engine::testkit::{Pacing, TestEngine};
 use keeper::testkit::{Dirs, keeper_builder};
 use magicblock_chainsync as chainsync;
+use nucleus::shutdown::{Service, ShutdownTrigger};
 use solana_account::{AccountMode, ReadableAccount};
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::sysvar::clock::ID as CLOCK_ID;
@@ -188,7 +189,11 @@ async fn websocket_updates_continue_after_established_grpc_loss() {
     grpc.malformed_transaction(slot + 1);
     // Lost is queued before the stream terminates; observe the actual service
     // termination rather than inferring loss from a closed socket.
-    within(engine.shutdown().wait()).await;
+    let trigger = within(engine.shutdown().wait()).await.unwrap();
+    assert!(matches!(
+        trigger,
+        ShutdownTrigger::ServiceExited(Service::ChainSyncGrpc(0))
+    ));
     image.data = vec![AFTER_LOSS_DATA];
     ws.notify(FIRST_SUBSCRIPTION, slot + 2, &image);
     let accepted = within(async {

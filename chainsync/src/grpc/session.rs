@@ -109,14 +109,15 @@ impl Session {
     pub(crate) fn start(self, manager: &mut ShutdownManager) -> Client {
         let (commands, requests) = mpsc::unbounded_channel();
         let hostname = self.config.endpoint.host_str().map(Box::from);
-        let mut shutdown = manager.handle(Service::ChainSyncGrpc(self.id));
-        tokio::spawn(async move {
-            let reason = tokio::select! {
+        manager.spawn_async(Service::ChainSyncGrpc(self.id), |shutdown| async move {
+            tokio::select! {
                 biased;
                 _ = shutdown.signalled() => ShutdownReason::Signalled,
-                Err(error) = self.run(requests) => ShutdownReason::Error(Box::new(error)),
-            };
-            shutdown.terminate(reason);
+                result = self.run(requests) => match result {
+                    Ok(()) => ShutdownReason::Unexpected,
+                    Err(error) => ShutdownReason::Error(Box::new(error)),
+                },
+            }
         });
         Client { commands, hostname }
     }
