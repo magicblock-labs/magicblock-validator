@@ -15,7 +15,7 @@ use engine::Engine;
 use metrics::MetricsService;
 use nucleus::{
     metrics::EventTimer,
-    shutdown::{CancellationToken, Service, ShutdownHandle, ShutdownManager, ShutdownReason},
+    shutdown::{Service, ShutdownHandle, ShutdownManager, ShutdownReason},
 };
 use replicator::ReplicationDispatcher;
 use runtime::keeper_builder;
@@ -34,18 +34,12 @@ use tracing::*;
 
 use crate::errors::{ApiError, ApiResult};
 
-// -----------------
-// Leader
-// -----------------
 pub(crate) struct Leader {
-    chainlink: Arc<ProdChainlink>,
+    engine: Engine,
     shutdown: ShutdownManager,
 }
 
 impl Leader {
-    // -----------------
-    // Initialization
-    // -----------------
     #[instrument(skip_all)]
     pub(crate) async fn start(config: LeaderParams) -> ApiResult<Self> {
         let mut timer = EventTimer::new("init");
@@ -54,38 +48,57 @@ impl Leader {
         let mut builder = keeper_builder(&config.engine, &config.programs)?;
         builder.rent = Self::fetch_rent_from_base_chain(config.rpc_url()).await?;
         timer.record("Keeper runtime configured");
-        let engine = Engine::new(builder, &mut shutdown).await?;
+        let engine = match Engine::new(builder, &mut shutdown).await {
+            Ok(engine) => engine,
+            Err(error) => {
+                shutdown.terminate().await;
+                return Err(error.into());
+            }
+        };
         timer.record("Engine initialized");
 
+        if let Err(error) = Self::start_services(&config, &engine, &mut shutdown).await {
+            shutdown.terminate().await;
+            return Err(error);
+        }
+        Ok(Self { engine, shutdown })
+    }
+
+    async fn start_services(
+        config: &LeaderParams,
+        engine: &Engine,
+        shutdown: &mut ShutdownManager,
+    ) -> ApiResult<()> {
+        let mut timer = EventTimer::new("init services");
         let allowed = config
             .engine
             .replication
             .allowed_followers
             .iter()
             .map(|follower| follower.0)
-            .collect::<Vec<_>>()
-            .into();
-        let replication = ReplicationDispatcher::spawn(
+            .collect();
+        ReplicationDispatcher::spawn(
             config.engine.replication.bind_address.0,
             engine.clone(),
             allowed,
-            &mut shutdown,
+            shutdown,
         )
-        .await;
-        if let Err(error) = replication {
-            let _ = shutdown.terminate().await;
-            return Err(error.into());
-        }
+        .await?;
         timer.record("Replication dispatcher started");
 
         let shared_chain_slot = Arc::<AtomicU64>::default();
 
         let chainlink =
-            Arc::new(Self::init_chainlink(&config, &engine, shared_chain_slot.clone()).await?);
+            Arc::new(Self::init_chainlink(config, engine, shared_chain_slot.clone()).await?);
+        let chain_sync = chainlink.clone();
+        shutdown.spawn_async(Service::ChainSyncWorker, |stop| async move {
+            stop.signalled().await;
+            chain_sync.shutdown().await;
+            ShutdownReason::Signalled
+        });
         timer.record("Chainlink initialized");
 
-        let committor =
-            Self::init_committor(&config, &engine, chainlink.clone(), shared_chain_slot);
+        let committor = Self::init_committor(config, engine, chainlink.clone(), shared_chain_slot);
         timer.record("Committor service initialized");
 
         let metrics = MetricsService::bind(config.metrics.address.0)
@@ -98,32 +111,16 @@ impl Leader {
             engine.clone(),
             config.chainlink.undelegation_request_poll_interval,
         );
-        let rpc_stop = CancellationToken::new();
         let rpc = Aperture::bind(
             &config.aperture,
             engine.clone(),
-            chainlink.clone(),
+            chainlink,
             config.engine.blockstore.blocktime,
-            rpc_stop.clone(),
         )
         .await?;
         let rpc_bind = rpc.http_addr();
         let ws_bind = rpc.ws_addr();
         timer.record("RPC service initialized");
-        shutdown.spawn_async(Service::Rpc, move |stop| async move {
-            let run = rpc.run();
-            tokio::pin!(run);
-            tokio::select! {
-                biased;
-                _ = stop.signalled() => {
-                    rpc_stop.cancel();
-                    run.await;
-                    ShutdownReason::Signalled
-                }
-                _ = &mut run => ShutdownReason::Unexpected,
-            }
-        });
-
         debug!("Initializing task scheduler");
         let task_scheduler = TaskSchedulerService::new(
             engine.clone(),
@@ -136,6 +133,8 @@ impl Leader {
 
         let mut timer = EventTimer::new("startup");
         let rpc_url = config.rpc_url().to_owned();
+        let engine = engine.clone();
+        shutdown.spawn_async(Service::Rpc, |stop| rpc.run(stop));
         shutdown.spawn_async(Service::OnchainSetup, |stop| {
             Self::primary_onchain_setup(engine, rpc_url, stop)
         });
@@ -153,7 +152,7 @@ impl Leader {
         drop(timer);
 
         info!(%rpc_bind, %ws_bind, "Leader services started");
-        Ok(Self { chainlink, shutdown })
+        Ok(())
     }
 
     fn init_committor(
@@ -381,26 +380,27 @@ impl Leader {
 
             ApiResult::Ok(())
         };
-        let result = tokio::select! {
+        tokio::select! {
+            biased;
             _ = shutdown.signalled() => {
                 debug!("On-chain setup cancelled by shutdown");
-                ApiResult::Ok(())
             }
-            result = setup => result,
-        };
-        match result {
-            Err(error) => ShutdownReason::Error(Box::new(error)),
-            Ok(()) => {
+            result = setup => {
+                if let Err(error) = result {
+                    return ShutdownReason::Error(Box::new(error));
+                }
+                // Success is not a service exit: leave the validator running.
                 shutdown.signalled().await;
-                ShutdownReason::Signalled
             }
         }
+        ShutdownReason::Signalled
     }
 
     #[instrument(skip(self))]
     pub(crate) async fn wait(mut self) -> ShutdownReason {
         let trigger = self.shutdown.wait().await;
-        self.chainlink.shutdown().await;
-        ShutdownReason::from(trigger.map(|_| ())).combine(self.shutdown.terminate().await)
+        let reason = self.shutdown.terminate().await;
+        drop(self.engine);
+        ShutdownReason::from(trigger.map(|_| ())).combine(reason)
     }
 }

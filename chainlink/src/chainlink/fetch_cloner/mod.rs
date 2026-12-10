@@ -39,10 +39,11 @@ use solana_rpc_client_api::{
 };
 use solana_signer::Signer;
 use tokio::{
-    sync::{Semaphore, broadcast, mpsc},
+    sync::{broadcast, mpsc},
     task,
     task::JoinSet,
 };
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::*;
 
 fn immutable_account_mode(lamports: u64) -> AccountMode {
@@ -102,6 +103,7 @@ where
 
     engine: Engine,
     validator_pubkey: Pubkey,
+    background: Arc<Background>,
 
     /// If specified, only these programs will be cloned. If None or empty,
     /// all programs are allowed.
@@ -133,6 +135,18 @@ where
     risk_service: Option<Arc<RiskService>>,
 
     undelegation_request_sender: broadcast::Sender<ObservedUndelegationRequest>,
+}
+
+#[derive(Default)]
+struct Background {
+    stop: CancellationToken,
+    tasks: TaskTracker,
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 /// Negative-cache capacity for known-empty eATAs.
@@ -278,6 +292,7 @@ where
             processed_updates_count: self.processed_updates_count.clone(),
             engine: self.engine.clone(),
             validator_pubkey: self.validator_pubkey,
+            background: self.background.clone(),
             allowed_programs: self.allowed_programs.clone(),
             known_empty_eatas: self.known_empty_eatas.clone(),
             program_verify_cache: self.program_verify_cache.clone(),
@@ -429,6 +444,7 @@ where
             remote_account_provider: remote_account_provider.clone(),
             engine,
             validator_pubkey,
+            background: Arc::default(),
             fetch_count: Arc::new(AtomicU64::new(0)),
             processed_updates_count: Arc::new(AtomicU64::new(0)),
             allowed_programs,
@@ -443,7 +459,7 @@ where
             undelegation_request_sender,
         });
 
-        me.clone().start_subscription_listener(subscription_updates_rx);
+        me.start_subscription_listener(subscription_updates_rx);
         me.start_programdata_sweep();
 
         me
@@ -612,11 +628,14 @@ where
         &self.remote_account_provider
     }
 
-    /// Stops chain subscriptions before the engine scheduler shuts down.
+    /// Stops and drains subscription work before the engine scheduler shuts down.
     pub async fn shutdown(&self) {
+        self.background.stop.cancel();
         if let Err(err) = self.remote_account_provider.shutdown().await {
             warn!(error = ?err, "Failed to shut down chain subscriptions");
         }
+        self.background.tasks.close();
+        self.background.tasks.wait().await;
     }
 
     /// Check if a program is allowed to be cloned.
@@ -792,18 +811,22 @@ where
         }
     }
 
-    /// Runs the upgrade-detection backstop on a fixed interval. Holds only
-    /// a weak handle so the loop neither keeps the FetchCloner alive nor
-    /// outlives it.
+    /// Runs the upgrade-detection backstop without keeping the cloner alive between passes.
     fn start_programdata_sweep(self: &Arc<Self>) {
         let this = Arc::downgrade(self);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(PROGRAMDATA_SWEEP_INTERVAL).await;
-                let Some(this) = this.upgrade() else {
-                    break;
-                };
-                this.sweep_programdata_watches().await;
+        let stop = self.background.stop.clone();
+        self.background.tasks.spawn(async move {
+            let sweep = async {
+                loop {
+                    tokio::time::sleep(PROGRAMDATA_SWEEP_INTERVAL).await;
+                    let Some(this) = this.upgrade() else { break };
+                    this.sweep_programdata_watches().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {},
+                _ = sweep => {},
             }
         });
     }
@@ -1179,51 +1202,47 @@ where
         request.account = mem::take(&mut request.account).mode(mode);
     }
 
-    pub fn start_subscription_listener(
-        self: Arc<Self>,
+    fn start_subscription_listener(
+        self: &Arc<Self>,
         mut subscription_updates: mpsc::Receiver<ForwardedSubscriptionUpdate>,
     ) {
-        tokio::spawn(async move {
-            let semaphore = Arc::new(Semaphore::new(super::SUBSCRIPTION_UPDATE_LIMIT));
+        // The provider owns a sender; keeping `self` alive here would keep the stream open.
+        let cloner = Arc::downgrade(self);
+        let stop = self.background.stop.clone();
+        struct InflightSubscriptionUpdate;
+        impl Drop for InflightSubscriptionUpdate {
+            fn drop(&mut self) {
+                metrics::dec_inflight_subscription_updates();
+            }
+        }
+        self.background.tasks.spawn(async move {
             let mut pending_tasks: JoinSet<()> = JoinSet::new();
 
             loop {
-                while let Some(result) = pending_tasks.try_join_next() {
-                    if let Err(err) = result {
-                        warn!(error = ?err, "Subscription update task panicked");
+                let update = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    Some(result) = pending_tasks.join_next() => {
+                        if let Err(err) = result {
+                            warn!(error = ?err, "Subscription update task panicked");
+                        }
+                        continue;
                     }
-                }
-
-                let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
+                    update = subscription_updates.recv(), if pending_tasks.len() < super::SUBSCRIPTION_UPDATE_LIMIT => update,
+                };
+                let (Some(update), Some(cloner)) = (update, cloner.upgrade()) else {
                     break;
                 };
-
-                match subscription_updates.recv().await {
-                    Some(update) => {
-                        let pubkey = update.pubkey;
-                        let this = Arc::clone(&self);
-                        metrics::inc_inflight_subscription_updates();
-                        pending_tasks.spawn(async move {
-                            struct InflightSubscriptionUpdateGuard;
-                            impl Drop for InflightSubscriptionUpdateGuard {
-                                fn drop(&mut self) {
-                                    metrics::dec_inflight_subscription_updates();
-                                }
-                            }
-                            let _inflight_guard = InflightSubscriptionUpdateGuard;
-
-                            Self::process_subscription_update(&this, pubkey, update).await;
-                            this.processed_updates_count.fetch_add(1, Ordering::Release);
-                            drop(permit);
-                        });
-                    }
-                    None => {
-                        drop(permit);
-                        while pending_tasks.join_next().await.is_some() {}
-                        break;
-                    }
-                }
+                metrics::inc_inflight_subscription_updates();
+                let inflight = InflightSubscriptionUpdate;
+                pending_tasks.spawn(async move {
+                    let _inflight = inflight;
+                    cloner.process_subscription_update(update.pubkey, update).await;
+                    cloner.processed_updates_count.fetch_add(1, Ordering::Release);
+                });
             }
+            drop(subscription_updates);
+            while pending_tasks.join_next().await.is_some() {}
         });
     }
 

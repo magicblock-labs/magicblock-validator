@@ -3,6 +3,7 @@
 use account::Accounts;
 use chainlink::ProdChainlink;
 use engine::Engine;
+use nucleus::shutdown::{ShutdownHandle, ShutdownReason};
 use requests::http::RpcHandlers;
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::task::JoinSet;
@@ -13,7 +14,7 @@ use error::RpcError;
 use geyser::GeyserPluginManager;
 use server::{http::HttpServer, websocket::WebsocketServer};
 use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::info;
 
 type RpcResult<T> = Result<T, RpcError>;
@@ -37,10 +38,8 @@ impl Aperture {
         engine: Engine,
         chainlink: Arc<ProdChainlink>,
         blocktime: Duration,
-        cancel: CancellationToken,
     ) -> ApertureResult<Self> {
-        // Service exit cancels its connections without cancelling the caller's token.
-        let cancel = cancel.child_token();
+        let cancel = CancellationToken::new();
         // try to bind to socket before spawning anything (handy in tests)
         let http = TcpListener::bind(config.listen.0).await?;
         let http_addr = http.local_addr()?;
@@ -92,25 +91,28 @@ impl Aperture {
     }
 
     /// Runs until cancellation or any service task exits, then aborts and drains background tasks.
-    pub async fn run(self) {
-        // Also cancel detached connection tasks if the run future itself is dropped.
+    pub async fn run(self, shutdown: ShutdownHandle) -> ShutdownReason {
         let _cancel_on_drop = self.cancel.clone().drop_guard();
         info!("JSON-RPC server running");
+        let connections = TaskTracker::new();
         let mut tasks = JoinSet::new();
         tasks.spawn(self.handlers.run_perf_samples_collector(self.cancel.clone()));
         if let Some(geyser) = self.geyser {
             geyser.spawn(&mut tasks, self.cancel.clone());
         }
-        tokio::select! {
-            _ = self.http.run() => {},
-            _ = self.websocket.run() => {},
-            _ = self.cancel.cancelled() => {},
-            _ = tasks.join_next() => {},
-        }
+        let reason = tokio::select! {
+            biased;
+            _ = shutdown.signalled() => ShutdownReason::Signalled,
+            _ = self.http.run(&connections) => ShutdownReason::Unexpected,
+            _ = self.websocket.run(&connections) => ShutdownReason::Unexpected,
+            _ = tasks.join_next() => ShutdownReason::Unexpected,
+        };
         self.cancel.cancel();
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
+        tasks.shutdown().await;
+        connections.close();
+        connections.wait().await;
         info!("JSON-RPC server shutdown");
+        reason
     }
 }
 

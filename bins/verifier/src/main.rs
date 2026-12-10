@@ -5,7 +5,9 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use config::{ConfigError, VerifierParams};
 use engine::Engine;
-use nucleus::shutdown::{Service, ShutdownManager, ShutdownReason, ShutdownTrigger};
+use nucleus::shutdown::{
+    CancellationToken, Service, ShutdownManager, ShutdownReason, ShutdownTrigger,
+};
 use replicator::{ReplicationClient, ReplicationDispatcher};
 use tracing::{error, info};
 
@@ -36,15 +38,20 @@ async fn run() -> Result<ShutdownReason> {
     let mut metrics_shutdown = ShutdownManager::default();
     metrics_shutdown.spawn_async(Service::Metrics, |stop| metrics.run(stop));
 
-    let result = loop {
-        match run_engine(&config, &mut metrics_shutdown).await {
-            Ok((_, true)) => info!("restarting the verifier"),
-            Ok((reason, false)) => break Ok(reason),
-            Err(error) => break Err(error),
+    // Keep watching for process shutdown while an Engine is being opened or replaced.
+    let stop = CancellationToken::new();
+    let engines = run_engines(&config, &stop);
+    tokio::pin!(engines);
+    let (trigger, result) = tokio::select! {
+        biased;
+        trigger = metrics_shutdown.wait() => {
+            stop.cancel();
+            (trigger.map(|_| ()), engines.await)
         }
+        result = &mut engines => (Ok(()), result),
     };
     let metrics_reason = metrics_shutdown.terminate().await;
-    result.map(|reason| reason.combine(metrics_reason))
+    Ok(result?.combine(ShutdownReason::from(trigger)).combine(metrics_reason))
 }
 
 fn load_config() -> Result<Option<VerifierParams>> {
@@ -58,27 +65,36 @@ fn load_config() -> Result<Option<VerifierParams>> {
     }
 }
 
-async fn run_engine(
-    config: &VerifierParams,
-    metrics_shutdown: &mut ShutdownManager,
-) -> Result<(ShutdownReason, bool)> {
+async fn run_engines(config: &VerifierParams, stop: &CancellationToken) -> Result<ShutdownReason> {
+    while !stop.is_cancelled() {
+        match run_engine(config, stop).await? {
+            ShutdownReason::RestartRequired => info!("restarting the verifier"),
+            reason => return Ok(reason),
+        }
+    }
+    Ok(ShutdownReason::Signalled)
+}
+
+async fn run_engine(config: &VerifierParams, stop: &CancellationToken) -> Result<ShutdownReason> {
     let mut shutdown = ShutdownManager::default();
     let builder = runtime::keeper_builder(&config.engine, &config.programs)
         .context("failed to build verifier runtime image")?;
-    let engine = Engine::new_external(builder, &mut shutdown)
-        .await
-        .context("failed to open verifier engine")?;
+    let engine = match Engine::new_external(builder, &mut shutdown).await {
+        Ok(engine) => engine,
+        Err(error) => {
+            shutdown.terminate().await;
+            return Err(error).context("failed to open verifier engine");
+        }
+    };
     let replication = &config.engine.replication;
-    let lifecycle: Result<_> = async {
+    let client_exited: Result<bool> = async {
+        if stop.is_cancelled() {
+            return Ok(false);
+        }
         ReplicationClient::spawn(replication.upstream_address, engine.clone(), &mut shutdown)
             .context("failed to start replication client")?;
         if !replication.allowed_followers.is_empty() {
-            let allowed = replication
-                .allowed_followers
-                .iter()
-                .map(|follower| follower.0)
-                .collect::<Vec<_>>()
-                .into();
+            let allowed = replication.allowed_followers.iter().map(|follower| follower.0).collect();
             ReplicationDispatcher::spawn(
                 replication.bind_address.0,
                 Engine::clone(&engine),
@@ -90,17 +106,21 @@ async fn run_engine(
         }
         Ok(tokio::select! {
             biased;
-            trigger = metrics_shutdown.wait() => { trigger?; false },
+            _ = stop.cancelled() => false,
             trigger = shutdown.wait() => {
                 matches!(trigger?, ShutdownTrigger::ServiceExited(Service::ReplicationClient))
             }
         })
     }
     .await;
-    let shutdown_reason = shutdown.terminate().await;
+    let reason = shutdown.terminate().await;
     drop(engine);
-    let restart = lifecycle? && matches!(shutdown_reason, ShutdownReason::RestartRequired);
-    Ok((shutdown_reason, restart))
+    // A process stop takes precedence over a snapshot staged at the same time.
+    if (!client_exited? || stop.is_cancelled()) && matches!(reason, ShutdownReason::RestartRequired)
+    {
+        return Ok(ShutdownReason::Signalled);
+    }
+    Ok(reason)
 }
 
 fn exit(reason: ShutdownReason) -> ExitCode {
