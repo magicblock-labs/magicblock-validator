@@ -6,6 +6,30 @@ shopt -s nullglob
 directory="${RUNNER_TEMP:?}/native-crashes"
 original_pattern="$directory/core-pattern"
 
+executable_at_entry() {
+  local entry=$1 range path
+
+  # The NT_FILE mapping containing AT_ENTRY belongs to the executable, not the loader.
+  while read -r range _ _ path; do
+    [[ "$range" =~ ^([[:xdigit:]]+)-([[:xdigit:]]+)$ && "$path" == /* ]] || continue
+    if (( entry >= 16#${BASH_REMATCH[1]} && entry < 16#${BASH_REMATCH[2]} )); then
+      printf '%s\n' "$path"
+      return
+    fi
+  done
+}
+
+build_id_at_entry() {
+  local entry=$1 range build_id rest
+  while read -r range build_id rest; do
+    [[ "$range" =~ ^(0x[[:xdigit:]]+)\+(0x[[:xdigit:]]+)$ ]] || continue
+    if (( entry >= BASH_REMATCH[1] && entry - BASH_REMATCH[1] < BASH_REMATCH[2] )); then
+      printf '%s\n' "${build_id%%@*}"
+      return
+    fi
+  done
+}
+
 case "${1:-}" in
   run)
     shift
@@ -13,7 +37,7 @@ case "${1:-}" in
       echo "Usage: $0 run COMMAND [ARGS...]" >&2
       exit 2
     fi
-    mkdir -m 700 -p "$directory"
+    (umask 077; mkdir -p "$directory")
     sysctl -n kernel.core_pattern > "$original_pattern"
     sudo -n sysctl -qw "kernel.core_pattern=$directory/core.%p.%s.%t"
     if ! ulimit -Sc unlimited; then
@@ -49,12 +73,14 @@ case "${1:-}" in
     fi
 
     # Install debugger tools only when a process crashed.
-    if ! command -v gdb >/dev/null || ! command -v eu-unstrip >/dev/null; then
-      if ! sudo -n apt-get update -qq || ! sudo -n apt-get install -y -qq gdb elfutils; then
+    if ! command -v gdb >/dev/null || ! command -v eu-readelf >/dev/null; then
+      if ! timeout 60s sudo -n apt-get update -qq ||
+        ! timeout 90s sudo -n apt-get install -y -qq gdb elfutils; then
         echo "::warning::Could not install native crash debugging tools"
       fi
     fi
 
+    export LC_ALL=C DEBUGINFOD_URLS=
     for core in "${cores[@]}"; do
       name=${core##*/}
       IFS=. read -r _ pid signal timestamp <<< "$name"
@@ -62,34 +88,45 @@ case "${1:-}" in
       printf 'PID: %s\nSignal: %s\nDump time (Unix): %s\nCore bytes: %s\n' \
         "$pid" "$signal" "$timestamp" "$(stat -c %s "$core")" > "$report"
 
-      # Use the main ELF mapping rather than the (possibly renamed) thread.
-      module=
-      if command -v eu-unstrip >/dev/null; then
-        module=$(timeout 20s eu-unstrip -n --core="$core" 2>/dev/null |
-          sed -nE 's/^[^ ]+ +(.+) +[^ ]+ +\[exe\]$/\1/p') || module=
+      notes=$(timeout 20s eu-readelf -n "$core" 2>/dev/null) || :
+      modules=$(timeout 20s eu-unstrip -n --core="$core" 2>/dev/null) || :
+      entry=$(sed -nE 's/^[[:space:]]*ENTRY:[[:space:]]+(0x[[:xdigit:]]+)[[:space:]]*$/\1/p' <<< "$notes")
+      executable=
+      build_id=
+      if [[ "$entry" =~ ^0x[[:xdigit:]]+$ ]]; then
+        executable=$(executable_at_entry "$entry" <<< "$notes")
+        build_id=$(build_id_at_entry "$entry" <<< "$modules")
       fi
-      executable=${module#* }
-      build_id=${module%% *}
+      printf 'Executable: %s\nBuild ID: %s\n' "${executable:-unavailable}" "${build_id:-unavailable}" >> "$report"
+
       gdb_target=(--core "$core")
       if [[ -r "$executable" ]]; then
-        printf 'Executable: %s\nBuild ID: %s\n' "$executable" "${build_id%%@*}" >> "$report"
         gdb_target=(--se "$executable" "${gdb_target[@]}")
-      else
-        echo 'Executable could not be resolved from the core; symbols may be incomplete.' >> "$report"
       fi
 
       # Skip GDB's startup banner, which can contain process arguments.
       errors="$directory/gdb.stderr"
-      if ! DEBUGINFOD_URLS= timeout 45s gdb -nx -batch -iex 'set auto-load off' \
+      gdb_status=0
+      timeout 45s gdb -nx -batch -iex 'set auto-load off' \
         "${gdb_target[@]}" \
         -ex 'set print frame-arguments none' -ex 'echo Native backtrace:\n' \
         -ex 'thread apply all backtrace' 2>"$errors" |
-        sed -n '/^Native backtrace:$/,$p' >> "$report" ||
-        ! grep -q '^#0' "$report"; then
-        echo 'Could not obtain a native backtrace.' >> "$report"
+        sed -n '/^Native backtrace:$/,$p' >> "$report" || gdb_status=$?
+      if (( gdb_status )); then
+        printf 'GDB exited with status %s.\n' "$gdb_status" >> "$report"
       fi
       if grep -qi 'truncat' "$errors"; then
         echo 'GDB reported that the core was truncated.' >> "$report"
+      fi
+      if ! grep -q '^#0[[:space:]]' "$report"; then
+        printf '\nFallback backtrace (elfutils):\n' >> "$report"
+        timeout 20s eu-stack --core="$core" --module >> "$report" 2>/dev/null || :
+      fi
+      if ! grep -q '^#0[[:space:]]' "$report"; then
+        echo 'Could not obtain a native backtrace.' >> "$report"
+      fi
+      if [[ -n "$modules" ]]; then
+        printf '\nMapped modules and build IDs:\n%s\n' "$modules" >> "$report"
       fi
       echo "::warning::Native crash: PID $pid, signal $signal ($name.txt)"
     done

@@ -265,10 +265,11 @@ runs:
       shell: bash
       run: bash magicblock-validator/.github/scripts/native-crashes.sh collect
 
-    - name: Upload native backtraces
+    - name: Upload native crash reports
       if: always() && steps.crashes.outputs.found == 'true'
       uses: actions/upload-artifact@v7
       with:
         name: native-backtraces-${{ inputs.family }}
         path: ${{ runner.temp }}/native-crashes/reports/*.txt
         retention-days: 3
+        if-no-files-found: error
