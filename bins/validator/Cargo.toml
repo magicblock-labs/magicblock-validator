@@ -17,7 +17,6 @@ chainlink = { workspace = true }
 committor = { workspace = true }
 config = { workspace = true }
 mbv-core = { workspace = true }
-delegation-program-api = { workspace = true }
 metrics = { workspace = true }
 program = { workspace = true }
 runtime = { workspace = true }
@@ -29,14 +28,9 @@ replicator = { workspace = true }
 solana-commitment-config = { workspace = true }
 solana-instruction = { workspace = true }
 solana-keypair = { workspace = true }
-solana-native-token = { workspace = true }
 solana-program = { workspace = true }
-solana-pubkey = { workspace = true }
 solana-rpc-client = { workspace = true }
-solana-rpc-client-api = { workspace = true }
-solana-signer = { workspace = true }
 solana-system-interface = { workspace = true, features = ["bincode"] }
-solana-transaction = { workspace = true }
 solana-transaction-error = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

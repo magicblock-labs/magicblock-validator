@@ -1,7 +1,7 @@
 # magicblock
 
-Operator tools for claiming validator fees, managing a validator's domain record,
-checking its RPC and execution paths, and monitoring transaction failures. These
+Operator tools for provisioning leaders, claiming fees, managing domain records,
+checking RPC and execution paths, and monitoring transaction failures. These
 commands do not start or stop the validator or Engine.
 
 Outcomes and diagnostics are logged to stderr. Healthcheck stages are logged at
@@ -18,6 +18,32 @@ cargo build --release --locked -p magicblock
 
 The binary is `target/release/magicblock`. Use that path below, or add it to
 your `PATH`. Run `magicblock --help` for available commands.
+
+## Set up a validator
+
+Before starting a leader with a new identity or on a new base chain, run:
+
+```bash
+magicblock setup-validator --config /etc/magicblock/config.toml
+```
+
+Use the same resolved identity and base-chain RPC for setup and for the leader.
+The command loads the exact config file and applies `MBV_` environment overrides.
+If you pass a base-chain override to the validator binary, make sure the setup
+config selects that same chain.
+
+The identity needs at least 5 SOL and must already be allowlisted by the
+Delegation Program. Setup does not fund or allowlist it. The command uses the
+identity to pay for and confirm one transaction that creates and delegates its
+Magic fee vault, or only delegates it if it already exists. If the vault is
+already delegated to that identity, setup sends no transaction. Failures exit
+nonzero. Routine restarts do not need setup.
+
+If confirmation times out, check the printed transaction signature on the
+configured base chain before retrying. A confirmed successful transaction means
+setup completed, even if the fees put the identity below 5 SOL. If the
+transaction failed or expired without landing, correct the cause and rerun
+setup. A missing transaction status alone does not mean it expired.
 
 ## Fee claims
 
@@ -39,7 +65,7 @@ an error on stderr.
 
 The validator no longer claims fees at startup or periodically. Remove the
 obsolete `[admin]` section and `MBV_ADMIN__*` environment overrides; they are no
-longer accepted. Fee-vault setup remains part of validator startup.
+longer accepted.
 
 For recurring claims, invoke the one-shot command from cron or a systemd timer.
 For example, this cron entry runs daily at midnight:

@@ -10,6 +10,10 @@ Prepare a configuration using the [leader example](../../config.validator.exampl
 Replace sample identities and provider credentials, choose storage and listener
 addresses, and supply the configured program executable files.
 
+Before starting with a new identity or base chain, fund and allowlist the
+identity and run [`magicblock setup-validator`](../magicblock/README.md#set-up-a-validator)
+with the leader configuration. Leader startup does not set up the fee vault.
+
 From the workspace root:
 
 ```bash
@@ -23,9 +27,8 @@ precedence over environment variables, which override the TOML file. See
 
 ## Operating it
 
-Fund the signing identity before starting: setup can submit base-chain
-transactions to initialize and delegate fee vaults. Without a configuration
-file, the leader connects to devnet; it does not start a local base chain.
+Without a configuration file, the leader connects to devnet; it does not start
+a local base chain.
 Domain registration is separate: use the [operator CLI](../magicblock/README.md).
 
 To let a verifier follow this leader, add its local public identity to

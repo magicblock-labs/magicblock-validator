@@ -71,6 +71,7 @@ jobs:
           mkdir -p "${node_pkg}/bin"
           envsubst < .github/packages/npm-package/package.json.tmpl > "${node_pkg}/package.json"
           cp "release-dist/magicblock-validator" "${node_pkg}/bin/${bin}"
+          cp "release-dist/magicblock" "${node_pkg}/bin/magicblock"
           mkdir -p ../release-binaries ../release-npm
           for artifact in $RELEASE_BINARIES; do
             cp "release-dist/$artifact" "../release-binaries/$artifact-$ASSET_SUFFIX"

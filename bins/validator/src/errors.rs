@@ -5,8 +5,6 @@ use chainlink::errors::ChainlinkError;
 use engine::EngineError;
 use replicator::ReplicationError;
 use runtime::Error as RuntimeError;
-use solana_pubkey::Pubkey;
-use solana_rpc_client_api::client_error::Error as RpcClientError;
 use solana_transaction_error::TransactionError;
 use task_scheduler::TaskSchedulerError;
 use thiserror::Error;
@@ -33,23 +31,8 @@ pub(crate) enum ApiError {
     #[error("Chainlink error: {0}")]
     ChainlinkError(Box<ChainlinkError>),
 
-    #[error("Failed to obtain balance for validator '{0}' from chain: {1}")]
-    FailedToObtainValidatorOnChainBalance(Pubkey, #[source] Box<RpcClientError>),
-
     #[error("Failed to sync rent sysvar from base chain: {0}")]
     FailedToSyncBaseChainRent(String),
-
-    #[error("Validator '{0}' is insufficiently funded on chain. Minimum is ({1} SOL)")]
-    ValidatorInsufficientlyFunded(Pubkey, u64),
-
-    #[error("Failed to initialize magic fee vault for validator '{0}': {1}")]
-    FailedToInitMagicFeeVault(Pubkey, #[source] Box<RpcClientError>),
-
-    #[error("Failed to delegate magic fee vault for validator '{0}': {1}")]
-    FailedToDelegateMagicFeeVault(Pubkey, #[source] Box<RpcClientError>),
-
-    #[error("On-chain setup transaction for validator '{0}' was rejected: {1}")]
-    OnchainSetupTransactionRejected(Pubkey, #[source] TransactionError),
 
     #[error("Failed to start metrics service: {0}")]
     FailedToStartMetricsService(io::Error),
