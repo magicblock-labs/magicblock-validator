@@ -15,7 +15,7 @@ use engine::Engine;
 use metrics::MetricsService;
 use nucleus::{
     metrics::EventTimer,
-    shutdown::{Service, ShutdownHandle, ShutdownManager, ShutdownReason},
+    shutdown::{CancellationToken, Service, ShutdownHandle, ShutdownManager, ShutdownReason},
 };
 use replicator::ReplicationDispatcher;
 use runtime::keeper_builder;
@@ -54,7 +54,7 @@ impl Leader {
         let mut builder = keeper_builder(&config.engine, &config.programs)?;
         builder.rent = Self::fetch_rent_from_base_chain(config.rpc_url()).await?;
         timer.record("Keeper runtime configured");
-        let engine = Engine::new(builder, None, &mut shutdown).await?;
+        let engine = Engine::new(builder, &mut shutdown).await?;
         timer.record("Engine initialized");
 
         let allowed = config
@@ -98,26 +98,30 @@ impl Leader {
             engine.clone(),
             config.chainlink.undelegation_request_poll_interval,
         );
-        let mut rpc_shutdown = shutdown.handle(Service::Rpc);
+        let rpc_stop = CancellationToken::new();
         let rpc = Aperture::bind(
             &config.aperture,
             engine.clone(),
             chainlink.clone(),
             config.engine.blockstore.blocktime,
-            rpc_shutdown.child(),
+            rpc_stop.clone(),
         )
         .await?;
         let rpc_bind = rpc.http_addr();
         let ws_bind = rpc.ws_addr();
         timer.record("RPC service initialized");
-        tokio::spawn(async move {
-            rpc.run().await;
-            let reason = if rpc_shutdown.requested() {
-                ShutdownReason::Signalled
-            } else {
-                ShutdownReason::Unexpected
-            };
-            rpc_shutdown.terminate(reason);
+        shutdown.spawn_async(Service::Rpc, move |stop| async move {
+            let run = rpc.run();
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                _ = stop.signalled() => {
+                    rpc_stop.cancel();
+                    run.await;
+                    ShutdownReason::Signalled
+                }
+                _ = &mut run => ShutdownReason::Unexpected,
+            }
         });
 
         debug!("Initializing task scheduler");
@@ -131,21 +135,20 @@ impl Leader {
         drop(timer);
 
         let mut timer = EventTimer::new("startup");
-        Self::spawn_primary_onchain_setup(
-            engine,
-            config.rpc_url().to_owned(),
-            shutdown.handle(Service::OnchainSetup),
-        );
+        let rpc_url = config.rpc_url().to_owned();
+        shutdown.spawn_async(Service::OnchainSetup, |stop| {
+            Self::primary_onchain_setup(engine, rpc_url, stop)
+        });
 
-        tokio::spawn(
-            undelegation_request_service.run(shutdown.handle(Service::UndelegationRequests)),
-        );
+        shutdown.spawn_async(Service::UndelegationRequests, |stop| {
+            undelegation_request_service.run(stop)
+        });
         timer.record("Undelegation request service started");
-        tokio::spawn(committor.run(shutdown.handle(Service::IntentExecution)));
+        shutdown.spawn_async(Service::IntentExecution, |stop| committor.run(stop));
         timer.record("Intent execution service started");
-        tokio::spawn(task_scheduler.run(shutdown.handle(Service::TaskScheduler)));
+        shutdown.spawn_async(Service::TaskScheduler, |stop| task_scheduler.run(stop));
         timer.record("Task scheduler started");
-        tokio::spawn(metrics.run(shutdown.handle(Service::Metrics)));
+        shutdown.spawn_async(Service::Metrics, |stop| metrics.run(stop));
         timer.record("Metrics service started");
         drop(timer);
 
@@ -355,48 +358,49 @@ impl Leader {
         }
     }
 
-    fn spawn_primary_onchain_setup(engine: Engine, rpc_url: String, mut shutdown: ShutdownHandle) {
+    async fn primary_onchain_setup(
+        engine: Engine,
+        rpc_url: String,
+        shutdown: ShutdownHandle,
+    ) -> ShutdownReason {
         let identity = engine.authority();
         // Ephemeral mode does a non-blocking startup balance check.
-        tokio::spawn(async move {
-            let setup = async move {
-                let mut timer = EventTimer::new("onchain-setup");
-                Self::with_onchain_setup_retries("ensure_funded_on_chain", || {
-                    Self::ensure_validator_funded_on_chain(rpc_url.clone(), identity)
-                })
-                .await?;
-                timer.record("Validator balance checked");
+        let setup = async move {
+            let mut timer = EventTimer::new("onchain-setup");
+            Self::with_onchain_setup_retries("ensure_funded_on_chain", || {
+                Self::ensure_validator_funded_on_chain(rpc_url.clone(), identity)
+            })
+            .await?;
+            timer.record("Validator balance checked");
 
-                Self::with_onchain_setup_retries("ensure_magic_fee_vault_on_chain", || {
-                    Self::ensure_magic_fee_vault_on_chain(&engine, rpc_url.clone())
-                })
-                .await?;
-                timer.record("Magic fee vault setup attempt completed");
+            Self::with_onchain_setup_retries("ensure_magic_fee_vault_on_chain", || {
+                Self::ensure_magic_fee_vault_on_chain(&engine, rpc_url.clone())
+            })
+            .await?;
+            timer.record("Magic fee vault setup attempt completed");
 
+            ApiResult::Ok(())
+        };
+        let result = tokio::select! {
+            _ = shutdown.signalled() => {
+                debug!("On-chain setup cancelled by shutdown");
                 ApiResult::Ok(())
-            };
-            let result = tokio::select! {
-                _ = shutdown.signalled() => {
-                    debug!("On-chain setup cancelled by shutdown");
-                    ApiResult::Ok(())
-                }
-                result = setup => result,
-            };
-            let reason = match result {
-                Err(error) => ShutdownReason::Error(Box::new(error)),
-                Ok(()) => {
-                    shutdown.signalled().await;
-                    ShutdownReason::Signalled
-                }
-            };
-            shutdown.terminate(reason);
-        });
+            }
+            result = setup => result,
+        };
+        match result {
+            Err(error) => ShutdownReason::Error(Box::new(error)),
+            Ok(()) => {
+                shutdown.signalled().await;
+                ShutdownReason::Signalled
+            }
+        }
     }
 
     #[instrument(skip(self))]
     pub(crate) async fn wait(mut self) -> ShutdownReason {
-        let reason = self.shutdown.wait().await;
+        let trigger = self.shutdown.wait().await;
         self.chainlink.shutdown().await;
-        reason.combine(self.shutdown.terminate().await)
+        ShutdownReason::from(trigger.map(|_| ())).combine(self.shutdown.terminate().await)
     }
 }

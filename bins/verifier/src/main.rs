@@ -5,9 +5,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use config::{ConfigError, VerifierParams};
 use engine::Engine;
-use nucleus::shutdown::{Service, ShutdownManager, ShutdownReason};
+use nucleus::shutdown::{Service, ShutdownManager, ShutdownReason, ShutdownTrigger};
 use replicator::{ReplicationClient, ReplicationDispatcher};
-use tokio::sync::mpsc;
 use tracing::{error, info};
 
 #[global_allocator]
@@ -35,16 +34,17 @@ async fn run() -> Result<ShutdownReason> {
         .await
         .context("failed to bind metrics service")?;
     let mut metrics_shutdown = ShutdownManager::default();
-    let shutdown = metrics_shutdown.handle(Service::Metrics);
-    tokio::spawn(metrics.run(shutdown));
+    metrics_shutdown.spawn_async(Service::Metrics, |stop| metrics.run(stop));
 
-    loop {
-        let reason = run_engine(&config, &mut metrics_shutdown).await?;
-        if !matches!(&reason, ShutdownReason::RestartRequired) {
-            return Ok(reason.combine(metrics_shutdown.terminate().await));
+    let result = loop {
+        match run_engine(&config, &mut metrics_shutdown).await {
+            Ok((_, true)) => info!("restarting the verifier"),
+            Ok((reason, false)) => break Ok(reason),
+            Err(error) => break Err(error),
         }
-        info!("restarting the verifier");
-    }
+    };
+    let metrics_reason = metrics_shutdown.terminate().await;
+    result.map(|reason| reason.combine(metrics_reason))
 }
 
 fn load_config() -> Result<Option<VerifierParams>> {
@@ -61,23 +61,17 @@ fn load_config() -> Result<Option<VerifierParams>> {
 async fn run_engine(
     config: &VerifierParams,
     metrics_shutdown: &mut ShutdownManager,
-) -> Result<ShutdownReason> {
+) -> Result<(ShutdownReason, bool)> {
     let mut shutdown = ShutdownManager::default();
     let builder = runtime::keeper_builder(&config.engine, &config.programs)
         .context("failed to build verifier runtime image")?;
-    let (pacer, blocks) = mpsc::channel(16);
-    let engine = Engine::new(builder, Some(blocks), &mut shutdown)
+    let engine = Engine::new_external(builder, &mut shutdown)
         .await
         .context("failed to open verifier engine")?;
     let replication = &config.engine.replication;
-    let lifecycle = async {
-        ReplicationClient::spawn(
-            replication.upstream_address,
-            engine.clone(),
-            pacer,
-            &mut shutdown,
-        )
-        .context("failed to start replication client")?;
+    let lifecycle: Result<_> = async {
+        ReplicationClient::spawn(replication.upstream_address, engine.clone(), &mut shutdown)
+            .context("failed to start replication client")?;
         if !replication.allowed_followers.is_empty() {
             let allowed = replication
                 .allowed_followers
@@ -87,7 +81,7 @@ async fn run_engine(
                 .into();
             ReplicationDispatcher::spawn(
                 replication.bind_address.0,
-                engine.clone(),
+                Engine::clone(&engine),
                 allowed,
                 &mut shutdown,
             )
@@ -96,14 +90,17 @@ async fn run_engine(
         }
         Ok(tokio::select! {
             biased;
-            reason = metrics_shutdown.wait() => reason,
-            reason = shutdown.wait() => reason,
+            trigger = metrics_shutdown.wait() => { trigger?; false },
+            trigger = shutdown.wait() => {
+                matches!(trigger?, ShutdownTrigger::ServiceExited(Service::ReplicationClient))
+            }
         })
     }
     .await;
     let shutdown_reason = shutdown.terminate().await;
     drop(engine);
-    lifecycle.map(|reason| reason.combine(shutdown_reason))
+    let restart = lifecycle? && matches!(shutdown_reason, ShutdownReason::RestartRequired);
+    Ok((shutdown_reason, restart))
 }
 
 fn exit(reason: ShutdownReason) -> ExitCode {

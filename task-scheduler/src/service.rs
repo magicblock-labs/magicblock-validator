@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use engine::Engine;
 use hydra_api::{ephemeral::ID as EPHEMERAL_PROGRAM_ID, instruction::ephemeral};
 use keeper::error::KeeperError;
@@ -12,10 +10,7 @@ use solana_pubkey::Pubkey;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
-use tokio::{
-    select,
-    sync::{Semaphore, mpsc},
-};
+use tokio::{select, sync::mpsc};
 use tracing::*;
 
 use crate::{
@@ -32,10 +27,10 @@ pub struct TaskSchedulerService {
     /// commits; task requests arrive on this stream.
     service_messages: mpsc::UnboundedReceiver<Vec<u8>>,
     /// Schedule/cancel worker; one request runs at a time.
-    processor: Arc<Processor>,
+    processor: Processor,
 }
 
-/// Schedule/cancel worker, shared with the active request.
+/// Schedule/cancel worker.
 struct Processor {
     legacy_crank_programs: Vec<Pubkey>,
     /// Reads account state and the latest blockhash/slot, and provides the
@@ -59,62 +54,40 @@ impl TaskSchedulerService {
     ) -> TaskSchedulerResult<Self> {
         Ok(Self {
             service_messages: engine.transactions().subscribe_service_messages()?,
-            processor: Arc::new(Processor {
+            processor: Processor {
                 engine,
                 rpc_client: RpcClient::new(self_rpc_url),
                 slot_interval,
                 legacy_crank_programs,
-            }),
+            },
         })
     }
 
     /// Runs the task scheduler and reports its terminal status.
-    pub async fn run(mut self, mut shutdown: ShutdownHandle) {
+    pub async fn run(mut self, shutdown: ShutdownHandle) -> ShutdownReason {
         self.run_loop(&shutdown).await;
-        let reason = if shutdown.requested() {
+        if shutdown.requested() {
             ShutdownReason::Signalled
         } else {
             ShutdownReason::Unexpected
-        };
-        shutdown.terminate(reason);
+        }
     }
 
     /// Main loop: serves runtime schedule/cancel requests until cancelled.
     async fn run_loop(&mut self, shutdown: &ShutdownHandle) {
-        let submissions = Arc::new(Semaphore::new(1));
         loop {
-            // Reserve in receive order, before inspecting crank state or spawning work.
-            let Ok(permit) = (select! {
-                permit = Arc::clone(&submissions).acquire_owned() => permit,
+            let message = select! {
+                biased;
                 _ = shutdown.signalled() => break,
-            }) else {
+                message = self.service_messages.recv() => message,
+            };
+            let Some(encoded) = message else {
+                info!("Service message stream closed, stopping task scheduler");
                 break;
             };
-            select! {
-                message = self.service_messages.recv() => {
-                    let encoded = match message {
-                        Some(encoded) => encoded,
-                        None => {
-                            info!("Service message stream closed, stopping task scheduler");
-                            break;
-                        }
-                    };
-                    // The stream carries every service message, not only task
-                    // requests; anything that is not a `TaskRequest` is ignored.
-                    let Ok(request) =
-                        wincode::deserialize::<TaskRequest>(&encoded)
-                    else {
-                        continue;
-                    };
-                    let processor = Arc::clone(&self.processor);
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        processor.process(request).await;
-                    });
-                }
-                _ = shutdown.signalled() => {
-                    break;
-                }
+            // Keep the serial submission inside the service so it finishes before the join.
+            if let Ok(request) = wincode::deserialize::<TaskRequest>(&encoded) {
+                self.processor.process(request).await;
             }
         }
 
@@ -390,14 +363,15 @@ mod tests {
     async fn test_service_shuts_down_on_cancel() {
         mbv_core::logger::init_for_tests();
 
-        let (_engine, service) = test_service().await;
+        let (engine, service) = test_service().await;
         let mut shutdown = ShutdownManager::default();
-        let handle = tokio::spawn(service.run(shutdown.handle(Service::TaskScheduler)));
+        shutdown.spawn_async(Service::TaskScheduler, |stop| service.run(stop));
 
-        let _ = shutdown.terminate().await;
-        tokio::time::timeout(tokio::time::Duration::from_secs(2), handle)
-            .await
-            .expect("service should shut down promptly")
-            .expect("task should not panic");
+        let reason =
+            tokio::time::timeout(tokio::time::Duration::from_secs(2), shutdown.terminate())
+                .await
+                .expect("service should shut down promptly");
+        assert!(matches!(reason, ShutdownReason::Signalled));
+        engine.close().await;
     }
 }

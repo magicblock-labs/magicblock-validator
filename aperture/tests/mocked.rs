@@ -2,10 +2,7 @@
 
 use std::time::Duration;
 
-use engine::{
-    pacemaker::ExternalBlock,
-    testkit::{Pacing, TestEngine},
-};
+use engine::testkit::{Pacing, TestEngine};
 use keeper::testkit::{Dirs, block, keeper_builder};
 use nucleus::runtime::BlockInput;
 use setup::RpcTestEnv;
@@ -153,8 +150,8 @@ async fn test_get_epoch_info() {
         for slot in [0, slots - 1, slots, slots + 1, 3 * slots + 2] {
             let clock = env.engine.clock(env.engine.blocks().latest());
             if slot != 0 {
-                let (boundary, submitted) = ExternalBlock::new(BlockInput::Production(block(slot)));
-                env.engine.pacer().send(boundary).await.unwrap();
+                let submitted =
+                    env.engine.external().submit_block(BlockInput::Production(block(slot)));
                 tokio::time::timeout(Duration::from_secs(4), submitted).await.unwrap().unwrap();
             }
             let info = env.rpc.get_epoch_info().await.unwrap();
