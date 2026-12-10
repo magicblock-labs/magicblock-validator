@@ -1,7 +1,7 @@
 # magicblock
 
-Operator tools for claiming validator fees, managing a validator's domain record,
-checking its RPC and execution paths, and monitoring transaction failures. These
+Operator tools for provisioning leaders, claiming fees, managing domain records,
+checking RPC and execution paths, and monitoring transaction failures. These
 commands do not start or stop the validator or Engine.
 
 Outcomes and diagnostics are logged to stderr. Healthcheck stages are logged at
@@ -18,6 +18,27 @@ cargo build --release --locked -p magicblock
 
 The binary is `target/release/magicblock`. Use that path below, or add it to
 your `PATH`. Run `magicblock --help` for available commands.
+
+## Set up a validator
+
+Before starting a leader with a new identity or on a new base chain, run:
+
+```bash
+magicblock setup-validator --config /etc/magicblock/config.toml
+```
+
+Use the same resolved identity and base-chain RPC for setup and for the leader.
+The command loads the exact config file and applies `MBV_` environment overrides.
+If you pass a base-chain override to the validator binary, make sure the setup
+config selects that same chain.
+
+The identity needs at least 5 SOL and must already be allowlisted by the
+Delegation Program. Setup does not fund or allowlist it. The command uses the
+identity to pay for and confirm one transaction that creates and delegates its
+Magic fee vault, or only delegates it if it already exists. If the vault is
+already delegated to that identity, setup sends no transaction. Failures exit
+nonzero; after correcting the cause, rerun setup before starting the leader.
+Routine restarts do not need setup.
 
 ## Fee claims
 
@@ -39,7 +60,7 @@ an error on stderr.
 
 The validator no longer claims fees at startup or periodically. Remove the
 obsolete `[admin]` section and `MBV_ADMIN__*` environment overrides; they are no
-longer accepted. Fee-vault setup remains part of validator startup.
+longer accepted.
 
 For recurring claims, invoke the one-shot command from cron or a systemd timer.
 For example, this cron entry runs daily at midnight:

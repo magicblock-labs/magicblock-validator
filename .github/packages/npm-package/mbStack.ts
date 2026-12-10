@@ -10,13 +10,15 @@
 // ephemeral-validator, so scheduled tasks actually fire locally.
 //
 // It spawns the existing sibling wrapper scripts (mbTestValidator.js,
-// ephemeralValidator.js, queryFilteringService.js, hydraCranker.js). It only adds
-// ordering, health gating, an endpoint summary, and supervision.
+// ephemeralValidator.js, queryFilteringService.js, hydraCranker.js).
 //
-import http from "http";
-import path from "path";
 import { spawn, ChildProcess } from "child_process";
+import { mkdtemp, rm, writeFile } from "fs/promises";
+import http from "http";
+import { tmpdir } from "os";
+import path from "path";
 import { parseStackArgs, vrfServiceConfigs } from "./mbStackConfig";
+import { findPackagedBinary } from "./nativeBinary";
 
 const HOST = "127.0.0.1";
 
@@ -41,22 +43,11 @@ const CRANKER_PORT = port("MB_STACK_CRANKER_PORT", 9797);
 // Which base chain the ephemeral-validator clones from / commits to. Defaults to
 // the local mb-test-validator; override (comma-separated remotes, e.g.
 // MB_STACK_ER_REMOTES=devnet) to point the ER at a real provisioned base.
-function erRemotes(): string[] {
-  const override = process.env.MB_STACK_ER_REMOTES;
-  if (override) {
-    return override
-      .split(",")
-      .map((r) => r.trim())
-      .filter((r) => r.length > 0)
-      .flatMap((r) => ["--remotes", r]);
-  }
-  return [
-    "--remotes",
-    `http://${HOST}:${BASE_PORT}`,
-    "--remotes",
-    `ws://${HOST}:${BASE_PORT + 1}`,
-  ];
-}
+const EXTERNAL_REMOTES = process.env.MB_STACK_ER_REMOTES;
+const ER_REMOTES = EXTERNAL_REMOTES
+  ? EXTERNAL_REMOTES.split(",").map((remote) => remote.trim()).filter(Boolean)
+  : [`http://${HOST}:${BASE_PORT}`, `ws://${HOST}:${BASE_PORT + 1}`];
+const ER_LISTEN = `${HOST}:${ER_PORT}`;
 
 interface Service {
   name: string;
@@ -141,7 +132,7 @@ const SERVICES: Service[] = [
   {
     name: "ephemeral-validator",
     script: "ephemeralValidator.js",
-    args: ["--listen", `${HOST}:${ER_PORT}`, ...erRemotes()],
+    args: ["--listen", ER_LISTEN, ...ER_REMOTES.flatMap((remote) => ["--remotes", remote])],
     healthPort: ER_PORT,
     tag: "er",
     color: "\x1b[32m", // green
@@ -325,16 +316,12 @@ async function pingHealth(
   if (health !== "ok") return false;
 
   if (!requiredAccount) return true;
-  const account = await postRpc(healthPort, "getAccountInfo", [
+  const account = (await postRpc(healthPort, "getAccountInfo", [
     requiredAccount,
-    { encoding: "base64" },
-  ]);
-  return (
-    typeof account === "object" &&
-    account !== null &&
-    "value" in account &&
-    account.value !== null
-  );
+    { encoding: "base64", commitment: "confirmed" },
+  ])) as { context: { slot: number }; value: unknown } | null;
+  // A genesis program can be visible as an account before it can execute.
+  return Boolean(account?.context?.slot && account.value);
 }
 
 async function waitForHealth(svc: Service, timeoutMs = 120000): Promise<void> {
@@ -425,12 +412,50 @@ function startService(svc: Service): ChildProcess {
   return child;
 }
 
+async function setupLocalValidator(): Promise<void> {
+  const bin = findPackagedBinary("magicblock");
+  const dir = await mkdtemp(path.join(tmpdir(), "mb-stack-"));
+  const env = { ...process.env };
+  // Match the leader's explicit CLI overrides without changing its identity overrides.
+  for (const key of Object.keys(env)) {
+    if (["MBV_REMOTES", "MBV_APERTURE__LISTEN"].includes(key.toUpperCase())) {
+      delete env[key];
+    }
+  }
+  try {
+    const config = path.join(dir, "leader.toml");
+    await writeFile(
+      config,
+      `remotes = ${JSON.stringify(ER_REMOTES)}\n[aperture]\nlisten = ${JSON.stringify(ER_LISTEN)}\n`,
+    );
+    if (shuttingDown) return;
+    const child = spawn(bin, ["setup-validator", "--config", config], {
+      detached: true,
+      env,
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+    children.push({ name: "validator setup", child });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", (code, signal) => {
+          if (code === 0) resolve();
+          else reject(new Error(`Local validator setup failed (${signal ?? `exit ${code}`})`));
+        });
+      });
+    } finally {
+      children.splice(children.findIndex((entry) => entry.child === child), 1);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 function printSummary(): void {
   console.log("");
   console.log(color("MagicBlock stack is ready.", `${BOLD}`));
-  const remotesOverride = process.env.MB_STACK_ER_REMOTES;
-  if (remotesOverride) {
-    console.log(`${color("Base chain:", CYAN)}             ${remotesOverride}`);
+  if (EXTERNAL_REMOTES) {
+    console.log(`${color("Base chain:", CYAN)}             ${EXTERNAL_REMOTES}`);
   }
   if (WITH_CRANKER) {
     console.log(
@@ -451,7 +476,7 @@ async function main(): Promise<void> {
     HOST,
     BASE_PORT,
     ER_PORT,
-    process.env.MB_STACK_ER_REMOTES,
+    EXTERNAL_REMOTES,
   ).map((service) => ({
     ...service,
     script: "vrfOracle.js",
@@ -462,7 +487,7 @@ async function main(): Promise<void> {
   // skip it so we don't boot an idle validator.
   const coreServices = SERVICES.filter((s) => {
     if (s.script === "mbTestValidator.js")
-      return !process.env.MB_STACK_ER_REMOTES;
+      return !EXTERNAL_REMOTES;
     if (s.script === "hydraCranker.js") return WITH_CRANKER;
     return true;
   });
@@ -473,6 +498,10 @@ async function main(): Promise<void> {
   ];
 
   for (const svc of services) {
+    if (svc.script === "ephemeralValidator.js" && !EXTERNAL_REMOTES) {
+      await setupLocalValidator();
+      if (shuttingDown) return;
+    }
     startService(svc);
     if (svc.healthPort === undefined) {
       console.log(`${color("✔", GREEN)} ${color(svc.name, svc.color)} started`);

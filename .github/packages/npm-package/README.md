@@ -13,6 +13,8 @@ npx --package @magicblock-labs/ephemeral-validator mb-stack
 Connect your application to **http://127.0.0.1:6699** (WebSocket:
 **ws://127.0.0.1:6700**). The stack starts a base-chain test validator, an
 ephemeral validator, and a query-filtering service.
+On the bundled local base chain, the stack provisions the leader's Magic fee
+vault before launching the ephemeral validator.
 
 Pass `--cranker` to also supervise a `hydra-cranker` pointed at the ephemeral
 validator, so scheduled tasks are actually triggered locally:
@@ -42,7 +44,10 @@ services too.
 
 Each WebSocket port is its RPC port plus one. Setting `MB_STACK_ER_REMOTES`
 skips the local base-chain validator; the external chain must have the required
-MagicBlock programs and accounts.
+MagicBlock programs and accounts. Use
+[`magicblock setup-validator`](../../../bins/magicblock/README.md#set-up-a-validator)
+with the matching leader identity and base-chain RPC before pointing the stack
+at an external base chain. The stack never provisions external remotes.
 
 Extra arguments go to the base-chain test validator, for example:
 

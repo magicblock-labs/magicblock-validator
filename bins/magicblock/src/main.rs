@@ -4,6 +4,7 @@ mod claim_fees;
 mod domain;
 mod healthcheck;
 mod monitor;
+mod setup_validator;
 
 use std::{io, path::PathBuf};
 
@@ -31,6 +32,8 @@ enum Command {
     Healthcheck(healthcheck::Args),
     /// Passively log Engine transaction failures.
     Monitor(monitor::Args),
+    /// Check the leader identity and provision its Magic fee vault on the base chain.
+    SetupValidator(ConfigArgs),
 }
 
 impl Command {
@@ -41,6 +44,7 @@ impl Command {
             Self::Domain(args) => args.run().await,
             Self::Healthcheck(args) => args.run().await,
             Self::Monitor(args) => args.run().await,
+            Self::SetupValidator(args) => setup_validator::run(args.load()?).await,
         }
     }
 }

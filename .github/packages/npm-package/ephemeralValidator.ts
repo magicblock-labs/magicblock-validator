@@ -2,8 +2,8 @@
 import fs from "fs";
 import { spawn, spawnSync } from "child_process";
 import path from "path";
-import { arch, platform } from "os";
 import { VERSIONS } from "./getVersions";
+import { findPackagedBinary } from "./nativeBinary";
 
 const PACKAGE_VERSION = `ephemeral-validator ${VERSIONS.EPHEMERAL_VALIDATOR}`;
 
@@ -14,23 +14,6 @@ function getBinaryVersion(location: string): [string | null, string | null] {
     (result.stderr.length > 0 && result.stderr.toString().trim()) ||
     null;
   return [error, result.stdout && result.stdout.toString().trim()];
-}
-
-function getExePath(): string {
-  let os: string = platform();
-  let extension = "";
-  if (["win32", "cygwin"].includes(os)) {
-    os = "windows";
-    extension = ".exe";
-  }
-  const binaryName = `@magicblock-labs/ephemeral-validator-${os}-${arch()}/bin/ephemeral-validator${extension}`;
-  try {
-    return require.resolve(binaryName);
-  } catch (e) {
-    throw new Error(
-      `Couldn't find application binary inside node_modules for ${os}-${arch()}, expected location: ${binaryName}`,
-    );
-  }
 }
 
 function runWithForwardedExit(child: ReturnType<typeof spawn>): void {
@@ -60,7 +43,7 @@ function runEphemeralValidator(location: string): void {
 
 function tryPackageEphemeralValidator(): boolean {
   try {
-    const path = getExePath();
+    const path = findPackagedBinary("ephemeral-validator");
     runEphemeralValidator(path);
     return true;
   } catch (e) {
