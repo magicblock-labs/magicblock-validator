@@ -77,8 +77,11 @@ impl ChainSync {
         } = prepared;
         let result = match actions {
             Ok(actions) => {
-                let actions = actions.map(|actions| PostFinalize { source_program, actions });
                 let accessor = self.engine.account(pubkey).await?;
+                if activation_superseded(&accessor, AccountMode::Delegated, account.read().slot()) {
+                    return Ok(());
+                }
+                let actions = actions.map(|actions| PostFinalize { source_program, actions });
                 self.write_delegated_image(accessor, account.clone(), source_program, actions)
                     .await
             }

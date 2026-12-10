@@ -4,6 +4,7 @@ use delegation_program_api::{
 use engine::testkit::TestEngine;
 use hyper::StatusCode;
 use keeper::testkit::{V42_ID, store_v42, v42_builder};
+use nucleus::shutdown::ShutdownTrigger;
 use nucleus::testkit::v42_sum;
 use solana_account::{AccountMode, AccountSharedData, ReadableAccount};
 use solana_program_pack::Pack;
@@ -946,15 +947,11 @@ async fn outstanding_limit_triggers_coordinated_shutdown() {
     let (_grpc, grpc_rx) = mpsc::channel(1);
     let (_evictions, evictions) = mpsc::unbounded_channel();
     let mut manager = ShutdownManager::default();
-    let shutdown = manager.handle(Service::ChainSyncWorker);
-    let task = tokio::spawn(ChainSync::run(
-        Arc::clone(&sync),
-        ws_rx,
-        grpc_rx,
-        evictions,
-        shutdown,
-    ));
-    let reason = within(async {
+    let worker = sync.clone();
+    manager.spawn_async(Service::ChainSyncWorker, |stop| {
+        worker.run(ws_rx, grpc_rx, evictions, stop)
+    });
+    let trigger = within(async {
         ws.send(Event::Acknowledged(sub)).await.unwrap();
         for _ in 0..=WORK_LIMIT {
             ws.send(Event::Update {
@@ -966,14 +963,18 @@ async fn outstanding_limit_triggers_coordinated_shutdown() {
         }
         manager.wait().await
     })
-    .await;
+    .await
+    .unwrap();
+    assert!(matches!(
+        trigger,
+        ShutdownTrigger::ServiceExited(Service::ChainSyncWorker)
+    ));
+    // Termination must join the worker even with a held lease and a full backlog.
+    let reason = within(manager.terminate()).await;
     assert!(
         matches!(&reason, ShutdownReason::Error(error) if error.to_string().contains("8192 outstanding operations"))
     );
-    within(task).await.unwrap();
-    // The held lease is deliberately released only after termination: no backlog drain was needed.
     drop(lease);
-    within(manager.terminate()).await;
     drop(sync);
     engine.close().await;
 }

@@ -23,7 +23,6 @@ use tokio::sync::{
     mpsc::{self, Receiver, UnboundedReceiver},
     oneshot,
 };
-use tracing::error;
 
 /// Coverage and scheduling are owned by this loop, never by futures waiting on Engine or providers.
 struct Worker<'a> {
@@ -62,33 +61,22 @@ enum Control {
 
 impl ChainSync {
     /// Runs the update worker until coordinated shutdown or a terminal processing failure.
-    /// Drops the worker's shared handle before reporting its termination reason.
     pub(super) async fn run(
         self: Arc<Self>,
         websocket: Receiver<websocket::Event>,
         grpc: Receiver<grpc::Event>,
         evictions: UnboundedReceiver<Pubkey>,
-        mut shutdown: ShutdownHandle,
-    ) {
-        let reason = {
-            let mut worker = Worker::new(&self);
-            tokio::select! {
-                biased;
-                _ = shutdown.signalled() => ShutdownReason::Signalled,
-                result = worker.run_updates(websocket, grpc, evictions) => match result {
-                    Ok(()) => {
-                        error!("ChainSync worker stopped unexpectedly");
-                        ShutdownReason::Unexpected
-                    }
-                    Err(error) => {
-                        error!(%error, "ChainSync worker stopped unexpectedly");
-                        ShutdownReason::Error(Box::new(error))
-                    }
-                },
-            }
-        };
-        drop(self);
-        shutdown.terminate(reason);
+        shutdown: ShutdownHandle,
+    ) -> ShutdownReason {
+        let mut worker = Worker::new(&self);
+        tokio::select! {
+            biased;
+            _ = shutdown.signalled() => ShutdownReason::Signalled,
+            result = worker.run_updates(websocket, grpc, evictions) => match result {
+                Ok(()) => ShutdownReason::Unexpected,
+                Err(error) => ShutdownReason::Error(Box::new(error)),
+            },
+        }
     }
 }
 

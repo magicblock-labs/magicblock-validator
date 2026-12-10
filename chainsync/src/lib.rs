@@ -138,14 +138,10 @@ impl ChainSync {
             websocket,
             grpc,
         });
-        let shutdown = shutdown.handle(Service::ChainSyncWorker);
-        tokio::spawn(Self::run(
-            Arc::clone(&chain_sync),
-            websocket_rx,
-            grpc_rx,
-            evictions,
-            shutdown,
-        ));
+        let worker = chain_sync.clone();
+        shutdown.spawn_async(Service::ChainSyncWorker, |stop| {
+            worker.run(websocket_rx, grpc_rx, evictions, stop)
+        });
         Ok(chain_sync)
     }
 

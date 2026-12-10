@@ -9,6 +9,7 @@ use spl_token_2022::{
 
 use super::{HandlerResult, RpcHandlers};
 use crate::{
+    RpcResult,
     account::encoding::{AccountEncoder, TokenMint},
     error::RpcError,
     requests::{JsonHttpRequest as JsonRequest, params::Base58, payload::ResponsePayload},

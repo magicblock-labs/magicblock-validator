@@ -6,7 +6,7 @@ use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use spl_token::state::Account as SplAccount;
 
-use crate::{Error::InvalidAtaProjection, Result};
+use crate::{Error::InvalidAtaProjection, Result, delegation::activation_superseded};
 
 /// Recomputes from a fresh snapshot after conflicts, never replaying a stale merge.
 pub(crate) async fn materialize<'a>(
@@ -16,8 +16,12 @@ pub(crate) async fn materialize<'a>(
     actions: Option<PostFinalize>,
 ) -> Result<()> {
     let pubkey = accessor.pubkey();
+    let incoming = projection.read();
     let mut retries = 3;
     loop {
+        if activation_superseded(&accessor, incoming.mode(), incoming.slot()) {
+            return Ok(());
+        }
         let (expected, account) = engine
             .accounts()
             .loader()

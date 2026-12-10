@@ -208,11 +208,15 @@ struct UnconfirmedRpc(MockSender, std::sync::Mutex<bool>);
 
 #[async_trait::async_trait]
 impl RpcSender for UnconfirmedRpc {
-    async fn send(&self, request: RpcRequest, params: json::Value) -> RpcResult<json::Value> {
+    async fn send(
+        &self,
+        request: RpcRequest,
+        params: serde_json::Value,
+    ) -> RpcResult<serde_json::Value> {
         match request {
             RpcRequest::IsBlockhashValid => *self.1.lock().unwrap() = true,
             RpcRequest::GetSignatureStatuses if !*self.1.lock().unwrap() => {
-                return Ok(json::json!({ "context": { "slot": 1 }, "value": [null] }));
+                return Ok(serde_json::json!({ "context": { "slot": 1 }, "value": [null] }));
             }
             _ => {}
         }
