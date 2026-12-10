@@ -41,28 +41,4 @@ ChainSync calls, including companion accounts and repeated acquisition waves.
 See [service interfaces](https://github.com/magicblock-labs/knowledge-base/blob/main/projects/magicblock-validator/service-interfaces.md)
 for detailed client-facing behavior.
 
-## Metrics
-
-Leaders and verifiers expose `GET /metrics` on `[metrics].address`. The standalone
-`MetricsService` does not require an RPC service or ChainSync instance. Use distinct
-bind addresses when running multiple processes on one host. A reachable endpoint
-does not imply that a verifier has caught up.
-
-Collectors live in their owning crate and register in the default Prometheus
-registry. Metrics update during normal operations, without a collection ticker or
-telemetry-only RPC requests. Names identify the owning component, such as
-`aperture_rpc_requests_total` or `committor_inflight_intents`, without a global MBV
-prefix. Engine and ChainSync retain their existing series. New collectors appear
-when their owner first records an event. Labels describe bounded methods, tasks, or outcomes,
-not account addresses or transaction signatures.
-
-For a listener at `127.0.0.1:9090`, configure Prometheus with:
-
-```yaml
-scrape_configs:
-  - job_name: magicblock-validator
-    static_configs:
-      - targets: ["127.0.0.1:9090"]
-```
-
 [Back to workspace](../README.md)

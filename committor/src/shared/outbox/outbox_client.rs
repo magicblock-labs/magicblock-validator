@@ -17,9 +17,12 @@ use solana_transaction_error::TransactionError;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, error};
 
-use crate::shared::outbox::{
-    OutboxClient,
-    outbox_intent_bundles_reader::{InternalOutboxIntentBundlesReader, fetch_outbox_intent},
+use crate::{
+    metrics,
+    shared::outbox::{
+        OutboxClient,
+        outbox_intent_bundles_reader::{InternalOutboxIntentBundlesReader, fetch_outbox_intent},
+    },
 };
 
 const ALREADY_PROCESSED_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -156,6 +159,7 @@ impl InternalOutboxClient {
             .ok_or((vec![], InternalOutboxClientError::MagicContextMissing))?
             .map_err(|err| (vec![], err.into()))?;
 
+        metrics::pending_magic_context(magic_context.scheduled_base_intents.len());
         self.send_accept_tx(magic_context.scheduled_base_intents).await
     }
 

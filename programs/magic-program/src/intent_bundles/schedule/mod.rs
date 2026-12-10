@@ -24,6 +24,7 @@ pub(crate) use crate::intent_bundles::{
     process_accept_scheduled_commits::*, process_execute_callback::*,
 };
 use crate::{
+    metrics,
     utils::accounts::{
         InstructionAccount, get_instruction_account_with_idx, get_instruction_pubkey_with_idx,
         get_writable_with_idx,
@@ -92,6 +93,7 @@ pub(crate) fn check_commit_limits(
         }
     }
     if limit_exceeded {
+        metrics::sponsored_limit();
         Err(InstructionError::Custom(COMMIT_LIMIT_ERR))
     } else {
         Ok(())

@@ -9,6 +9,8 @@ use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_signer::Signer;
 
+use crate::metrics;
+
 // The validator attests to the wrapped call at Create time. This also keeps
 // wrappers scheduled before this builtin existed from acquiring authority.
 fn approval_message(crank: &Pubkey, ix: &Instruction) -> Result<Vec<u8>, InstructionError> {
@@ -117,6 +119,7 @@ declare_process_instruction!(
         drop(account);
         ix.program_id = target;
         ix.accounts.remove(0);
+        metrics::invoke_wrapper();
         ctx.native_invoke_as(CRANK_PROGRAM_ID, ix, &[])
     }
 );

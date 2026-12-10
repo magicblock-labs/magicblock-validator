@@ -16,6 +16,7 @@ use crate::{
         process_close_magic_account, process_close_magic_ata, process_create_magic_account,
         process_create_magic_ata, process_resize_magic_account,
     },
+    metrics::{self, AccountOp},
     outbox_intent::{
         process_close_outbox_intent::process_close_outbox_intent,
         process_create_outbox_intent::process_create_outbox_intent,
@@ -119,11 +120,18 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
         ScheduleIntentBundle(args) => {
             process_schedule_intent_bundle(signers, invoke_context, args, true)
         }
-        ScheduleTask(args) => process_schedule_task(signers, invoke_context, args),
-        CancelTask { task_id } => process_cancel_task(signers, invoke_context, task_id),
+        ScheduleTask(args) => {
+            metrics::schedule();
+            process_schedule_task(signers, invoke_context, args)
+        }
+        CancelTask { task_id } => {
+            metrics::cancel();
+            process_cancel_task(signers, invoke_context, task_id)
+        }
         DisableExecutableCheck => Ok(()),
         EnableExecutableCheck => Ok(()),
         CreateMagicAccount { data_len } => {
+            metrics::legacy_account_request(AccountOp::Create);
             ic_msg!(
                 invoke_context,
                 "Deprecated MagicBlockInstruction::CreateMagicAccount; migrate to MagicAccountInstruction::CreateMagicAccount via program {}",
@@ -132,6 +140,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             process_create_magic_account(invoke_context, transaction_context, data_len)
         }
         ResizeMagicAccount { new_data_len } => {
+            metrics::legacy_account_request(AccountOp::Resize);
             ic_msg!(
                 invoke_context,
                 "Deprecated MagicBlockInstruction::ResizeMagicAccount; migrate to MagicAccountInstruction::ResizeMagicAccount via program {}",
@@ -140,6 +149,7 @@ declare_process_instruction!(Entrypoint, DEFAULT_COMPUTE_UNITS, |invoke_context|
             process_resize_magic_account(invoke_context, transaction_context, new_data_len)
         }
         CloseMagicAccount => {
+            metrics::legacy_account_request(AccountOp::Close);
             ic_msg!(
                 invoke_context,
                 "Deprecated MagicBlockInstruction::CloseMagicAccount; migrate to MagicAccountInstruction::CloseMagicAccount via program {}",
@@ -197,12 +207,15 @@ declare_process_instruction!(
 
         match instruction {
             MagicAccountInstruction::CreateMagicAccount { data_len } => {
+                metrics::magic_account_request(AccountOp::Create);
                 process_create_magic_account(invoke_context, transaction_context, data_len)
             }
             MagicAccountInstruction::ResizeMagicAccount { new_data_len } => {
+                metrics::magic_account_request(AccountOp::Resize);
                 process_resize_magic_account(invoke_context, transaction_context, new_data_len)
             }
             MagicAccountInstruction::CloseMagicAccount => {
+                metrics::magic_account_request(AccountOp::Close);
                 process_close_magic_account(invoke_context, transaction_context)
             }
         }

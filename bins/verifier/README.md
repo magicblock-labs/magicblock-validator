@@ -25,12 +25,10 @@ for overrides; see [configuration](../../config/README.md).
 
 ## Monitoring and recovery
 
-Monitor the process through logs and [metrics](../../aperture/README.md#metrics),
-not the application TUI. A reachable metrics endpoint does not mean replication
-is caught up.
+Monitor the process through its logs, not the application TUI.
 
 When applying a replicated snapshot requires a restart, the verifier drains and
-reopens Engine automatically. Metrics remain available during that restart.
+reopens Engine automatically.
 
 To relay the stream to other followers, the verifier must hold the upstream
 authority's private key and use it as its local signer. A verifier with a distinct

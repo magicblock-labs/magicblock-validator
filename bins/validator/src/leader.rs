@@ -79,6 +79,7 @@ impl Leader {
         let committor = Self::init_committor(config, engine, shared_chain_slot);
         timer.record("Committor service initialized");
 
+        program::init_metrics();
         let metrics = MetricsService::bind(config.metrics.address.0)
             .await
             .map_err(ApiError::FailedToStartMetricsService)?;

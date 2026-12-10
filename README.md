@@ -31,7 +31,7 @@ and settlement.
 | :-- | :-- |
 | **⚡ Solana execution** — run Solana programs on the SVM, powered by [MagicBlock Engine](https://github.com/magicblock-labs/magicblock-engine). | **🔗 Connected state** — bring base-chain accounts into the rollup and commit delegated state back to Solana. |
 | **📡 Live applications** — submit transactions over RPC and follow account changes, logs, and transaction updates over WebSocket. | **⏱️ Recurring actions** — schedule application work to run at intervals, without a client sending every transaction. |
-| **🔁 Replicated execution** — run verifiers that follow and replay a leader's transaction stream. | **🛠️ Tools included** — develop locally with a packaged stack, inspect a running leader in the terminal, and monitor it with Prometheus. |
+| **🔁 Replicated execution** — run verifiers that follow and replay a leader's transaction stream. | **🛠️ Tools included** — develop locally with a packaged stack and inspect a running leader in the terminal. |
 
 ### Build with both delegated and rollup-local state
 
@@ -105,7 +105,7 @@ ports, external remotes, and individual services.
 | Run a leader from source | [Validator setup](bins/validator/README.md) |
 | Follow a leader with a verifier | [Verifier setup](bins/verifier/README.md) |
 | Configure a deployment | [Configuration guide](config/README.md) |
-| Manage a validator | [Operator CLI](bins/magicblock/README.md) · [Terminal monitor](bins/validator-tui/README.md) · [Metrics](aperture/README.md#metrics) |
+| Manage a validator | [Operator CLI](bins/magicblock/README.md) · [Terminal monitor](bins/validator-tui/README.md) |
 | Understand the system | [Architecture and operations](https://github.com/magicblock-labs/knowledge-base/blob/main/projects/magicblock-validator/README.md) |
 
 ## 🦀 Inside the project
