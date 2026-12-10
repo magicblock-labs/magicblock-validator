@@ -358,14 +358,13 @@ impl UndelegationRequestService {
     }
 
     /// Runs and supervises the subscription and optional polling workers.
-    pub async fn run(self, mut shutdown: ShutdownHandle) {
+    pub async fn run(self, shutdown: ShutdownHandle) -> ShutdownReason {
         let result = self.run_workers(shutdown.child()).await;
-        let reason = match result {
+        match result {
             Err(error) => ShutdownReason::Error(Box::new(error)),
             Ok(()) if shutdown.requested() => ShutdownReason::Signalled,
             Ok(()) => ShutdownReason::Unexpected,
-        };
-        shutdown.terminate(reason);
+        }
     }
 
     async fn run_workers(

@@ -31,7 +31,7 @@ impl MetricsService {
 
     /// Serves metrics until its shutdown tier is cancelled.
     #[instrument(skip_all, fields(addr = %self.addr))]
-    pub async fn run(self, mut shutdown: ShutdownHandle) {
+    pub async fn run(self, shutdown: ShutdownHandle) -> ShutdownReason {
         let listener = self.listener;
         info!("Metrics server started");
         let mut connections = JoinSet::new();
@@ -77,7 +77,7 @@ impl MetricsService {
 
         connections.shutdown().await;
         info!("Metrics server shutdown");
-        shutdown.terminate(ShutdownReason::Signalled);
+        ShutdownReason::Signalled
     }
 }
 

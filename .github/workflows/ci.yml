@@ -19,6 +19,7 @@ on:
       - 'programs/**/*.so'
       - '.github/actions/**'
       - .github/scripts/release-line.sh
+      - .github/scripts/native-crashes.sh
       - .github/scripts/run-redsuite.sh
       - .github/scripts/workspace-version.sh
       - .github/version-align.sh

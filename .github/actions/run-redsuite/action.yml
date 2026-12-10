@@ -15,11 +15,70 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Download RedSuite release artifacts
+    - name: Checkout RedSuite
+      uses: actions/checkout@v5
+      with:
+        repository: magicblock-labs/redsuite
+        ref: refs/tags/3.9.0
+        path: redsuite
+        persist-credentials: false
+
+    # Only reuse a finished binary for matching inputs. Bump the version if
+    # the build recipe changes.
+    - name: Restore RedSuite runner
+      id: runner
+      uses: actions/cache/restore@v6
+      with:
+        path: redsuite-dist/redsuite
+        key: >-
+          redsuite-runner-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(
+            'redsuite/**',
+            '!redsuite/.git/**',
+            '!redsuite/.github/**',
+            '!redsuite/target/**',
+            '!redsuite/docs/**',
+            '!redsuite/packaging/**',
+            '!redsuite/scripts/**',
+            '!redsuite/xtask/src/**',
+            '!redsuite/xtask/assets/**',
+            '!redsuite/**/*.md',
+            '!redsuite/.coderabbit.yaml',
+            '!redsuite/.gitignore',
+            '!redsuite/rustfmt.toml'
+          ) }}
+
+    - uses: ./magicblock-validator/.github/actions/setup-build-env
+      id: runner-build-env
+      if: steps.runner.outputs.cache-hit != 'true'
+      with:
+        workspace: redsuite
+        cache-key: redsuite-release
+
+    - name: Build RedSuite runner
+      if: steps.runner.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: redsuite
+      run: |
+        cargo build --release --locked -p redsuite --target-dir target
+        install -D -m 755 target/release/redsuite ../redsuite-dist/redsuite
+
+    - name: Save RedSuite runner
+      if: steps.runner.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: redsuite-dist/redsuite
+        key: ${{ steps.runner.outputs.cache-primary-key }}
+
+    - uses: ./magicblock-validator/.github/actions/save-build-cache
+      if: steps.runner-build-env.outputs.save-key != ''
+      with:
+        workspace: redsuite
+        key: ${{ steps.runner-build-env.outputs.save-key }}
+        path: ${{ steps.runner-build-env.outputs.cache-paths }}
+
+    - name: Download RedSuite fixtures
       id: redsuite
       shell: bash
-      env:
-        REDSUITE_VERSION: "3.8.5"
       run: |
         set -euo pipefail
 
@@ -36,11 +95,7 @@ runs:
 
         downloads=$(mktemp -d)
         trap 'rm -rf "$downloads"' EXIT
-        runner="redsuite-runner-$REDSUITE_VERSION-x86_64-unknown-linux-gnu"
-        download "$REDSUITE_VERSION" "$runner"
-        tar -xzf "$downloads/$runner.tar.gz" -C "$downloads"
-
-        pins=$(python3 - "$downloads/$runner/components.toml" <<'PYTHON'
+        pins=$(python3 - redsuite/shared/components.toml <<'PYTHON'
         import sys
         import tomllib
 
@@ -56,9 +111,7 @@ runs:
 
         fixtures="redsuite-fixtures-$fixture_version"
         download "$fixture_release" "$fixtures"
-        mkdir -p redsuite-dist
         tar -xzf "$downloads/$fixtures.tar.gz" -C redsuite-dist
-        install -m 755 "$downloads/$runner/bin/redsuite" redsuite-dist/redsuite
 
         {
           echo "REDSUITE_ROOT=$GITHUB_WORKSPACE/runroot"
@@ -165,7 +218,9 @@ runs:
 
     - name: Run RedSuite
       shell: bash
-      run: bash magicblock-validator/.github/scripts/run-redsuite.sh "$REDSUITE_FAMILY"
+      run: |
+        bash magicblock-validator/.github/scripts/native-crashes.sh run \
+          bash magicblock-validator/.github/scripts/run-redsuite.sh "$REDSUITE_FAMILY"
       env:
         REDSUITE_FAMILY: ${{ inputs.family }}
         REDSUITE_CLONE_URL: ${{ inputs.clone-url }}
@@ -203,3 +258,18 @@ runs:
         if [ -x ./redsuite-dist/redsuite ]; then
           ./redsuite-dist/redsuite stack down
         fi
+
+    - name: Collect native crashes
+      id: crashes
+      if: always()
+      shell: bash
+      run: bash magicblock-validator/.github/scripts/native-crashes.sh collect
+
+    - name: Upload native crash reports
+      if: always() && steps.crashes.outputs.found == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: native-backtraces-${{ inputs.family }}
+        path: ${{ runner.temp }}/native-crashes/reports/*.txt
+        retention-days: 3
+        if-no-files-found: error

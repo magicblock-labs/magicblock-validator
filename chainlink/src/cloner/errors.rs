@@ -97,7 +97,6 @@ mod tests {
             assert_policy(ClonerError::Engine(error), true);
         }
         let rejected = [
-            EngineError::ShuttingDown,
             EngineError::ServiceUnavailable(nucleus::shutdown::Service::Sequencer),
             EngineError::Internal("transaction execution failed".into()),
             EngineError::AccountChanged,

@@ -105,7 +105,7 @@ impl CommittorService {
         }
     }
 
-    pub async fn run(self, mut shutdown: ShutdownHandle) {
+    pub async fn run(self, shutdown: ShutdownHandle) -> ShutdownReason {
         let stop = shutdown.child();
         let _cancel_on_drop = self.context.cancel.clone().drop_guard();
         let _stop_on_drop = stop.clone().drop_guard();
@@ -152,7 +152,7 @@ impl CommittorService {
             gc.abort();
             let _ = gc.await;
         }
-        shutdown.terminate(reason);
+        reason
     }
 }
 
