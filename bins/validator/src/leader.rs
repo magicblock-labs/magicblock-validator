@@ -29,13 +29,17 @@ use tracing::*;
 use crate::errors::{ApiError, ApiResult};
 
 pub(crate) struct Leader {
-    engine: Engine,
     shutdown: ShutdownManager,
 }
 
 impl Leader {
+    /// Moves the Engine into `retained` before starting services so the caller
+    /// can keep it alive through runtime teardown even if service startup fails.
     #[instrument(skip_all)]
-    pub(crate) async fn start(config: LeaderParams) -> ApiResult<Self> {
+    pub(crate) async fn start(
+        config: LeaderParams,
+        retained: &mut Option<Engine>,
+    ) -> ApiResult<Self> {
         let mut timer = EventTimer::new("init");
 
         let mut shutdown = ShutdownManager::default();
@@ -49,13 +53,14 @@ impl Leader {
                 return Err(error.into());
             }
         };
+        let engine = retained.insert(engine);
         timer.record("Engine initialized");
 
-        if let Err(error) = Self::start_services(&config, &engine, &mut shutdown).await {
+        if let Err(error) = Self::start_services(&config, engine, &mut shutdown).await {
             shutdown.terminate().await;
             return Err(error);
         }
-        Ok(Self { engine, shutdown })
+        Ok(Self { shutdown })
     }
 
     async fn start_services(
@@ -211,7 +216,6 @@ impl Leader {
     pub(crate) async fn wait(mut self) -> ShutdownReason {
         let trigger = self.shutdown.wait().await;
         let reason = self.shutdown.terminate().await;
-        drop(self.engine);
         ShutdownReason::from(trigger.map(|_| ())).combine(reason)
     }
 }
