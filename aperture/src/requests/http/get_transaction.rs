@@ -1,12 +1,12 @@
 use ledger::request::{BlockDetails, BlockParams};
 use solana_rpc_client_api::config::{RpcEncodingConfigWrapper, RpcTransactionConfig};
-use solana_transaction_status::{ConfirmedTransactionWithStatusMeta, UiTransactionEncoding};
+use solana_transaction_status::{EncodedConfirmedTransactionWithStatusMeta, UiTransactionEncoding};
 
 use super::{HandlerResult, RpcHandlers};
 use crate::{
     error::RpcError,
     requests::{JsonHttpRequest as JsonRequest, params::SerdeSignature, payload::ResponsePayload},
-    transaction::{history_encoding, retained_transaction},
+    transaction::encode_retained_transaction,
 };
 
 impl RpcHandlers {
@@ -34,16 +34,15 @@ impl RpcHandlers {
             .await
             .map_err(RpcError::internal)?
             .map(|block| block.block().time);
-        let encoding = history_encoding(encoding, transaction.transaction.len());
-        let transaction = ConfirmedTransactionWithStatusMeta {
-            slot,
-            tx_with_meta: retained_transaction(transaction, true)?,
-            block_time,
-            // Engine does not persist a transaction's block index.
-            index: 0,
-        };
         // Aperture can encode every supported transaction version.
-        let encoded = transaction.encode(encoding, Some(u8::MAX)).ok();
+        let transaction = encode_retained_transaction(transaction, encoding, Some(u8::MAX), true)?;
+        let encoded = EncodedConfirmedTransactionWithStatusMeta {
+            slot,
+            transaction,
+            block_time,
+            // Engine's transaction lookup does not return the position in the block.
+            transaction_index: None,
+        };
         ResponsePayload::encode_no_context(&request.id, encoded)
     }
 }

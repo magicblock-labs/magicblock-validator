@@ -3708,7 +3708,6 @@ dependencies = [
  "solana-hash",
  "solana-instruction",
  "solana-message",
- "solana-packet",
  "solana-program-pack",
  "solana-program-runtime",
  "solana-pubkey 4.2.0",

@@ -2,7 +2,6 @@
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use nucleus::runtime::{FullTransaction, TransactionView};
-use solana_transaction_status::UiTransactionEncoding;
 use std::{borrow::Cow, sync::Arc};
 
 use agave_transaction_view::{
@@ -14,10 +13,12 @@ use ledger::{
 };
 use solana_hash::Hash;
 use solana_message::{
-    SimpleAddressLoader, compiled_instruction::CompiledInstruction, inner_instruction,
-    v0::LoadedAddresses, v1::V1_PREFIX,
+    SimpleAddressLoader,
+    compiled_instruction::CompiledInstruction,
+    inner_instruction,
+    v0::LoadedAddresses,
+    v1::{MAX_TRANSACTION_SIZE as MAX_BASE58_BYTES, V1_PREFIX},
 };
-use solana_packet::PACKET_DATA_SIZE;
 use solana_pubkey::Pubkey;
 use solana_svm::transaction_processing_result::TransactionProcessingResultExtensions;
 use solana_transaction::{
@@ -26,35 +27,55 @@ use solana_transaction::{
 };
 use solana_transaction_context::transaction::TransactionReturnData;
 use solana_transaction_status::{
-    InnerInstruction, InnerInstructions, TransactionStatusMeta, TransactionWithStatusMeta,
-    VersionedTransactionWithStatusMeta,
+    EncodedTransactionWithStatusMeta, InnerInstruction, InnerInstructions, TransactionStatusMeta,
+    TransactionWithStatusMeta, UiTransactionEncoding, VersionedTransactionWithStatusMeta,
 };
 
 use crate::error::RpcError;
 
-/// Oversized history transactions must use base64 regardless of the requested encoding.
-pub(crate) fn history_encoding(
+pub(crate) fn encode_retained_transaction(
+    response: TransactionResponse,
     encoding: UiTransactionEncoding,
-    wire_len: usize,
-) -> UiTransactionEncoding {
-    if wire_len > PACKET_DATA_SIZE {
-        UiTransactionEncoding::Base64
-    } else {
-        encoding
-    }
+    max_version: Option<u8>,
+    show_rewards: bool,
+) -> Result<EncodedTransactionWithStatusMeta, RpcError> {
+    retained_transaction(response, Some(encoding))?
+        .encode(encoding, max_version, show_rewards)
+        .map_err(RpcError::internal)
 }
 
-/// Projects a retained transaction into Solana RPC types.
-pub(crate) fn retained_transaction(
+pub(crate) fn retained_accounts(
     response: TransactionResponse,
-    full_metadata: bool,
 ) -> Result<TransactionWithStatusMeta, RpcError> {
+    retained_transaction(response, None).map(TransactionWithStatusMeta::Complete)
+}
+
+fn retained_transaction(
+    response: TransactionResponse,
+    encoding: Option<UiTransactionEncoding>,
+) -> Result<VersionedTransactionWithStatusMeta, RpcError> {
+    let wire_len = response.transaction.len();
     let transaction =
         deserialize_transaction(response.transaction.into(), "invalid engine transaction")?;
-    let meta = transaction_meta(response.execution, full_metadata);
-    Ok(TransactionWithStatusMeta::Complete(
-        VersionedTransactionWithStatusMeta { transaction, meta },
-    ))
+
+    // Instruction data fits within the wire size, so only scan oversized JSON transactions.
+    let exceeds_limit = wire_len > MAX_BASE58_BYTES
+        && match encoding {
+            Some(UiTransactionEncoding::Binary | UiTransactionEncoding::Base58) => true,
+            Some(UiTransactionEncoding::Json | UiTransactionEncoding::JsonParsed) => {
+                transaction.message.instructions().iter().map(|ix| ix.data.len()).sum::<usize>()
+                    > MAX_BASE58_BYTES
+            }
+            Some(UiTransactionEncoding::Base64) | None => false,
+        };
+    if exceeds_limit {
+        return Err(RpcError::invalid_params(format!(
+            "transaction data exceeds the {MAX_BASE58_BYTES}-byte limit for base58 encoding; retry with encoding: \"base64\""
+        )));
+    }
+
+    let meta = transaction_meta(response.execution, encoding.is_some());
+    Ok(VersionedTransactionWithStatusMeta { transaction, meta })
 }
 
 /// Projects retained Engine metadata without repairing balances or optional fields.
