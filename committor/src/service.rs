@@ -1,7 +1,4 @@
-use std::{
-    sync::{Arc, atomic::AtomicU64},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use engine::Engine;
 use mbv_core::traits::ActionsCallbackScheduler;
@@ -44,7 +41,6 @@ pub struct CommittorService {
 impl CommittorService {
     pub fn new(
         config: CommittorConfig,
-        chain_slot: Arc<AtomicU64>,
         engine: Engine,
         callbacks: Arc<dyn ActionsCallbackScheduler>,
     ) -> Self {
@@ -53,7 +49,7 @@ impl CommittorService {
                 config.rpc_uri,
                 config.commitment,
             )),
-            chain_slot,
+            Arc::default(),
             config.websocket_uri,
         );
         let tables = TableMania::new(rpc.clone(), engine.signer().pubkey());

@@ -1,4 +1,4 @@
-use std::sync::{Arc, atomic::AtomicU64};
+use std::sync::Arc;
 
 use aperture::{Aperture, MetricsService};
 use chainsync::ChainSync;
@@ -72,11 +72,9 @@ impl Leader {
         .await?;
         timer.record("Replication dispatcher started");
 
-        let shared_chain_slot = Arc::<AtomicU64>::default();
-
         let chainsync = ChainSync::new(engine.clone(), config.chainsync.clone(), shutdown)?;
 
-        let committor = Self::init_committor(config, engine, shared_chain_slot);
+        let committor = Self::init_committor(config, engine);
         timer.record("Committor service initialized");
 
         program::init_metrics();
@@ -119,11 +117,7 @@ impl Leader {
         Ok(())
     }
 
-    fn init_committor(
-        config: &LeaderParams,
-        engine: &Engine,
-        chain_slot: Arc<AtomicU64>,
-    ) -> CommittorService {
+    fn init_committor(config: &LeaderParams, engine: &Engine) -> CommittorService {
         let er_rpc = Arc::new(RpcClient::new(config.aperture.listen.http()));
         let callbacks = Arc::new(ActionsCallbackService::new(er_rpc, engine.clone()));
         CommittorService::new(
@@ -135,7 +129,6 @@ impl Leader {
                 actions_timeout: DEFAULT_ACTIONS_TIMEOUT,
                 slot_interval: config.engine.blockstore.blocktime,
             },
-            chain_slot,
             engine.clone(),
             callbacks,
         )
