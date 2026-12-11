@@ -183,12 +183,24 @@ fn invalid_aperture_port_is_rejected() {
 
 #[test]
 #[parallel]
-fn metrics_address_overrides_from_cli() {
-    let config = run_cli(&["--metrics", "127.0.0.1:9100"]);
-    assert_eq!(config.metrics.address.0.to_string(), "127.0.0.1:9100");
+fn metrics_flags_override_address_and_keep_collect_frequency() {
+    let (_dir, path) = create_temp_config(
+        r#"
+        [metrics]
+        address = "127.0.0.1:9000"
+        collect-frequency = "7s"
+        "#,
+    );
+    let path = path.to_str().expect("UTF-8 path");
 
-    let config = run_cli(&["-m", "127.0.0.1:9101"]);
-    assert_eq!(config.metrics.address.0.to_string(), "127.0.0.1:9101");
+    let config = run_cli(&[path]);
+    assert_eq!(config.metrics.address.0.to_string(), "127.0.0.1:9000");
+
+    for (flag, address) in [("--metrics", "127.0.0.1:9100"), ("-m", "127.0.0.1:9101")] {
+        let config = run_cli(&[path, flag, address]);
+        assert_eq!(config.metrics.address.0.to_string(), address);
+        assert_eq!(config.metrics.collect_frequency, Duration::from_secs(7));
+    }
 }
 
 #[test]
