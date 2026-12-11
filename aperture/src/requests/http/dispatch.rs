@@ -53,7 +53,7 @@ impl RpcHandlers {
             GetTokenLargestAccounts => self.mock_empty_context(request),
             GetTokenSupply => self.get_token_supply(request),
             GetTransaction => self.get_transaction(request).await,
-            GetTransactionCount => self.mock_zero(request),
+            GetTransactionCount => self.get_transaction_count(request),
             GetVersion => self.get_version(request),
             GetVoteAccounts => self.get_vote_accounts(request),
             IsBlockhashValid => self.is_blockhash_valid(request),
