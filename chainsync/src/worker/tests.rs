@@ -4,6 +4,7 @@ use delegation_program_api::{
 use engine::testkit::TestEngine;
 use hyper::StatusCode;
 use keeper::testkit::{V42_ID, store_v42, v42_builder};
+use mbv_core::token_programs::EATA_PROGRAM_ID;
 use nucleus::shutdown::ShutdownTrigger;
 use nucleus::testkit::v42_sum;
 use solana_account::{AccountMode, AccountSharedData, ReadableAccount};
@@ -477,7 +478,7 @@ async fn raw_eata_undelegation_refreshes_only_eligible_ata_projection() {
     grpc.close().await;
 }
 
-/// Raw-address requests schedule only the projection, and completion still refreshes it when raw closes.
+/// Raw-address requests schedule only the projection, replay leaves it in handoff, and completion refreshes it.
 #[tokio::test]
 async fn raw_eata_requests_and_closure_preserve_the_projection_lifecycle() {
     let mut engine = magic::engine().await;
@@ -508,6 +509,18 @@ async fn raw_eata_requests_and_closure_preserve_the_projection_lifecycle() {
             .await
             .unwrap();
     }
+    assert_eq!(intents(&engine), 1);
+    let replay = grpc::Event::Delegated(Delegation {
+        pubkey: fixture.eata,
+        account: fixture.delegated,
+        source_program: EATA_PROGRAM_ID,
+        record: fixture.record,
+    });
+    within(worker.handle_grpc(replay)).await.unwrap();
+    assert!(
+        !http.pending(),
+        "the delegation in handoff needs no new layout"
+    );
     assert_eq!(intents(&engine), 1);
     assert_eq!(engine.get_account(fixture.eata).unwrap(), raw);
     assert_eq!(

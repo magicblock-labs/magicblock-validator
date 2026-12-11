@@ -90,6 +90,14 @@ impl<'a> Operations<'a> {
             let accessor = self.sync.engine.account(ata).await?;
             let superseded =
                 delegation::activation_superseded(&accessor, AccountMode::Delegated, slot);
+            // During undelegation the projection is DLP-owned, so it cannot supply a base layout.
+            if superseded
+                && matches!(accessor.observed(), Some((AccountMode::Undelegating, _)))
+                && self.read_account(ata, |account| ata::is_projection_of(ata, eata, account))?
+                    == Some(true)
+            {
+                return Ok(());
+            }
             let Some(base) = self
                 .read_account(ata, |account| match account.mode() {
                     // Magic ATA balances and approvals are merged separately at takeover.

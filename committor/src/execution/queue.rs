@@ -76,34 +76,32 @@ impl IntentQueue {
         }
     }
     fn is_outbox_intent_recoverable(&self, bundle: &OutboxIntentBundle) -> bool {
-        let accounts = bundle.get_all_committed_accounts();
+        let mut accounts = bundle.intent_bundle.committed_accounts();
+        // Prepared task IDs must match their immutable scheduling reservations.
+        let valid_ids = bundle.recovery_commit_nonces().iter().all(|(pubkey, id)| {
+            accounts
+                .clone()
+                .any(|account| account.pubkey == *pubkey && account.commit_id == *id)
+        });
+        if !valid_ids {
+            return false;
+        }
+
         let store = self.engine.accounts();
         let loader = store.loader();
-        let same_session = accounts.iter().all(|recovered| {
+        accounts.all(|recovered| {
             let matches_session = |pubkey| {
-                loader
-                    .read(pubkey, |account| {
-                        matches!(
-                            account.mode(),
-                            AccountMode::Delegated | AccountMode::Undelegating
-                        ) && (recovered.remote_slot == 0 || recovered.remote_slot == account.slot())
-                    })
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false)
+                matches!(
+                    loader.lifecycle(pubkey),
+                    Ok(Some((AccountMode::Delegated | AccountMode::Undelegating, slot)))
+                        if recovered.remote_slot == 0 || recovered.remote_slot == slot
+                )
             };
             match recovered.projected_ata_pubkeys() {
                 Some(candidates) => candidates.iter().any(matches_session),
                 None => matches_session(&recovered.pubkey),
             }
-        });
-        // Prepared task IDs must match their immutable scheduling reservations.
-        same_session
-            && bundle.recovery_commit_nonces().iter().all(|(pubkey, id)| {
-                accounts
-                    .iter()
-                    .any(|account| account.pubkey == *pubkey && account.commit_id == *id)
-            })
+        })
     }
 }
 #[derive(thiserror::Error, Debug)]

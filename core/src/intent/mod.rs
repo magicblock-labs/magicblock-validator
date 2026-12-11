@@ -129,34 +129,25 @@ impl MagicIntentBundle {
         Some(self.commit.as_mut()?.get_committed_accounts_mut())
     }
 
-    /// Returns all the accounts that will be committed,
-    /// including the ones that will be undelegated as well
-    pub fn get_all_committed_accounts(&self) -> Vec<CommittedAccount> {
-        let committed = self.get_commit_intent_accounts();
-        let undelegated = self.get_undelegate_intent_accounts();
-        let commit_finalize = self.get_commit_finalize_intent_accounts();
-        let commit_finalize_and_undelegate =
-            self.get_commit_finalize_and_undelegate_intent_accounts();
-
-        [committed, undelegated, commit_finalize, commit_finalize_and_undelegate]
-            .into_iter()
-            .flatten()
-            .flatten()
-            .cloned()
-            .collect()
-    }
-
-    pub fn get_all_committed_pubkeys(&self) -> Vec<Pubkey> {
+    /// Includes the committed accounts in undelegation intents.
+    pub fn committed_accounts(&self) -> impl Iterator<Item = &CommittedAccount> + Clone {
         [
-            self.get_commit_intent_pubkeys(),
-            self.get_undelegate_intent_pubkeys(),
-            self.get_commit_finalize_intent_pubkeys(),
-            self.get_commit_finalize_and_undelegate_intent_pubkeys(),
+            self.get_commit_intent_accounts(),
+            self.get_undelegate_intent_accounts(),
+            self.get_commit_finalize_intent_accounts(),
+            self.get_commit_finalize_and_undelegate_intent_accounts(),
         ]
         .into_iter()
         .flatten()
         .flatten()
-        .collect()
+    }
+
+    pub fn get_all_committed_accounts(&self) -> Vec<CommittedAccount> {
+        self.committed_accounts().cloned().collect()
+    }
+
+    pub fn get_all_committed_pubkeys(&self) -> Vec<Pubkey> {
+        self.committed_accounts().map(|account| account.pubkey).collect()
     }
 
     pub fn get_commit_intent_pubkeys(&self) -> Option<Vec<Pubkey>> {
