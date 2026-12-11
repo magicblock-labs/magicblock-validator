@@ -24,6 +24,7 @@ pub(crate) mod get_slot;
 pub(crate) mod get_token_account_balance;
 pub(crate) mod get_token_accounts;
 pub(crate) mod get_transaction;
+pub(crate) mod get_transaction_count;
 pub(crate) mod get_version;
 pub(crate) mod is_blockhash_valid;
 pub(crate) mod mocked;

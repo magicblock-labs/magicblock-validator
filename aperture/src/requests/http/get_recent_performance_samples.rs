@@ -22,15 +22,18 @@ impl RpcHandlers {
     /// Retains at most 720 samples, replacing the newest when its slot is unchanged.
     pub(crate) async fn run_perf_samples_collector(self: Arc<Self>, cancel: CancellationToken) {
         let mut interval = time::interval(Duration::from_secs(PERIOD_SECS));
+        let ledger = self.engine.ledger();
         let mut last_slot = self.engine.blocks().latest().slot;
+        let mut last_transactions = ledger.transactions();
         loop {
             tokio::select! {
                 _ = interval.tick() => {
                     let slot = self.engine.blocks().latest().slot;
+                    let transactions = ledger.transactions();
                     let sample = RpcPerfSample {
                         slot,
                         num_slots: slot.saturating_sub(last_slot).max(1),
-                        num_transactions: 0,
+                        num_transactions: transactions.saturating_sub(last_transactions),
                         num_non_vote_transactions: None,
                         sample_period_secs: PERIOD_SECS as u16,
                     };
@@ -41,6 +44,7 @@ impl RpcHandlers {
                     samples.push_front(sample);
                     samples.truncate(MAX_PERF_SAMPLES);
                     last_slot = slot;
+                    last_transactions = transactions;
                 }
                 _ = cancel.cancelled() => break,
             }

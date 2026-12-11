@@ -26,10 +26,6 @@ impl RpcHandlers {
         ResponsePayload::encode_no_context(&request.id, Serde32Bytes::from(self.engine.authority()))
     }
 
-    pub(crate) fn mock_zero(&self, request: &JsonRequest) -> HandlerResult {
-        ResponsePayload::encode_no_context(&request.id, 0u64)
-    }
-
     /// Handles the `getSlotLeaders` RPC request.
     /// This is a **mocked implementation** that always returns a list containing
     /// only the validator's own identity.
