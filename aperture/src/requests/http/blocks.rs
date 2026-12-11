@@ -14,7 +14,7 @@ use crate::{
     RpcResult,
     error::{BLOCK_CLEANED_UP, BLOCK_NOT_FOUND, RpcError},
     requests::{JsonHttpRequest as JsonRequest, payload::ResponsePayload},
-    transaction::{history_encoding, retained_transaction},
+    transaction::{encode_retained_transaction, retained_accounts},
 };
 
 const MAX_BLOCKS: Slot = 500_000;
@@ -181,11 +181,8 @@ fn encode_block(
         BlockResponse::Full(full)
             if options.transaction_details == TransactionDetails::Accounts =>
         {
-            let transactions = full
-                .transactions
-                .into_iter()
-                .map(|tx| retained_transaction(tx, false))
-                .collect::<RpcResult<_>>()?;
+            let transactions =
+                full.transactions.into_iter().map(retained_accounts).collect::<RpcResult<_>>()?;
             return encode(transactions, TransactionDetails::Accounts);
         }
         BlockResponse::Full(full) => (
@@ -193,14 +190,12 @@ fn encode_block(
                 full.transactions
                     .into_iter()
                     .map(|tx| {
-                        let encoding = history_encoding(encoding, tx.transaction.len());
-                        retained_transaction(tx, true)?
-                            .encode(
-                                encoding,
-                                options.max_supported_transaction_version,
-                                options.show_rewards,
-                            )
-                            .map_err(RpcError::internal)
+                        encode_retained_transaction(
+                            tx,
+                            encoding,
+                            options.max_supported_transaction_version,
+                            options.show_rewards,
+                        )
                     })
                     .collect::<RpcResult<_>>()?,
             ),
