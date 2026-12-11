@@ -7,6 +7,7 @@ use std::{alloc::System, process::ExitCode};
 
 use anyhow::{Context, Result};
 use config::{ConfigError, LeaderParams};
+use engine::Engine;
 use leader::Leader;
 use mbv_core::version::Version;
 use nucleus::shutdown::ShutdownReason;
@@ -29,6 +30,10 @@ fn main() -> ExitCode {
 }
 
 fn try_main() -> Result<ShutdownReason> {
+    // Keep the Engine alive until Tokio's threads release their LMDB reader
+    // slots. Declaring it first also preserves that order during unwinding.
+    let mut engine = None;
+
     // RPC and other async services share this runtime. Use half the CPUs minus
     // one, leaving capacity for engine execution and blocking work.
     let workers = (num_cpus::get() / 2).saturating_sub(1).max(1);
@@ -38,13 +43,14 @@ fn try_main() -> Result<ShutdownReason> {
         .thread_name("async-runtime")
         .build()
         .context("failed to build leader async runtime")?;
-    let result = runtime.block_on(run());
+    let result = runtime.block_on(run(&mut engine));
     info!("main runtime shutdown");
+    drop(runtime);
     result
 }
 
 #[instrument(skip_all)]
-async fn run() -> Result<ShutdownReason> {
+async fn run(engine: &mut Option<Engine>) -> Result<ShutdownReason> {
     let Some(config) = load_config()? else {
         return Ok(ShutdownReason::Signalled);
     };
@@ -57,7 +63,7 @@ async fn run() -> Result<ShutdownReason> {
         "Starting leader"
     );
 
-    let leader = Leader::start(config).await.context("failed to create leader runtime")?;
+    let leader = Leader::start(config, engine).await.context("failed to create leader runtime")?;
 
     Ok(leader.wait().await)
 }
