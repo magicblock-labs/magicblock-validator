@@ -33,6 +33,9 @@ const MILLIS_10_90: [f64; 9] = [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 
 const MILLIS_100_900: [f64; 9] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
 const SECONDS_1_9: [f64; 9] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
 
+const SETTLEMENT_PATH_NATIVE: &str = "native";
+const SETTLEMENT_PATH_ALT: &str = "alt";
+
 lazy_static::lazy_static! {
     pub (crate) static ref REGISTRY: Registry = Registry::new_custom(Some("mbv".to_string()), None).unwrap();
 
@@ -369,6 +372,14 @@ lazy_static::lazy_static! {
         "committor_intent_cu_usage_gauge", "Compute units used for Intent"
     ).unwrap();
 
+    static ref COMMITTOR_SETTLEMENT_PREPARATION_ATTEMPTS: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "committor_settlement_preparation_attempts_total",
+            "Settlement transaction preparation attempts started by path",
+        ),
+        &["path"],
+    ).unwrap();
+
     static ref COMMITTOR_INTENT_TASK_PREPARATION_TIME: HistogramVec = HistogramVec::new(
         HistogramOpts::new(
             "committor_intent_task_preparation_time",
@@ -603,6 +614,11 @@ pub(crate) fn register() {
         register!(COMMITTOR_CASCADE_VOIDED_INTENTS_COUNT);
         register!(COMMITTOR_INTENT_EXECUTION_TIME_HISTOGRAM);
         register!(COMMITTOR_INTENT_CU_USAGE);
+        // Export both paths even before the first settlement attempt.
+        for path in [SETTLEMENT_PATH_NATIVE, SETTLEMENT_PATH_ALT] {
+            COMMITTOR_SETTLEMENT_PREPARATION_ATTEMPTS.with_label_values(&[path]);
+        }
+        register!(COMMITTOR_SETTLEMENT_PREPARATION_ATTEMPTS);
         register!(COMMITTOR_INTENT_TASK_PREPARATION_TIME);
         register!(COMMITTOR_INTENT_ALT_PREPARATION_TIME);
         register!(COMMITTOR_INTENT_ALT_COUNT);
@@ -783,6 +799,11 @@ pub fn observe_committor_intent_execution_time_histogram(
 
 pub fn set_commmittor_intent_cu_usage(value: i64) {
     COMMITTOR_INTENT_CU_USAGE.set(value)
+}
+
+pub fn inc_committor_settlement_preparation_attempts(uses_alts: bool) {
+    let path = if uses_alts { SETTLEMENT_PATH_ALT } else { SETTLEMENT_PATH_NATIVE };
+    COMMITTOR_SETTLEMENT_PREPARATION_ATTEMPTS.with_label_values(&[path]).inc();
 }
 
 pub fn observe_committor_intent_task_preparation_time<L: LabelValue + ?Sized>(

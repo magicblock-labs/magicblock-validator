@@ -47,7 +47,10 @@ impl TransactionPreparator for Preparator {
         tx_strategy: &TransactionStrategy,
         cleanup: &mut CleanupResources,
     ) -> PreparatorResult<VersionedMessage> {
-        if !tx_strategy.uses_alts() {
+        let uses_alts = tx_strategy.uses_alts();
+        metrics::inc_committor_settlement_preparation_attempts(uses_alts);
+
+        if !uses_alts {
             // Validate the final representation before preparing buffers.
             let message = TransactionUtils::assemble_tasks_v1_tx_with_uniqueness_nonce(
                 authority,
