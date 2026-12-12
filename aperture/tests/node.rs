@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use setup::RpcTestEnv;
+use solana_rpc_client_api::{client_error::ErrorKind, request::RpcError};
 
 mod setup;
 
@@ -31,4 +32,20 @@ async fn test_get_identity() {
         env.engine.authority(),
         "identity should match the validator's public key"
     );
+}
+
+/// Verifies `getRecentPerformanceSamples` rejects limits over 720 like Agave.
+#[tokio::test]
+async fn test_get_recent_performance_samples_limit() {
+    let env = RpcTestEnv::new().await;
+    assert!(env.rpc.get_recent_performance_samples(Some(720)).await.is_ok());
+
+    let error = env.rpc.get_recent_performance_samples(Some(721)).await.unwrap_err();
+    match error.kind() {
+        ErrorKind::RpcError(RpcError::RpcResponseError { code, message, .. }) => {
+            assert_eq!(*code, -32602);
+            assert!(message.ends_with("Invalid limit; max 720"), "{message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 }
