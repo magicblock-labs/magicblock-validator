@@ -32,7 +32,7 @@ pub(crate) struct AccountEncoder {
 impl From<RpcAccountInfoConfig> for AccountEncoder {
     fn from(config: RpcAccountInfoConfig) -> Self {
         Self::new(
-            config.encoding.unwrap_or(UiAccountEncoding::Base58),
+            config.encoding.unwrap_or(UiAccountEncoding::Binary),
             config.data_slice,
         )
     }

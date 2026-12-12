@@ -609,3 +609,37 @@ async fn test_base58_account_data_size_limit() {
         json::json!([BASE64_STANDARD.encode(&data), "base64"]),
     );
 }
+
+/// Without an encoding, account data comes back as a plain base58 string like
+/// Agave's default, not as a `[data, "base58"]` pair.
+#[tokio::test]
+async fn test_default_account_encoding() {
+    let env = RpcTestEnv::new().await;
+    let mint = Pubkey::new_unique();
+    let owner = Pubkey::new_unique();
+    let token = env.create_token_account(mint, owner);
+    let data = env.engine.get_account(token).expect("stored token account").data().to_vec();
+    let expected = json::json!(bs58::encode(&data[..32]).into_string());
+    let slice = json::json!({ "dataSlice": { "offset": 0, "length": 32 } });
+
+    let body = post_rpc(
+        &env,
+        "getAccountInfo",
+        json::json!([token.to_string(), slice]),
+    )
+    .await;
+    assert_eq!(body["result"]["value"]["data"], expected, "{body}");
+
+    let body = post_rpc(
+        &env,
+        "getProgramAccounts",
+        json::json!([TOKEN_PROGRAM_ID.to_string(), slice]),
+    )
+    .await;
+    let accounts = body["result"].as_array().expect("program accounts");
+    let account = accounts
+        .iter()
+        .find(|keyed| keyed["pubkey"] == token.to_string())
+        .expect("token account listed");
+    assert_eq!(account["account"]["data"], expected, "{body}");
+}
