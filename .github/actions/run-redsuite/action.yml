@@ -19,7 +19,7 @@ runs:
       uses: actions/checkout@v5
       with:
         repository: magicblock-labs/redsuite
-        ref: 0aff29617cc99628e2c7bd21d09a7cc3ae6a3728
+        ref: eb4d61bf09b2a6f287f836843d42b72d8ab78802
         path: redsuite
         persist-credentials: false
 
@@ -210,6 +210,44 @@ runs:
         cp calculator-dist/v42_calculator_program.so \
           magicblock-validator/target/deploy/
 
+    # Test the proposed shuttle fee payer before that eSPL program is deployed.
+    - name: Pin eSPL fixture
+      id: espl
+      shell: bash
+      run: echo "revision=fb7c042c4b9b935e6249e372f0b56a64e6920228" >> "$GITHUB_OUTPUT"
+
+    - name: Cache eSPL fixture
+      id: espl-cache
+      uses: actions/cache@v6
+      with:
+        path: espl-dist/ephemeral_token_program.so
+        key: espl-sbf-v3-logging-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.espl.outputs.revision }}-${{ hashFiles('magicblock-validator/.github/actions/setup-solana/agave-version') }}
+
+    - name: Check out eSPL
+      if: steps.espl-cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@v5
+      with:
+        repository: magicblock-labs/ephemeral-spl-token
+        ref: ${{ steps.espl.outputs.revision }}
+        path: ephemeral-spl-token
+        persist-credentials: false
+
+    - uses: ./magicblock-validator/.github/actions/setup-solana
+      if: steps.espl-cache.outputs.cache-hit != 'true'
+      with:
+        sbf_tools: "true"
+
+    - name: Build eSPL fixture
+      if: steps.espl-cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: ephemeral-spl-token
+      run: |
+        rustup toolchain install
+        mkdir -p "$GITHUB_WORKSPACE/espl-dist"
+        env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo build-sbf \
+          --manifest-path program/Cargo.toml --arch v3 --features logging \
+          --sbf-out-dir "$GITHUB_WORKSPACE/espl-dist" -- --locked
+
     - name: Cache Yellowstone plugin
       uses: actions/cache@v6
       with:
@@ -223,6 +261,7 @@ runs:
           bash magicblock-validator/.github/scripts/run-redsuite.sh "$REDSUITE_FAMILY"
       env:
         REDSUITE_FAMILY: ${{ inputs.family }}
+        REDSUITE_ESPL_SO: ${{ github.workspace }}/espl-dist/ephemeral_token_program.so
         REDSUITE_CLONE_URL: ${{ inputs.clone-url }}
         RUST_LOG: ${{ inputs.family == 'redline' && 'info' || 'info,redsuite::suite=debug' }}
 
