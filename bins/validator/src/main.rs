@@ -3,7 +3,7 @@
 mod errors;
 mod leader;
 
-use std::{alloc::System, process::ExitCode};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use config::{ConfigError, LeaderParams};
@@ -13,10 +13,6 @@ use mbv_core::version::Version;
 use nucleus::shutdown::ShutdownReason;
 use tokio::runtime::Builder;
 use tracing::{error, info, instrument};
-
-// Geyser plugins must use System too: their allocations are freed by the validator.
-#[global_allocator]
-static ALLOCATOR: System = System;
 
 fn init_logger() {
     use mbv_core::logger::{LogStyle, LoggingConfig, init_with_config};

@@ -1,7 +1,7 @@
 //! Transaction decoding and conversion into Solana RPC metadata.
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use nucleus::runtime::{FullTransaction, TransactionView};
+use nucleus::runtime::TransactionView;
 use std::{borrow::Cow, sync::Arc};
 
 use agave_transaction_view::{
@@ -13,18 +13,12 @@ use ledger::{
 };
 use solana_hash::Hash;
 use solana_message::{
-    SimpleAddressLoader,
     compiled_instruction::CompiledInstruction,
     inner_instruction,
-    v0::LoadedAddresses,
     v1::{MAX_TRANSACTION_SIZE as MAX_BASE58_BYTES, V1_PREFIX},
 };
 use solana_pubkey::Pubkey;
-use solana_svm::transaction_processing_result::TransactionProcessingResultExtensions;
-use solana_transaction::{
-    sanitized::{MessageHash, SanitizedTransaction},
-    versioned::VersionedTransaction,
-};
+use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction_context::transaction::TransactionReturnData;
 use solana_transaction_status::{
     EncodedTransactionWithStatusMeta, InnerInstruction, InnerInstructions, TransactionStatusMeta,
@@ -102,62 +96,6 @@ fn transaction_meta(execution: Execution, full_metadata: bool) -> TransactionSta
         meta.compute_units_consumed = Some(details.compute_units);
     }
     meta
-}
-
-/// Projects shared live metadata into owned Geyser output without consuming recordings.
-pub(crate) fn processed_transaction(
-    transaction: &FullTransaction,
-) -> Result<(SanitizedTransaction, TransactionStatusMeta), RpcError> {
-    let versioned = deserialize_transaction(
-        transaction.transaction.inner_data().as_slice().into(),
-        "invalid processed engine transaction",
-    )?;
-    let sanitized = SanitizedTransaction::try_create(
-        versioned,
-        MessageHash::Compute,
-        // MBV does not produce consensus votes.
-        Some(false),
-        // Solana invokes the loader even for v0 messages without lookups.
-        // The sanitized Engine view rejects lookup tables at admission.
-        SimpleAddressLoader::Enabled(LoadedAddresses::default()),
-        &Default::default(),
-    )
-    .map_err(|error| RpcError::internal(format!("invalid processed transaction: {error}")))?;
-
-    let status = transaction.execution.result.flattened_result();
-    let Some(execution) = transaction.execution.result.as_ref().ok() else {
-        return Ok((
-            sanitized,
-            TransactionStatusMeta { status, ..Default::default() },
-        ));
-    };
-    let details = &execution.execution_details;
-    let (pre_balances, post_balances) = transaction
-        .execution
-        .balances
-        .clone()
-        .map(|balances| balances.into_vecs())
-        .unwrap_or_default();
-    let inner_instructions = details
-        .inner_instructions
-        .as_ref()
-        .map(|groups| live_inner_instructions(groups.iter().map(|group| group.iter().cloned())));
-    let meta = TransactionStatusMeta {
-        status,
-        fee: execution.loaded_transaction.fee_details.total_fee(),
-        pre_balances,
-        post_balances,
-        inner_instructions,
-        log_messages: details.log_messages.as_deref().cloned(),
-        pre_token_balances: None,
-        post_token_balances: None,
-        rewards: None,
-        loaded_addresses: LoadedAddresses::default(),
-        return_data: details.return_data.clone(),
-        compute_units_consumed: Some(details.executed_units),
-        cost_units: None,
-    };
-    Ok((sanitized, meta))
 }
 
 /// Decodes Solana wire bytes, adapting only the Magicblock version prefix.

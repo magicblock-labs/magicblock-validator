@@ -264,11 +264,11 @@ impl fmt::Display for LeaderParams {
 
         write!(
             f,
-            " replication_bind={} allowed_followers={} metrics_bind={} geyser_plugins_configured={} risk_checks={} upstreams=",
+            " replication_bind={} allowed_followers={} metrics_bind={} yellowstone_enabled={} risk_checks={} upstreams=",
             engine.replication.bind_address,
             engine.replication.allowed_followers.len(),
             self.metrics.address,
-            self.aperture.geyser_plugins.len(),
+            self.aperture.yellowstone_listen.is_some(),
             self.chainlink.risk.enabled,
         )?;
         let mut upstreams = f.debug_list();

@@ -9,15 +9,19 @@ version.workspace = true
 
 [dependencies]
 # network
+async-stream = { workspace = true }
+bytes = { workspace = true }
 fastwebsockets = { workspace = true, features = ["upgrade", "unstable-split"] }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = ["http1", "http2", "server"] }
+tonic = { workspace = true }
+yellowstone-grpc-proto = { workspace = true, features = ["account-data-as-bytes"] }
 
 # runtime
 futures = { workspace = true }
-libloading = { workspace = true }
 tokio = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["rt"] }
 
 # magicblock
@@ -31,7 +35,6 @@ metrics = { workspace = true }
 nucleus = { workspace = true, features = ["runtime"] }
 
 # solana
-agave-geyser-plugin-interface = { workspace = true }
 agave-transaction-view = { workspace = true }
 solana-account = { workspace = true }
 solana-account-decoder = { workspace = true }
@@ -77,6 +80,8 @@ solana-rpc-client = { workspace = true }
 solana-signature = { workspace = true, features = ["rand"] }
 solana-signer = { workspace = true }
 v42-calculator-interface = { workspace = true }
+
+yellowstone-grpc-client = { workspace = true }
 
 [lints]
 workspace = true

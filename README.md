@@ -61,10 +61,9 @@ Use **Solana-compatible RPC API** to submit or simulate transactions and read ac
 and transaction history. WebSocket subscriptions keep clients informed of account
 changes, logs, and transaction status without continuous polling.
 
-For deeper integrations, **Geyser plugins** can feed validator notifications into
-external systems such as indexers. Plugins must match the validator's Rust and
-Agave ABI; the available notification fields differ from a full Solana validator.
-See the [RPC and plugin guide](aperture/README.md).
+The opt-in **Yellowstone gRPC** listener streams live accounts, transactions,
+finalized slots, and block metadata to clients such as indexers. See the
+[Aperture listener guide](aperture/README.md).
 
 ## 🌉 From Solana to a rollup and back
 

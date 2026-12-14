@@ -76,22 +76,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agave-geyser-plugin-interface"
-version = "4.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51089248cec0fbfeb6db276d5fe5d31d1e166c6e138c5335aba6ceffec743e92"
-dependencies = [
- "log",
- "solana-clock",
- "solana-hash",
- "solana-message",
- "solana-signature",
- "solana-transaction",
- "solana-transaction-status",
- "thiserror 2.0.20",
-]
-
-[[package]]
 name = "agave-precompiles"
 version = "4.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -126,7 +110,7 @@ dependencies = [
 [[package]]
 name = "agave-transaction-view"
 version = "4.2.2"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "ahash 0.8.12",
  "solana-hash",
@@ -2648,8 +2632,8 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "yellowstone-grpc-client",
- "yellowstone-grpc-proto",
+ "yellowstone-grpc-client 13.5.0",
+ "yellowstone-grpc-proto 12.7.0",
 ]
 
 [[package]]
@@ -3336,16 +3320,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libloading"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "754ca22de805bb5744484a5b151a9e1a8e837d5dc232c2d7d8c2e3492edc8b60"
-dependencies = [
- "cfg-if",
- "windows-link",
-]
-
-[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3576,7 +3550,7 @@ dependencies = [
 [[package]]
 name = "magic-root-interface"
 version = "0.29.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "solana-account 4.3.1",
  "solana-instruction",
@@ -3587,7 +3561,7 @@ dependencies = [
 [[package]]
 name = "magic-root-program"
 version = "0.29.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "magic-root-interface",
  "magicblock-engine-nucleus",
@@ -3640,7 +3614,7 @@ dependencies = [
 [[package]]
 name = "magicblock-accountsdb"
 version = "0.29.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "ahash 0.8.12",
  "bincode",
@@ -3679,16 +3653,16 @@ dependencies = [
 name = "magicblock-aperture"
 version = "2.1.2"
 dependencies = [
- "agave-geyser-plugin-interface",
  "agave-transaction-view",
+ "async-stream",
  "base64 0.22.1",
  "bs58",
+ "bytes",
  "fastwebsockets",
  "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
- "libloading",
  "magicblock-accountsdb",
  "magicblock-chainlink",
  "magicblock-config",
@@ -3725,10 +3699,14 @@ dependencies = [
  "spl-token-interface 2.0.0",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "tonic",
  "tracing",
  "v42-calculator-interface",
  "wincode",
+ "yellowstone-grpc-client 17.0.0",
+ "yellowstone-grpc-proto 15.0.0",
 ]
 
 [[package]]
@@ -3959,7 +3937,7 @@ dependencies = [
 [[package]]
 name = "magicblock-engine"
 version = "0.29.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "agave-transaction-view",
  "derive_more",
@@ -3994,7 +3972,7 @@ dependencies = [
 [[package]]
 name = "magicblock-engine-nucleus"
 version = "0.29.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "agave-transaction-view",
  "derive_more",
@@ -4025,9 +4003,10 @@ dependencies = [
 [[package]]
 name = "magicblock-keeper"
 version = "0.29.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "agave-feature-set",
+ "agave-transaction-view",
  "ahash 0.8.12",
  "arc-swap",
  "derive_more",
@@ -4064,7 +4043,7 @@ dependencies = [
 [[package]]
 name = "magicblock-ledger"
 version = "0.29.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "agave-transaction-view",
  "bitcode",
@@ -4119,7 +4098,7 @@ dependencies = [
 [[package]]
 name = "magicblock-processor"
 version = "0.29.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "agave-feature-set",
  "agave-precompiles",
@@ -4201,7 +4180,7 @@ dependencies = [
 [[package]]
 name = "magicblock-replicator"
 version = "0.29.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "derive_more",
  "flume",
@@ -6493,7 +6472,7 @@ dependencies = [
 [[package]]
 name = "solana-account"
 version = "4.3.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "bincode",
  "bitflags 2.13.2",
@@ -7465,7 +7444,7 @@ dependencies = [
 [[package]]
 name = "solana-program-runtime"
 version = "4.2.2"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -7928,7 +7907,7 @@ dependencies = [
 [[package]]
 name = "solana-svm"
 version = "4.2.2"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "ahash 0.8.12",
  "magic-root-interface",
@@ -8190,7 +8169,7 @@ dependencies = [
 [[package]]
 name = "solana-transaction-context"
 version = "4.2.2"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "bincode",
  "serde",
@@ -9721,7 +9700,7 @@ dependencies = [
 [[package]]
 name = "v42-calculator-interface"
 version = "0.29.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.29.1#cbf7684cfda3cf7a951ee25665ccb60333507026"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
 dependencies = [
  "solana-instruction",
  "solana-pubkey 4.2.0",
@@ -10310,7 +10289,26 @@ dependencies = [
  "tonic",
  "tonic-health",
  "tower",
- "yellowstone-grpc-proto",
+ "yellowstone-grpc-proto 12.7.0",
+]
+
+[[package]]
+name = "yellowstone-grpc-client"
+version = "17.0.0"
+source = "git+https://github.com/rpcpool/yellowstone-grpc.git?rev=d5290797c2f9bba070de12b27d9c6c38762f3690#d5290797c2f9bba070de12b27d9c6c38762f3690"
+dependencies = [
+ "bytes",
+ "futures",
+ "hyper",
+ "hyper-util",
+ "log",
+ "pin-project",
+ "thiserror 2.0.20",
+ "tokio",
+ "tonic",
+ "tonic-health",
+ "tower",
+ "yellowstone-grpc-proto 15.0.0",
 ]
 
 [[package]]
@@ -10320,6 +10318,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5c845c3eaa82bf075d1e553826e629eda16a74e9fdbe886ec07bd7434d132af"
 dependencies = [
  "anyhow",
+ "prost",
+ "prost-types",
+ "protoc-bin-vendored",
+ "siphasher",
+ "solana-pubkey 4.2.0",
+ "thiserror 2.0.20",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "yellowstone-grpc-proto"
+version = "15.0.0"
+source = "git+https://github.com/rpcpool/yellowstone-grpc.git?rev=d5290797c2f9bba070de12b27d9c6c38762f3690#d5290797c2f9bba070de12b27d9c6c38762f3690"
+dependencies = [
+ "anyhow",
+ "bytes",
  "prost",
  "prost-types",
  "protoc-bin-vendored",

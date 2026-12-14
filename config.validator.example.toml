@@ -135,9 +135,9 @@ bind-address = "127.0.0.1:10000"
 # Env: MBV_APERTURE__LISTEN
 listen = "127.0.0.1:8899"
 
-# List of paths to geyser json configuration files
-# Default: empty list (no plugins)
-geyser-plugins = ["config.json"]
+# Opt-in native Yellowstone gRPC. Keep this behind the TLS/auth proxy.
+# Default: disabled
+# yellowstone-listen = "127.0.0.1:10001"
 
 # ==============================================================================
 # Chain Commitment Strategy (ER -> BASE)
