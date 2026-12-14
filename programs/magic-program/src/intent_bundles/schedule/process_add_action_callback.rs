@@ -187,15 +187,16 @@ pub(crate) fn process_add_action_callback(
         return Err(InstructionError::ReadonlyDataModified);
     }
     let mut context_account = context_acc.borrow_mut()?;
-    let serialized = context.serialize_for_capacity(context_account.data().len())?;
-    let (destination, padding) = context_account
-        .data_as_mut_slice()
-        .split_at_mut_checked(serialized.len())
-        .ok_or(InstructionError::AccountDataTooSmall)?;
+    let capacity = context_account.data().len();
+    let serialized = context.serialize_for_capacity(capacity)?;
+    if serialized.len() > capacity {
+        return Err(InstructionError::AccountDataTooSmall);
+    }
 
-    // A native caller may catch our error, so finish all fallible preparation
-    // before charging. Publishing the prepared context cannot fail afterward.
+    // Mutable data access marks the context dirty. Hold the borrow to keep the
+    // checked length stable, and take the mutable slice only after payment.
     charge_delegated_payer(&payer_acc, &magic_fee_vault, CALLBACK_FEE_LAMPORTS)?;
+    let (destination, padding) = context_account.data_as_mut_slice().split_at_mut(serialized.len());
     destination.copy_from_slice(&serialized);
     padding.fill(0);
 

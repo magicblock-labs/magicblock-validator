@@ -288,8 +288,13 @@ mod scheduling_cpi_tests {
             } else {
                 MagicContext::SIZE
             };
-            let mut context_account = AccountSharedData::new(1_000_000, capacity, &crate::id());
-            context.write_to(context_account.data_as_mut_slice()).unwrap();
+            let mut data = vec![0; capacity];
+            context.write_to(&mut data).unwrap();
+            let context_account = AccountBuilder::default()
+                .lamports(1_000_000)
+                .owner(crate::id())
+                .data(data)
+                .build();
             accounts.insert(MAGIC_CONTEXT_PUBKEY, context_account);
 
             let destination =
@@ -360,6 +365,11 @@ mod scheduling_cpi_tests {
                 "{case}"
             );
             let (before_context, after_context) = account(MAGIC_CONTEXT_PUBKEY);
+            assert_eq!(
+                after_context.markers().contains(solana_account::DirtyMarkers::DATA),
+                expected.is_ok(),
+                "{case}"
+            );
             if expected.is_err() {
                 assert_eq!(after_context.data(), before_context.data(), "{case}");
             } else {
