@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     future::Future,
     mem,
     num::NonZeroUsize,
@@ -16,7 +16,7 @@ use ::metrics::metrics::{
     ChainlinkCloneOutcome, ChainlinkCloneRemoteResult, ChainlinkCompanionFetchKind,
     ChainlinkEmptyPlaceholderStage, Outcome,
 };
-use aml::RiskService;
+use aml::{RiskError, RiskService};
 use config::config::{AllowedProgram, AmlCheckStrategy};
 use delegation_program_api::{
     pda::{
@@ -56,6 +56,20 @@ fn immutable_account_mode(lamports: u64) -> AccountMode {
     if lamports == 0 { AccountMode::Missing } else { AccountMode::Mirrored }
 }
 
+const MAX_ACTION_DEPENDENCY_DEPTH: u8 = 2;
+
+enum Refresh {
+    Regular,
+    ConfirmedRedelegation(Pubkey, u64),
+    ActionDependency(u8),
+}
+
+enum ActivationPreparation {
+    Ready,
+    Deferred(ChainlinkError),
+    Rejected(ChainlinkError),
+}
+
 mod ata_projection;
 mod delegation;
 mod pipeline;
@@ -69,8 +83,8 @@ pub use self::types::FetchAndCloneResult;
 use self::{
     subscription::{SubscriptionRelease, release_subs},
     types::{
-        AccountWithCompanion, ClassifiedAccounts, FetchAndCloneBatchResult, RefreshDecision,
-        ResolvedDelegatedAccounts, ResolvedPrograms,
+        AccountWithCompanion, ClassifiedAccounts, RefreshDecision, ResolvedDelegatedAccounts,
+        ResolvedPrograms,
     },
 };
 use super::errors::{ChainlinkError, ChainlinkResult};
@@ -1050,8 +1064,11 @@ where
         &self,
         request: AccountCloneRequest,
         fetch_context: AccountFetchContext,
+        dependency_depth: u8,
     ) -> ChainlinkResult<()> {
-        self.clone_account_for_watch(request, fetch_context, None).await.map(drop)
+        self.clone_account_for_watch(request, fetch_context, None, dependency_depth)
+            .await
+            .map(drop)
     }
 
     /// Returns the refresh guard so the caller can finish the watch handoff
@@ -1061,6 +1078,7 @@ where
         mut request: AccountCloneRequest,
         fetch_context: AccountFetchContext,
         watch: Option<u64>,
+        dependency_depth: u8,
     ) -> ChainlinkResult<Option<SubscriptionGuard<'_, T, U>>> {
         if request.is_ata_projection() {
             request.account = normalize_native_token_account_for_local_clone(request.account)
@@ -1084,16 +1102,27 @@ where
                     "post-delegation actions attached to non-delegated clone target".to_string(),
                 ));
             }
-            Some((
-                delegation.source_program(),
-                self.ensure_delegation_action_dependencies(
-                    request.pubkey,
-                    request.source_slots().view.max(request.account.read().slot()),
-                    delegation,
-                    fetch_context.clone(),
-                )
-                .await,
-            ))
+            let preparation =
+                match self.validate_post_delegation_action_signers(delegation.actions()).await {
+                    Ok(()) => match self
+                        .ensure_delegation_action_dependencies(
+                            request.pubkey,
+                            request.source_slots().view.max(request.account.read().slot()),
+                            delegation,
+                            fetch_context.clone(),
+                            dependency_depth,
+                        )
+                        .await
+                    {
+                        Ok(()) => ActivationPreparation::Ready,
+                        Err(error) => ActivationPreparation::Deferred(error),
+                    },
+                    Err(
+                        error @ ChainlinkError::RiskCheckFailed(RiskError::HighRiskAddresses(_)),
+                    ) => ActivationPreparation::Rejected(error),
+                    Err(error) => ActivationPreparation::Deferred(error),
+                };
+            Some((delegation.source_program(), preparation))
         } else {
             None
         };
@@ -1101,11 +1130,19 @@ where
         let Some(accessor) = cloner::claim_materialization(&self.engine, &request).await? else {
             return Ok(None);
         };
-        if request.account.read().is(AccountMode::Delegated)
-            && accessor
-                .skipped(AccountMode::Delegated, request.account.read().slot())
-                .is_none()
-        {
+        let incoming = request.account.read();
+        let already_handled = accessor.skipped(incoming.mode(), incoming.slot()).is_some();
+        let activation = match activation.filter(|_| !already_handled) {
+            Some((source_program, ActivationPreparation::Ready)) => Some((source_program, None)),
+            Some((source_program, ActivationPreparation::Rejected(error))) => {
+                Some((source_program, Some(error)))
+            }
+            // A dependency can become available on the next fetch. A failed
+            // lookup is not a reason to undelegate the activation target.
+            Some((_, ActivationPreparation::Deferred(error))) => return Err(error),
+            None => None,
+        };
+        if incoming.is(AccountMode::Delegated) && !already_handled {
             let commit_seq =
                 delegation::initial_commit_id(self, &request, fetch_context.clone()).await?;
             request.account = request.account.commit_seq(commit_seq);
@@ -1123,7 +1160,7 @@ where
             None
         };
         let retry_conflicts = watch.is_none();
-        let Some((source_program, dependencies)) = activation else {
+        let Some((source_program, rejection)) = activation else {
             self.submit_account(accessor, request, fetch_context, retry_conflicts).await?;
             return Ok(watch_guard);
         };
@@ -1131,7 +1168,7 @@ where
             &mut request.post_delegation_mode,
             ClonePostDelegationMode::RescueUndelegate(source_program),
         );
-        if let Err(err) = dependencies {
+        if let Some(err) = rejection {
             drop(actions);
             self.rescue_failed_activation(accessor, request, fetch_context, err, retry_conflicts)
                 .await?;
@@ -1188,11 +1225,16 @@ where
         retry_conflicts: bool,
     ) -> ChainlinkResult<()> {
         let pubkey = request.pubkey;
-        warn!(
-            pubkey = %pubkey,
-            error = ?err,
-            "Post-delegation actions could not be satisfied; undelegating"
-        );
+        if accessor
+            .skipped(AccountMode::Delegated, request.account.read().slot())
+            .is_none()
+        {
+            warn!(
+                pubkey = %pubkey,
+                error = ?err,
+                "Post-delegation actions could not be satisfied; undelegating"
+            );
+        }
         match self.submit_account(accessor, request, fetch_context, retry_conflicts).await {
             Ok(()) => Ok(()),
             Err(undelegation_err) => {
@@ -1579,6 +1621,7 @@ where
                 },
                 subscription_clone_context.clone(),
                 watch,
+                0,
             )
             .await
         {
@@ -1644,44 +1687,42 @@ where
         remote_slot: u64,
         delegation: &'a DelegationActions,
         fetch_context: AccountFetchContext,
+        dependency_depth: u8,
     ) -> Pin<Box<dyn Future<Output = ChainlinkResult<()>> + Send + 'a>> {
         Box::pin(async move {
-            self.validate_post_delegation_action_signers(delegation.actions()).await?;
-
-            let mut dependencies = HashSet::new();
-            let mut writable_dependencies = HashSet::new();
+            // Plain dependencies can still be loaded at the last activation level.
+            if dependency_depth > MAX_ACTION_DEPENDENCY_DEPTH {
+                return Err(ChainlinkError::ActionDependencyDepthExceeded(pubkey));
+            }
+            let mut dependencies = HashMap::new();
             for (dependency, writable) in delegation.dependencies(pubkey) {
-                dependencies.insert(dependency);
-                if writable {
-                    writable_dependencies.insert(dependency);
-                }
+                *dependencies.entry(dependency).or_default() |= writable;
             }
 
-            let dependencies_to_fetch = {
+            let mut dependencies_to_fetch = Vec::new();
+            let mut writable_dependencies = HashSet::new();
+            {
                 let accessor = self.engine.accounts();
                 let loader = accessor.loader();
-                dependencies
-                    .into_iter()
-                    .try_fold(Vec::new(), |mut pending, dependency| {
-                        let local = loader
-                            .read(&dependency, |account| (account.slot(), account.mode()))
-                            .map_err(KeeperError::from)?;
-                        if Self::action_dependency_needs_fetch(
-                            local,
-                            remote_slot,
-                            writable_dependencies.contains(&dependency),
-                        ) {
-                            pending.push(dependency);
+                for (dependency, writable) in dependencies {
+                    let local = loader
+                        .read(&dependency, |account| (account.slot(), account.mode()))
+                        .map_err(KeeperError::from)?;
+                    if Self::action_dependency_needs_fetch(local, remote_slot, writable) {
+                        dependencies_to_fetch.push(dependency);
+                        if writable {
+                            writable_dependencies.insert(dependency);
                         }
-                        Ok::<_, KeeperError>(pending)
-                    })
-                    .map_err(ChainlinkError::from)?
-            };
+                    }
+                }
+            }
 
             if dependencies_to_fetch.is_empty() {
                 return Ok(());
             }
 
+            // Confirm absence without installing a placeholder that could compete
+            // with a writable account created by the action.
             let result = self
                 .fetch_and_clone_accounts_with_dedup_forced_refresh(
                     &dependencies_to_fetch,
@@ -1689,18 +1730,31 @@ where
                     Some(remote_slot),
                     fetch_context.with_reason(AccountFetchReason::ActionDependencyForcedRefresh),
                     &writable_dependencies,
-                    None,
+                    Refresh::ActionDependency(dependency_depth + 1),
                 )
                 .await?;
-            if result.missing_delegation_record.is_empty() {
-                return Ok(());
+
+            let mut unavailable = result.pubkeys_missing_delegation_record();
+            let accounts = self.engine.accounts();
+            let loader = accounts.loader();
+            for dependency in writable_dependencies {
+                let mode =
+                    loader.read(&dependency, AccountSharedData::mode).map_err(KeeperError::from)?;
+                // Resolution proves presence or absence, not write authority.
+                // Engine still decides whether the action may write a mirror.
+                if matches!(mode, None | Some(AccountMode::Missing))
+                    && !result.not_found_on_chain.iter().any(|(key, _)| *key == dependency)
+                {
+                    unavailable.push(dependency);
+                }
             }
 
-            let mut missing_accounts = result.pubkeys_missing_delegation_record();
-            missing_accounts.sort_unstable();
-            Err(ChainlinkError::MissingDelegationActionAccounts(
-                missing_accounts,
-            ))
+            if unavailable.is_empty() {
+                return Ok(());
+            }
+            unavailable.sort_unstable();
+            unavailable.dedup();
+            Err(ChainlinkError::MissingDelegationActionAccounts(unavailable))
         })
     }
 
@@ -1710,7 +1764,10 @@ where
         writable: bool,
     ) -> bool {
         match local {
-            None => !writable,
+            None => true,
+            Some((slot, AccountMode::Mirrored | AccountMode::Missing)) => {
+                writable && slot <= remote_slot
+            }
             Some((slot, mode)) => slot < remote_slot && writable && mode != AccountMode::Delegated,
         }
     }
@@ -1757,6 +1814,7 @@ where
         self.clone_account(
             request,
             fetch_context.with_reason(AccountFetchReason::AtaProjection),
+            0,
         )
         .await
     }
@@ -1839,7 +1897,7 @@ where
                     Some(candidate.slot),
                     fetch_context.clone(),
                     &HashSet::from([candidate.pubkey]),
-                    Some((candidate.pubkey, deleg_record.delegation_slot)),
+                    Refresh::ConfirmedRedelegation(candidate.pubkey, deleg_record.delegation_slot),
                 )
                 .await
             {
@@ -1958,7 +2016,7 @@ where
                 Some(account.slot()),
                 discovery_context.clone(),
                 &HashSet::new(),
-                None,
+                Refresh::Regular,
             )
             .await
         } else {
@@ -1967,9 +2025,9 @@ where
                 None,
                 Some(account.slot()),
                 discovery_context.clone(),
+                0,
             )
             .await
-            .map(|batch| batch.result)
         };
 
         let result = match clone_result {
@@ -2457,7 +2515,8 @@ where
         mark_empty_if_not_found: Option<&[Pubkey]>,
         slot: Option<u64>,
         fetch_context: AccountFetchContext,
-    ) -> ChainlinkResult<FetchAndCloneBatchResult> {
+        dependency_depth: u8,
+    ) -> ChainlinkResult<FetchAndCloneResult> {
         let accs = self
             .fetch_accounts(
                 pubkeys,
@@ -2472,6 +2531,7 @@ where
             mark_empty_if_not_found,
             slot,
             fetch_context,
+            dependency_depth,
         )
         .await
     }
@@ -2527,7 +2587,8 @@ where
         mark_empty_if_not_found: Option<&[Pubkey]>,
         slot: Option<u64>,
         fetch_context: AccountFetchContext,
-    ) -> ChainlinkResult<FetchAndCloneBatchResult> {
+        dependency_depth: u8,
+    ) -> ChainlinkResult<FetchAndCloneResult> {
         if let Some(sig) = fetch_context.signature() {
             Span::current().record("tx_sig", sig.to_string());
         }
@@ -2548,18 +2609,35 @@ where
             not_found.retain(|(pubkey, _)| !mark_empty.contains(pubkey));
         }
 
-        // For potentially delegated accounts we update the owner and delegation state first
+        let mut result = FetchAndCloneResult {
+            not_found_on_chain: not_found,
+            ..Default::default()
+        };
         let ResolvedDelegatedAccounts {
-            mut accounts_to_clone,
-            mut record_subs,
+            accounts_to_clone,
+            record_subs,
             missing_delegation_record,
-        } = match pipeline::resolve_delegated_accounts(
-            self,
-            owned_by_deleg,
-            plain,
-            min_context_slot,
-            fetch_context.clone(),
-        )
+        } = match async {
+            let mut requests = plain;
+            requests.extend(
+                ata_projection::resolve_ata_with_eata_projection(
+                    self,
+                    atas,
+                    min_context_slot,
+                    fetch_context.clone(),
+                    &mut result,
+                )
+                .await?,
+            );
+            pipeline::resolve_delegated_accounts(
+                self,
+                owned_by_deleg,
+                requests,
+                min_context_slot,
+                fetch_context.clone(),
+            )
+            .await
+        }
         .await
         {
             Ok(resolved) => resolved,
@@ -2578,7 +2656,7 @@ where
 
         let ResolvedPrograms {
             loaded_programs,
-            mut program_data_subs,
+            program_data_subs,
         } = match pipeline::resolve_programs_with_program_data(
             self,
             programs,
@@ -2608,157 +2686,10 @@ where
             }
         };
 
-        let mut loaded_programs = loaded_programs;
         let mut all_requested_pubkeys = pubkeys.to_vec();
         all_requested_pubkeys.extend(program_data_subs.iter().copied());
 
-        // We will compute subscription cancellations after ATA handling, once accounts_to_clone is finalized
-
-        // Handle ATAs: for each detected ATA, we derive the eATA PDA, subscribe to both,
-        // and, if the ATA is delegated to us and the eATA exists, we clone the eATA data
-        // into the ATA in the bank.
-        // eATA subscriptions are kept implicitly (not tracked for release).
-        let ata_accounts = ata_projection::resolve_ata_with_eata_projection(
-            self,
-            atas,
-            min_context_slot,
-            fetch_context.clone(),
-        )
-        .await;
-        accounts_to_clone.extend(ata_accounts);
-
-        // Prefetch absent read-only action dependencies. Absent writable
-        // accounts remain available for explicit creation by PostFinalize.
-        let action_dependencies =
-            pipeline::collect_delegation_action_dependencies(&accounts_to_clone);
-        let action_dependencies_to_fetch = {
-            let accessor = self.engine.accounts();
-            let loader = accessor.loader();
-            action_dependencies
-                .into_iter()
-                .try_fold(Vec::new(), |mut pending, (dependency, writable)| {
-                    if !writable
-                        && !accounts_to_clone.iter().any(|request| request.pubkey == dependency)
-                        && !loaded_programs.iter().any(|program| program.program_id == dependency)
-                        && !loader.contains(&dependency).map_err(KeeperError::from)?
-                    {
-                        pending.push(dependency);
-                    }
-                    Ok::<_, KeeperError>(pending)
-                })
-                .map_err(ChainlinkError::from)?
-        };
-
-        if !action_dependencies_to_fetch.is_empty() {
-            self.fetch_count
-                .fetch_add(action_dependencies_to_fetch.len() as u64, Ordering::Relaxed);
-            let action_dependency_context =
-                fetch_context.clone().with_reason(AccountFetchReason::ActionDependencyMissing);
-            let action_dep_accs = self
-                .remote_account_provider
-                .try_get_multi(
-                    &action_dependencies_to_fetch,
-                    None,
-                    action_dependency_context.clone(),
-                    min_context_slot,
-                )
-                .await?;
-            all_requested_pubkeys.extend(action_dependencies_to_fetch.iter().copied());
-
-            let ClassifiedAccounts {
-                not_found: _,
-                plain,
-                owned_by_deleg,
-                programs,
-                atas,
-            } = pipeline::classify_remote_accounts(action_dep_accs, &action_dependencies_to_fetch);
-
-            let ResolvedDelegatedAccounts {
-                accounts_to_clone: action_dep_accounts_to_clone,
-                record_subs: action_dep_record_subs,
-                missing_delegation_record: action_dep_missing_delegation_record,
-            } = match pipeline::resolve_delegated_accounts(
-                self,
-                owned_by_deleg,
-                plain,
-                min_context_slot,
-                action_dependency_context.clone(),
-            )
-            .await
-            {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    let releases = pipeline::compute_subscription_releases(
-                        &all_requested_pubkeys,
-                        accounts_to_clone.iter(),
-                        &loaded_programs,
-                        record_subs.iter().copied(),
-                        &program_data_subs,
-                    );
-                    release_subs(&self.remote_account_provider, releases).await;
-                    return Err(err);
-                }
-            };
-
-            if !action_dep_missing_delegation_record.is_empty() {
-                let releases = pipeline::compute_subscription_releases(
-                    &all_requested_pubkeys,
-                    accounts_to_clone.iter(),
-                    &loaded_programs,
-                    record_subs.iter().copied().chain(action_dep_record_subs.iter().copied()),
-                    &program_data_subs,
-                );
-                release_subs(&self.remote_account_provider, releases).await;
-                return Err(ChainlinkError::MissingDelegationActionAccounts(
-                    action_dep_missing_delegation_record
-                        .iter()
-                        .map(|(pubkey, _)| *pubkey)
-                        .collect(),
-                ));
-            }
-
-            record_subs.extend(action_dep_record_subs);
-
-            let ResolvedPrograms {
-                loaded_programs: action_dep_loaded_programs,
-                program_data_subs: action_dep_program_data_subs,
-            } = match pipeline::resolve_programs_with_program_data(
-                self,
-                programs,
-                min_context_slot,
-                action_dependency_context.clone(),
-            )
-            .await
-            {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    let releases = pipeline::compute_subscription_releases(
-                        &all_requested_pubkeys,
-                        accounts_to_clone.iter().chain(&action_dep_accounts_to_clone),
-                        &loaded_programs,
-                        record_subs.iter().copied(),
-                        &program_data_subs,
-                    );
-                    release_subs(&self.remote_account_provider, releases).await;
-                    return Err(err);
-                }
-            };
-
-            all_requested_pubkeys.extend(action_dep_program_data_subs.iter().copied());
-            program_data_subs.extend(action_dep_program_data_subs);
-
-            let action_dep_ata_accounts = ata_projection::resolve_ata_with_eata_projection(
-                self,
-                atas,
-                min_context_slot,
-                action_dependency_context,
-            )
-            .await;
-
-            accounts_to_clone.extend(action_dep_accounts_to_clone);
-            accounts_to_clone.extend(action_dep_ata_accounts);
-            loaded_programs.extend(action_dep_loaded_programs);
-        }
+        result.missing_delegation_record.extend(missing_delegation_record);
 
         let releases = pipeline::compute_subscription_releases(
             &all_requested_pubkeys,
@@ -2768,22 +2699,17 @@ where
             &program_data_subs,
         );
 
-        pipeline::clone_accounts_and_programs(
+        let cloned = pipeline::clone_accounts_and_programs(
             self,
             accounts_to_clone,
             loaded_programs,
             fetch_context,
+            dependency_depth,
         )
-        .await?;
-
+        .await;
         release_subs(&self.remote_account_provider, releases).await;
-
-        Ok(FetchAndCloneBatchResult {
-            result: FetchAndCloneResult {
-                not_found_on_chain: not_found,
-                missing_delegation_record,
-            },
-        })
+        cloned?;
+        Ok(result)
     }
 
     /// Checks whether the protected image needs a fresh base snapshot.
@@ -2890,6 +2816,7 @@ where
                 Some(&complex),
                 None,
                 fetch_context.clone(),
+                0,
             )
             .await
             .map(|_| ())
@@ -2920,7 +2847,7 @@ where
             None,
             fetch_context.clone(),
             &HashSet::new(),
-            None,
+            Refresh::Regular,
         )
         .await?;
         Ok(fetch_context.remote_account_claims_value())
@@ -2933,7 +2860,7 @@ where
         slot: Option<u64>,
         fetch_context: AccountFetchContext,
         force_refresh_pubkeys: &HashSet<Pubkey>,
-        confirmed_redelegation: Option<(Pubkey, u64)>,
+        refresh: Refresh,
     ) -> ChainlinkResult<FetchAndCloneResult> {
         let mut pubkeys = pubkeys.iter().collect::<Vec<_>>();
 
@@ -2957,10 +2884,10 @@ where
                         .flatten()
                         .flatten()
                     {
-                        let can_replace = confirmed_redelegation.is_some_and(
-                            |(confirmed_pubkey, delegation_slot)| {
-                                confirmed_pubkey == **pubkey && delegation_slot > slot
-                            },
+                        let can_replace = matches!(
+                            refresh,
+                            Refresh::ConfirmedRedelegation(confirmed, delegation_slot)
+                                if confirmed == **pubkey && delegation_slot > slot
                         );
                         if !can_replace {
                             in_bank.insert(**pubkey);
@@ -3045,14 +2972,21 @@ where
         let mark_empty = (!mark_empty.is_empty()).then_some(mark_empty.as_slice());
 
         let fetch_pubkeys = pubkeys.into_iter().copied().collect::<Vec<_>>();
-        let batch = if fetch_pubkeys.is_empty() {
-            FetchAndCloneBatchResult::default()
-        } else {
-            self.fetch_and_clone_accounts(&fetch_pubkeys, mark_empty, slot, fetch_context)
-                .await?
+        let dependency_depth = match refresh {
+            Refresh::ActionDependency(depth) => depth,
+            _ => 0,
         };
-
-        Ok(batch.result)
+        if fetch_pubkeys.is_empty() {
+            return Ok(FetchAndCloneResult::default());
+        }
+        self.fetch_and_clone_accounts(
+            &fetch_pubkeys,
+            mark_empty,
+            slot,
+            fetch_context,
+            dependency_depth,
+        )
+        .await
     }
 
     fn task_to_fetch_with_program_data(

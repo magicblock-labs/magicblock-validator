@@ -58,6 +58,9 @@ pub enum ChainlinkError {
     #[error("Missing accounts required by delegation actions: {0:?}")]
     MissingDelegationActionAccounts(Vec<Pubkey>),
 
+    #[error("Post-delegation dependency depth exceeded for {0}")]
+    ActionDependencyDepthExceeded(Pubkey),
+
     #[error("Failed to perform risk check: {0}")]
     RiskCheckFailed(#[from] RiskError),
 }

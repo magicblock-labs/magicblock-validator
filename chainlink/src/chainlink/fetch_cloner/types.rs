@@ -24,12 +24,7 @@ pub(crate) struct ClassifiedAccounts {
     pub(crate) plain: Vec<AccountCloneRequest>,
     pub(crate) owned_by_deleg: Vec<(Pubkey, AccountBuilder, u64)>,
     pub(crate) programs: Vec<(Pubkey, AccountBuilder, u64)>,
-    pub(crate) atas: Vec<(
-        Pubkey,
-        AccountBuilder,
-        mbv_core::token_programs::AtaInfo,
-        u64,
-    )>,
+    pub(crate) atas: Vec<(Pubkey, mbv_core::token_programs::AtaInfo, u64)>,
 }
 
 pub(crate) struct ResolvedDelegatedAccounts {
@@ -41,11 +36,6 @@ pub(crate) struct ResolvedDelegatedAccounts {
 pub(crate) struct ResolvedPrograms {
     pub(crate) loaded_programs: Vec<LoadedProgram>,
     pub(crate) program_data_subs: HashSet<Pubkey>,
-}
-
-#[derive(Default)]
-pub(crate) struct FetchAndCloneBatchResult {
-    pub(crate) result: FetchAndCloneResult,
 }
 
 #[derive(Debug, Default, Clone)]

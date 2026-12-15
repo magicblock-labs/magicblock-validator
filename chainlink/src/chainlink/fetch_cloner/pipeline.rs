@@ -35,20 +35,6 @@ use crate::{
     },
 };
 
-pub(crate) fn collect_delegation_action_dependencies(
-    accounts_to_clone: &[AccountCloneRequest],
-) -> HashMap<Pubkey, bool> {
-    let mut dependencies = HashMap::new();
-    for request in accounts_to_clone {
-        if let Some(delegation) = request.post_delegation_mode.delegation() {
-            for (pubkey, writable) in delegation.dependencies(request.pubkey) {
-                *dependencies.entry(pubkey).or_default() |= writable;
-            }
-        }
-    }
-    dependencies
-}
-
 /// Classifies fetched remote accounts into categories
 pub(crate) fn classify_remote_accounts(
     accs: Vec<RemoteAccount>,
@@ -95,7 +81,7 @@ impl ClassifiedAccounts {
             return None;
         }
         if let Some(ata) = is_ata(&pubkey, state.owner(), state.data()) {
-            self.atas.push((pubkey, account, ata, slot));
+            self.atas.push((pubkey, ata, slot));
             return None;
         }
         Some(AccountCloneRequest {
@@ -577,6 +563,7 @@ async fn materialize_accounts<T, U>(
     this: &FetchCloner<T, U>,
     requests: Vec<AccountCloneRequest>,
     fetch_context: &AccountFetchContext,
+    dependency_depth: u8,
 ) -> ChainlinkResult<()>
 where
     T: ChainRpcClient,
@@ -586,7 +573,9 @@ where
     for request in requests {
         let this = this.clone();
         let fetch_context = fetch_context.clone();
-        pending.spawn(async move { this.clone_account(request, fetch_context).await });
+        pending.spawn(
+            async move { this.clone_account(request, fetch_context, dependency_depth).await },
+        );
     }
     pending.join_all().await.into_iter().collect::<ChainlinkResult<Vec<_>>>()?;
     Ok(())
@@ -599,6 +588,7 @@ pub(crate) async fn clone_accounts_and_programs<T, U>(
     accounts_to_clone: Vec<AccountCloneRequest>,
     loaded_programs: Vec<crate::remote_account_provider::program_account::LoadedProgram>,
     fetch_context: AccountFetchContext,
+    dependency_depth: u8,
 ) -> ChainlinkResult<()>
 where
     T: ChainRpcClient,
@@ -634,10 +624,22 @@ where
         .into_iter()
         .partition(|request| request.post_delegation_mode.has_actions());
 
-    materialize_accounts(this, accounts_without_actions, &fetch_context).await?;
+    materialize_accounts(
+        this,
+        accounts_without_actions,
+        &fetch_context,
+        dependency_depth,
+    )
+    .await?;
 
     // 3) Finally clone accounts that carry embedded post-delegation actions.
-    materialize_accounts(this, accounts_with_actions, &fetch_context).await?;
+    materialize_accounts(
+        this,
+        accounts_with_actions,
+        &fetch_context,
+        dependency_depth,
+    )
+    .await?;
 
     Ok(())
 }
