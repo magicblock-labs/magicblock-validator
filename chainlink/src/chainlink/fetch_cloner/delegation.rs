@@ -21,7 +21,10 @@ use super::{
     subscription::{SubscriptionRelease, release_subs},
 };
 use crate::{
-    chainlink::errors::{ChainlinkError, ChainlinkResult},
+    chainlink::{
+        ObservedUndelegationRequest,
+        errors::{ChainlinkError, ChainlinkResult},
+    },
     cloner::DelegationActions,
     remote_account_provider::{
         ChainPubsubClient, ChainRpcClient, MatchSlotsConfig, SubscriptionReason,
@@ -29,12 +32,18 @@ use crate::{
 };
 
 pub(super) fn parse_undelegation_request(
-    pubkey: Pubkey,
+    request_pda: Pubkey,
     data: &[u8],
-) -> Option<UndelegationRequest> {
+    observed_slot: u64,
+) -> Option<ObservedUndelegationRequest> {
     let request = UndelegationRequest::try_from_bytes_with_discriminator(data).ok()?;
-    (undelegation_request_pda_from_delegated_account(&request.delegated_account) == pubkey)
-        .then_some(*request)
+    (undelegation_request_pda_from_delegated_account(&request.delegated_account) == request_pda)
+        .then_some(ObservedUndelegationRequest {
+            request_pda,
+            delegated_account: request.delegated_account,
+            expires_at_slot: request.expires_at_slot,
+            observed_slot,
+        })
 }
 
 /// Parses a delegation record from account data bytes. Returns the parsed DelegationRecord

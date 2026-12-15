@@ -1,57 +1,46 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{pin::pin, sync::Arc, time::Duration};
 
-use ::metrics::metrics::{AccountFetchContext, AccountFetchEntrypoint};
-use chainlink::{AccountStatusOnEr, ObservedUndelegationRequest, ProdChainlink};
-use delegation_program_api::pda::undelegation_request_pda_from_delegated_account;
-use engine::Engine;
+use ::metrics::metrics::AccountFetchEntrypoint;
+use chainlink::{ObservedUndelegationRequest, ProdChainlink, errors::ChainlinkError};
+use engine::{Engine, EngineError};
+use futures_util::{StreamExt, stream};
 use nucleus::shutdown::{ShutdownHandle, ShutdownReason};
 use program::instruction_utils::InstructionUtils;
+use solana_account::AccountMode;
 use solana_transaction_error::TransactionError;
-use tokio::{
-    sync::broadcast,
-    task::{JoinError, JoinSet},
-    time::MissedTickBehavior,
-};
+use thiserror::Error;
+use tokio::{sync::broadcast, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 const UNDELEGATION_REQUEST_MAX_ATTEMPTS: usize = 3;
 const UNDELEGATION_REQUEST_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
 
-pub type ChainlinkImpl = ProdChainlink;
-
-#[derive(Debug)]
-enum ObservedUndelegationRequestError {
-    Transient(&'static str),
-    Schedule(TransactionError),
-}
-
-impl ObservedUndelegationRequestError {
-    fn retryable(&self) -> bool {
-        matches!(self, Self::Transient(_) | Self::Schedule(_))
-    }
-}
-
-impl fmt::Display for ObservedUndelegationRequestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Transient(reason) => write!(f, "{reason}"),
-            Self::Schedule(err) => {
-                write!(f, "failed to schedule request: {err}")
-            }
-        }
-    }
+#[derive(Debug, Error)]
+enum RequestError {
+    #[error("failed to verify requested undelegation account: {0}")]
+    Verify(#[source] ChainlinkError),
+    #[error("failed to materialize requested undelegation account: {0}")]
+    Materialize(#[source] ChainlinkError),
+    #[error("failed to verify materialized undelegation account: {0}")]
+    VerifyMaterialized(#[source] ChainlinkError),
+    #[error("failed to compose undelegation transaction: {0}")]
+    Compose(#[source] EngineError),
+    #[error("failed to submit undelegation transaction: {0}")]
+    Submit(#[source] EngineError),
+    #[error("failed to schedule request: {0}")]
+    Schedule(#[source] TransactionError),
 }
 
 pub struct UndelegationRequestService {
-    chainlink: Arc<ChainlinkImpl>,
+    chainlink: Arc<ProdChainlink>,
     engine: Engine,
     undelegation_request_poll_interval: Duration,
 }
 
 impl UndelegationRequestService {
     pub fn new(
-        chainlink: Arc<ChainlinkImpl>,
+        chainlink: Arc<ProdChainlink>,
         engine: Engine,
         undelegation_request_poll_interval: Duration,
     ) -> Self {
@@ -62,368 +51,187 @@ impl UndelegationRequestService {
         }
     }
 
-    async fn undelegation_request_processor(
-        mut requests: broadcast::Receiver<ObservedUndelegationRequest>,
-        cancellation_token: CancellationToken,
-        chainlink: Arc<ChainlinkImpl>,
-        engine: Engine,
-    ) {
+    pub async fn run(self, shutdown: ShutdownHandle) -> ShutdownReason {
+        let stop = shutdown.child();
+        let mut updates = self.chainlink.subscribe_undelegation_requests();
+        let poll_interval = self.undelegation_request_poll_interval;
+        let poll_state = if poll_interval.is_zero() {
+            debug!("DLP undelegation request polling is disabled by configuration");
+            None
+        } else {
+            let mut interval = tokio::time::interval(poll_interval);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            Some((interval, self.chainlink.clone()))
+        };
+        let mut polled = pin!(
+            stream::unfold(poll_state, |state| async {
+                let (mut interval, chainlink) = state?;
+                interval.tick().await;
+                let requests = chainlink
+                    .fetch_undelegation_requests()
+                    .await
+                    .inspect_err(|err| {
+                        error!(error = ?err, "Failed to scan DLP undelegation requests");
+                    })
+                    .unwrap_or_default();
+                Some((stream::iter(requests), Some((interval, chainlink))))
+            })
+            .flatten()
+            .fuse()
+        );
+
+        // One scheduler owns check-through-submit for both request sources.
         loop {
             let request = tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => {
-                    info!("Shutting down undelegation request processor");
-                    return;
-                }
-                request = requests.recv() => {
-                    match request {
-                        Ok(request) => request,
-                        Err(broadcast::error::RecvError::Closed) => {
-                            info!("Undelegation request subscription closed");
-                            return;
-                        }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            error!(
-                                skipped_count = skipped,
-                                skip_reason = "broadcast_receiver_lagged",
-                                "Lagged behind undelegation request updates"
-                            );
-                            continue;
-                        }
+                _ = stop.cancelled() => return ShutdownReason::Signalled,
+                Some(request) = polled.next() => request,
+                updated = updates.recv() => match updated {
+                    Ok(request) => request,
+                    Err(broadcast::error::RecvError::Lagged(skipped_count)) => {
+                        error!(
+                            skipped_count,
+                            skip_reason = "broadcast_receiver_lagged",
+                            "Lagged behind undelegation request updates"
+                        );
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        error!("Undelegation request subscription closed");
+                        return ShutdownReason::Unexpected;
                     }
                 }
             };
-
-            Self::process_observed_undelegation_request_with_retries(
-                request,
-                &chainlink,
-                &engine,
-                &cancellation_token,
-            )
-            .await;
+            if stop.is_cancelled() {
+                return ShutdownReason::Signalled;
+            }
+            self.process_with_retries(&request, &stop).await;
         }
     }
 
-    async fn undelegation_request_poll_processor(
-        poll_interval: Duration,
-        cancellation_token: CancellationToken,
-        chainlink: Arc<ChainlinkImpl>,
-        engine: Engine,
+    async fn process_with_retries(
+        &self,
+        request: &ObservedUndelegationRequest,
+        stop: &CancellationToken,
     ) {
-        if poll_interval.is_zero() {
-            debug!("DLP undelegation request polling is disabled by configuration");
-            return;
-        }
-
-        let mut interval = tokio::time::interval(poll_interval);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => {
-                    info!("Shutting down undelegation request poll processor");
-                    return;
-                }
-                _ = interval.tick() => {}
-            }
-
-            let requests = match chainlink.fetch_undelegation_requests().await {
-                Ok(requests) => requests,
-                Err(err) => {
-                    error!(
-                        error = ?err,
-                        "Failed to scan DLP undelegation requests"
-                    );
-                    continue;
-                }
+        let mut delay = UNDELEGATION_REQUEST_RETRY_BASE_DELAY;
+        for attempt in 1..=UNDELEGATION_REQUEST_MAX_ATTEMPTS {
+            let Err(err) = self.process(request).await else {
+                return;
             };
-            for request in requests {
-                Self::process_observed_undelegation_request_with_retries(
-                    request,
-                    &chainlink,
-                    &engine,
-                    &cancellation_token,
-                )
-                .await;
-            }
-        }
-    }
-
-    async fn process_observed_undelegation_request_with_retries(
-        request: ObservedUndelegationRequest,
-        chainlink: &ChainlinkImpl,
-        engine: &Engine,
-        cancellation_token: &CancellationToken,
-    ) {
-        let mut attempt = 1;
-        loop {
-            let result =
-                Self::process_observed_undelegation_request(request.clone(), chainlink, engine)
-                    .await;
-            match result {
-                Ok(()) => return,
-                Err(err) if err.retryable() && attempt < UNDELEGATION_REQUEST_MAX_ATTEMPTS => {
-                    let delay =
-                        UNDELEGATION_REQUEST_RETRY_BASE_DELAY * 2_u32.pow((attempt - 1) as u32);
-                    warn!(
-                        request_pda = %request.request_pda,
-                        delegated_account = %request.delegated_account,
-                        attempt,
-                        max_attempts = UNDELEGATION_REQUEST_MAX_ATTEMPTS,
-                        retry_delay_ms = delay.as_millis(),
-                        error = %err,
-                        "Retrying observed undelegation request after transient failure"
-                    );
-                    tokio::select! {
-                        biased;
-                        _ = cancellation_token.cancelled() => {
-                            info!(
-                                request_pda = %request.request_pda,
-                                delegated_account = %request.delegated_account,
-                                "Stopping undelegation request retry because processor is shutting down"
-                            );
-                            return;
-                        }
-                        _ = tokio::time::sleep(delay) => {}
-                    }
-                    attempt += 1;
-                }
-                Err(err) => {
-                    error!(
-                        request_pda = %request.request_pda,
-                        delegated_account = %request.delegated_account,
-                        attempt,
-                        max_attempts = UNDELEGATION_REQUEST_MAX_ATTEMPTS,
-                        error = %err,
-                        "Failed to process observed undelegation request"
-                    );
-                    return;
-                }
-            }
-        }
-    }
-
-    async fn process_observed_undelegation_request(
-        request: ObservedUndelegationRequest,
-        chainlink: &ChainlinkImpl,
-        engine: &Engine,
-    ) -> Result<(), ObservedUndelegationRequestError> {
-        let expected_request_pda =
-            undelegation_request_pda_from_delegated_account(&request.delegated_account);
-        if expected_request_pda != request.request_pda {
-            error!(
-                request_pda = %request.request_pda,
-                expected_request_pda = %expected_request_pda,
-                delegated_account = %request.delegated_account,
-                "Skipping undelegation request with invalid PDA"
-            );
-            return Ok(());
-        }
-
-        let mut delegation_status = match chainlink
-            .account_delegation_statuses(
-                &[request.delegated_account],
-                AccountFetchContext::rpc_get_account(),
-            )
-            .await
-        {
-            Ok(value) => value.into_iter().next().unwrap_or_default(),
-            Err(err) => {
+            if attempt == UNDELEGATION_REQUEST_MAX_ATTEMPTS {
                 error!(
                     request_pda = %request.request_pda,
                     delegated_account = %request.delegated_account,
-                    error = ?err,
-                    "Failed to verify requested undelegation account"
+                    attempt,
+                    error = %err,
+                    "Failed to process observed undelegation request"
                 );
-                return Err(ObservedUndelegationRequestError::Transient(
-                    "failed to verify requested undelegation account",
-                ));
-            }
-        };
-
-        if delegation_status.delegated_on_base
-            && delegation_status.account_on_er == AccountStatusOnEr::Missing
-        {
-            if let Err(err) = chainlink
-                .ensure_accounts(
-                    &[request.delegated_account],
-                    AccountFetchEntrypoint::RpcGetAccount,
-                )
-                .await
-            {
-                error!(
-                    request_pda = %request.request_pda,
-                    delegated_account = %request.delegated_account,
-                    error = ?err,
-                    "Failed to materialize requested undelegation account"
-                );
-                return Err(ObservedUndelegationRequestError::Transient(
-                    "failed to materialize requested undelegation account",
-                ));
-            }
-
-            error!(
-                request_pda = %request.request_pda,
-                delegated_account = %request.delegated_account,
-                delegated_on_base = delegation_status.delegated_on_base,
-                account_on_er = delegation_status.account_on_er.as_str(),
-                alert = "materialized_missing_er_account_for_undelegation_request",
-                "Materialized delegated account for undelegation request because it was delegated on base but missing on ER"
-            );
-
-            delegation_status = match chainlink
-                .account_delegation_statuses(
-                    &[request.delegated_account],
-                    AccountFetchContext::rpc_get_account(),
-                )
-                .await
-            {
-                Ok(value) => value.into_iter().next().unwrap_or_default(),
-                Err(err) => {
-                    error!(
-                        request_pda = %request.request_pda,
-                        delegated_account = %request.delegated_account,
-                        error = ?err,
-                        "Failed to verify materialized undelegation account"
-                    );
-                    return Err(ObservedUndelegationRequestError::Transient(
-                        "failed to verify materialized undelegation account",
-                    ));
-                }
-            };
-        }
-
-        let expired = request.observed_slot >= request.expires_at_slot;
-        if let Some(skip_reason) = delegation_status.not_ready_reason() {
-            // Do not warn on every scan of the same expired, unready request.
-            if expired
-                && delegation_status.delegated_on_base
-                && delegation_status.account_on_er == AccountStatusOnEr::NotDelegated
-            {
-                return Ok(());
+                return;
             }
             warn!(
                 request_pda = %request.request_pda,
                 delegated_account = %request.delegated_account,
-                delegated_on_base = delegation_status.delegated_on_base,
-                account_on_er = delegation_status.account_on_er.as_str(),
+                attempt,
+                max_attempts = UNDELEGATION_REQUEST_MAX_ATTEMPTS,
+                retry_delay_ms = delay.as_millis(),
+                error = %err,
+                "Retrying observed undelegation request after transient failure"
+            );
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay *= 2;
+        }
+    }
+
+    async fn process(&self, request: &ObservedUndelegationRequest) -> Result<(), RequestError> {
+        let Some(mut status) = self
+            .chainlink
+            .undelegation_status(request)
+            .await
+            .map_err(RequestError::Verify)?
+        else {
+            return Ok(());
+        };
+        let account = request.delegated_account;
+        let materialize = status.delegated_on_base && status.mode_on_er.is_none();
+        if materialize {
+            self.chainlink
+                .ensure_accounts(&[account], AccountFetchEntrypoint::RpcGetAccount)
+                .await
+                .map_err(RequestError::Materialize)?;
+
+            let Some(verified) = self
+                .chainlink
+                .undelegation_status(request)
+                .await
+                .map_err(RequestError::VerifyMaterialized)?
+            else {
+                return Ok(());
+            };
+            status = verified;
+        }
+
+        let skip_reason = match (status.delegated_on_base, status.mode_on_er) {
+            (_, Some(AccountMode::Undelegating)) => return Ok(()),
+            (false, _) => Some("not_delegated_on_base"),
+            (true, Some(AccountMode::Delegated)) => None,
+            (true, None) => Some("delegated_on_base_missing_on_er"),
+            // Do not warn on every scan of the same expired, unready request.
+            (true, Some(_)) if status.expired => return Ok(()),
+            (true, Some(_)) => Some("delegated_on_base_not_delegated_on_er"),
+        };
+        if let Some(skip_reason) = skip_reason {
+            warn!(
+                request_pda = %request.request_pda,
+                delegated_account = %account,
+                delegated_on_base = status.delegated_on_base,
+                account_on_er = ?status.mode_on_er,
                 skip_reason,
                 "Skipping observed undelegation request because delegated account is not ready"
             );
             return Ok(());
         }
 
+        if materialize {
+            warn!(
+                request_pda = %request.request_pda,
+                delegated_account = %account,
+                expired = status.expired,
+                "Recovered missing ER delegation"
+            );
+        }
+
         // A ready request can still complete normally after expiry, preserving ER state.
-        if let Err(err) = chainlink.undelegation_requested(request.delegated_account).await {
+        if let Err(err) = self.chainlink.undelegation_requested(account).await {
             error!(
                 request_pda = %request.request_pda,
-                delegated_account = %request.delegated_account,
+                delegated_account = %account,
                 error = ?err,
                 "Failed to start undelegation tracking"
             );
         }
 
         let ix = InstructionUtils::validator_schedule_commit_and_undelegate_instruction(
-            &engine.authority(),
-            vec![request.delegated_account],
+            &self.engine.authority(),
+            vec![account],
         );
-        let submitted = engine
+        self.engine
             .transaction(&[ix])
-            .map_err(|_| {
-                ObservedUndelegationRequestError::Transient(
-                    "failed to compose undelegation transaction",
-                )
-            })?
+            .map_err(RequestError::Compose)?
             .execute()
             .await
-            .map_err(|_| {
-                ObservedUndelegationRequestError::Transient(
-                    "engine unavailable while scheduling undelegation",
-                )
-            })?;
-        if let Err(err) = submitted {
-            return Err(ObservedUndelegationRequestError::Schedule(err));
-        }
+            .map_err(RequestError::Submit)?
+            .map_err(RequestError::Schedule)?;
 
-        info!(
+        debug!(
             request_pda = %request.request_pda,
-            delegated_account = %request.delegated_account,
-            delegated_on_base = delegation_status.delegated_on_base,
-            account_on_er = delegation_status.account_on_er.as_str(),
-            expired,
-            "Processed observed undelegation request and scheduled undelegation"
+            delegated_account = %account,
+            expired = status.expired,
+            "Scheduled undelegation request"
         );
         Ok(())
     }
-
-    /// Runs and supervises the subscription and optional polling workers.
-    pub async fn run(self, shutdown: ShutdownHandle) -> ShutdownReason {
-        let result = self.run_workers(shutdown.child()).await;
-        match result {
-            Err(error) => ShutdownReason::Error(Box::new(error)),
-            Ok(()) if shutdown.requested() => ShutdownReason::Signalled,
-            Ok(()) => ShutdownReason::Unexpected,
-        }
-    }
-
-    async fn run_workers(
-        self,
-        cancellation_token: CancellationToken,
-    ) -> Result<(), UndelegationRequestServiceError> {
-        let mut workers = JoinSet::new();
-        let requests = self.chainlink.subscribe_undelegation_requests();
-        let token = cancellation_token.clone();
-        let chainlink = self.chainlink.clone();
-        let engine = self.engine.clone();
-        workers.spawn(async move {
-            Self::undelegation_request_processor(requests, token, chainlink, engine).await;
-            "subscription processor"
-        });
-
-        if self.undelegation_request_poll_interval.is_zero() {
-            debug!("Skipping DLP undelegation request poll processor");
-        } else {
-            let token = cancellation_token.clone();
-            let chainlink = self.chainlink;
-            let engine = self.engine;
-            let poll_interval = self.undelegation_request_poll_interval;
-            workers.spawn(async move {
-                Self::undelegation_request_poll_processor(poll_interval, token, chainlink, engine)
-                    .await;
-                "poll processor"
-            });
-        }
-
-        tokio::select! {
-            biased;
-            _ = cancellation_token.cancelled() => {}
-            result = workers.join_next() => {
-                let failure = match result {
-                    Some(Ok(worker)) => UndelegationRequestServiceError::WorkerStopped(worker),
-                    Some(Err(error)) => UndelegationRequestServiceError::WorkerJoin(error),
-                    None => UndelegationRequestServiceError::WorkerStopped("all undelegation workers"),
-                };
-                cancellation_token.cancel();
-                workers.shutdown().await;
-                return Err(failure);
-            }
-        }
-
-        while let Some(result) = workers.join_next().await {
-            if let Err(error) = result {
-                workers.shutdown().await;
-                return Err(error.into());
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum UndelegationRequestServiceError {
-    #[error("Undelegation request worker '{0}' stopped unexpectedly")]
-    WorkerStopped(&'static str),
-    #[error("Undelegation request worker failed: {0}")]
-    WorkerJoin(#[from] JoinError),
 }

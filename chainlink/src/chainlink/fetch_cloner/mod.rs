@@ -19,8 +19,14 @@ use ::metrics::metrics::{
 use aml::RiskService;
 use config::config::{AllowedProgram, AmlCheckStrategy};
 use delegation_program_api::{
-    pda::delegation_record_pda_from_delegated_account,
-    state::{DelegationRecord, UndelegationRequest, discriminator::AccountDiscriminator},
+    pda::{
+        delegation_metadata_pda_from_delegated_account,
+        delegation_record_pda_from_delegated_account,
+    },
+    state::{
+        DelegationMetadata, DelegationRecord, UndelegationRequest, UndelegationRequester,
+        discriminator::AccountDiscriminator,
+    },
 };
 use engine::{AccountAccessor, Engine};
 use keeper::error::KeeperError;
@@ -70,7 +76,7 @@ use self::{
 use super::errors::{ChainlinkError, ChainlinkResult};
 use crate::{
     chainlink::{
-        ObservedUndelegationRequest,
+        ObservedUndelegationRequest, UndelegationStatus,
         account_still_undelegating_on_chain::account_still_undelegating_on_chain,
     },
     cloner::{
@@ -545,16 +551,66 @@ where
         self.processed_updates_count.load(Ordering::Acquire)
     }
 
-    #[instrument(skip(self, pubkeys))]
-    pub async fn fetch_remote_accounts(
+    #[instrument(skip(self))]
+    pub(super) async fn undelegation_status(
         &self,
-        pubkeys: &[Pubkey],
-        fetch_context: AccountFetchContext,
-    ) -> ChainlinkResult<Vec<RemoteAccount>> {
-        Ok(self
+        request: &ObservedUndelegationRequest,
+    ) -> ChainlinkResult<Option<UndelegationStatus>> {
+        let account = &request.delegated_account;
+        let metadata = delegation_metadata_pda_from_delegated_account(account);
+        // A delayed observation or an orphaned request PDA does not authorize a
+        // later delegation. Verify the request and its metadata in one base snapshot.
+        let accounts = self
             .remote_account_provider
-            .try_get_multi(pubkeys, None, fetch_context, None)
-            .await?)
+            .fetch_multi_rpc_only(
+                &[*account, request.request_pda, metadata],
+                request.observed_slot,
+                AccountFetchContext::rpc_get_account(),
+            )
+            .await?;
+        let [delegated, pending, metadata] = accounts.as_slice() else {
+            return Err(ChainlinkError::UnexpectedAccountCount(format!(
+                "expected 3 accounts for undelegation request {}, got {}",
+                request.request_pda,
+                accounts.len()
+            )));
+        };
+        let pending = pending
+            .fresh_account()
+            .filter(|account| account.owner() == &delegation_program_api::id())
+            .and_then(|account| {
+                delegation::parse_undelegation_request(
+                    request.request_pda,
+                    account.data(),
+                    account.slot(),
+                )
+            });
+        let Some(pending) = pending else {
+            return Ok(None);
+        };
+        if pending.delegated_account != request.delegated_account
+            || pending.expires_at_slot != request.expires_at_slot
+        {
+            return Ok(None);
+        }
+
+        let delegated_on_base = delegated.is_owned_by_delegation_program();
+        let requester = metadata
+            .fresh_account()
+            .filter(|account| account.owner() == &delegation_program_api::id())
+            .and_then(|account| {
+                DelegationMetadata::try_from_bytes_with_discriminator(account.data()).ok()
+            })
+            .map(|metadata| metadata.undelegation_requester);
+        if delegated_on_base && requester != Some(UndelegationRequester::OwnerProgram) {
+            return Ok(None);
+        }
+
+        Ok(Some(UndelegationStatus {
+            delegated_on_base,
+            mode_on_er: self.account_mode(account),
+            expired: pending.observed_slot >= pending.expires_at_slot,
+        }))
     }
 
     pub async fn fetch_undelegation_requests(
@@ -582,7 +638,8 @@ where
 
         let mut requests = Vec::with_capacity(accounts.len());
         for (request_pda, account) in accounts {
-            let Ok(request) = UndelegationRequest::try_from_bytes_with_discriminator(&account.data)
+            let Some(request) =
+                delegation::parse_undelegation_request(request_pda, &account.data, observed_slot)
             else {
                 warn!(
                     request_pda = %request_pda,
@@ -591,12 +648,7 @@ where
                 );
                 continue;
             };
-            requests.push(ObservedUndelegationRequest {
-                request_pda,
-                delegated_account: request.delegated_account,
-                expires_at_slot: request.expires_at_slot,
-                observed_slot,
-            });
+            requests.push(request);
         }
 
         Ok(requests)
@@ -1277,7 +1329,8 @@ where
         let is_internal_dlp_update =
             is_dlp_owned_update && is_internal_dlp_account_data(account.data());
         let is_undelegation_request = is_dlp_owned_update
-            && delegation::parse_undelegation_request(pubkey, account.data()).is_some();
+            && delegation::parse_undelegation_request(pubkey, account.data(), update_slot)
+                .is_some();
         // Poll results recover the watched account, not program or sibling ATA
         // discovery. Those writes have their own subscription lifecycles.
         if watch.is_some() && is_undelegation_request {
@@ -2165,9 +2218,10 @@ where
             .and_then(RemoteAccount::into_fresh_account);
         if let Some(account) = account
             && account.owner() == &delegation_program_api::id()
-            && let Some(request) = delegation::parse_undelegation_request(pubkey, account.data())
+            && let Some(request) =
+                delegation::parse_undelegation_request(pubkey, account.data(), account.slot())
         {
-            self.publish_undelegation_request(pubkey, request, account.slot());
+            self.publish_undelegation_request(request);
             return Some(ResolvedSubscriptionAccount::plain(AccountBuilder::from(
                 account,
             )));
@@ -2180,20 +2234,9 @@ where
         None
     }
 
-    fn publish_undelegation_request(
-        &self,
-        request_pda: Pubkey,
-        request: UndelegationRequest,
-        observed_slot: u64,
-    ) {
-        let observed = ObservedUndelegationRequest {
-            request_pda,
-            delegated_account: request.delegated_account,
-            expires_at_slot: request.expires_at_slot,
-            observed_slot,
-        };
+    fn publish_undelegation_request(&self, request: ObservedUndelegationRequest) {
         if let Err(broadcast::error::SendError(observed)) =
-            self.undelegation_request_sender.send(observed)
+            self.undelegation_request_sender.send(request)
         {
             warn!(
                 request_pda = %observed.request_pda,
@@ -2311,13 +2354,14 @@ where
             );
         }
         let Some(record) = companion_account else {
+            let image = account.read();
             if let Some(request) =
-                delegation::parse_undelegation_request(pubkey, account.read().data())
+                delegation::parse_undelegation_request(pubkey, image.data(), image.slot())
             {
-                self.publish_undelegation_request(pubkey, request, account.read().slot());
+                self.publish_undelegation_request(request);
                 return Some(ResolvedSubscriptionAccount::plain(account));
             }
-            if is_internal_dlp_account_data(account.read().data()) {
+            if is_internal_dlp_account_data(image.data()) {
                 return Some(ResolvedSubscriptionAccount::plain(account));
             }
             return None;
