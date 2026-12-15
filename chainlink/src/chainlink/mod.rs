@@ -54,66 +54,18 @@ pub struct ObservedUndelegationRequest {
     pub observed_slot: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AccountStatusOnEr {
-    /// The account is missing from the ER bank, so its ER delegation state is unknown.
-    #[default]
-    Missing,
-    /// The account is present on ER and represented as delegated.
-    Delegated,
-    /// The account is present on ER and is not represented as delegated.
-    NotDelegated,
-}
-
-impl AccountStatusOnEr {
-    pub fn is_delegated(&self) -> bool {
-        matches!(self, Self::Delegated)
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Missing => "missing",
-            Self::Delegated => "delegated",
-            Self::NotDelegated => "not_delegated",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AccountDelegationStatus {
+pub struct UndelegationStatus {
     pub delegated_on_base: bool,
-    pub account_on_er: AccountStatusOnEr,
+    /// No local image is distinct from an image caching base-chain absence.
+    pub mode_on_er: Option<AccountMode>,
+    /// Expiration on the snapshot that verified the request.
+    pub expired: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccountDelegationSession {
     pub locally_protected: bool,
     pub remote_slot: u64,
-}
-
-impl AccountDelegationStatus {
-    #[deprecated(
-        note = "use AccountDelegationStatus directly; this bool treats missing-on-ER as not delegated"
-    )]
-    pub fn delegated_on_base_and_er(&self) -> bool {
-        self.delegated_on_base && self.account_on_er.is_delegated()
-    }
-
-    pub fn not_ready_reason(&self) -> Option<&'static str> {
-        #[allow(deprecated)]
-        let delegated_on_base_and_er = self.delegated_on_base_and_er();
-        if delegated_on_base_and_er {
-            None
-        } else if !self.delegated_on_base {
-            Some("not_delegated_on_base")
-        } else {
-            Some(match self.account_on_er {
-                AccountStatusOnEr::Missing => "delegated_on_base_missing_on_er",
-                AccountStatusOnEr::Delegated => "delegated_on_base_and_er_mismatch",
-                AccountStatusOnEr::NotDelegated => "delegated_on_base_not_delegated_on_er",
-            })
-        }
-    }
 }
 
 // -----------------
@@ -585,68 +537,15 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> InnerChainlink<T, U> {
         Ok(Some((ata_pubkey, session)))
     }
 
-    #[instrument(skip(self, pubkeys, fetch_context))]
-    #[deprecated(
-        note = "use AccountDelegationStatus directly; this bool treats missing-on-ER as not delegated"
-    )]
-    pub async fn accounts_delegated_on_base_and_er(
+    /// Returns no status if the observation no longer matches a live owner request.
+    pub async fn undelegation_status(
         &self,
-        pubkeys: &[Pubkey],
-        fetch_context: impl Into<AccountFetchContext>,
-    ) -> ChainlinkResult<Vec<bool>> {
-        Ok(self
-            .account_delegation_statuses(pubkeys, fetch_context)
-            .await?
-            .into_iter()
-            .map(|status| {
-                #[allow(deprecated)]
-                let delegated_on_base_and_er = status.delegated_on_base_and_er();
-                delegated_on_base_and_er
-            })
-            .collect())
-    }
-
-    #[instrument(skip(self, pubkeys, fetch_context))]
-    pub async fn account_delegation_statuses(
-        &self,
-        pubkeys: &[Pubkey],
-        fetch_context: impl Into<AccountFetchContext>,
-    ) -> ChainlinkResult<Vec<AccountDelegationStatus>> {
-        let fetch_context = fetch_context.into();
+        request: &ObservedUndelegationRequest,
+    ) -> ChainlinkResult<Option<UndelegationStatus>> {
         let Some(fetch_cloner) = self.fetch_cloner() else {
-            return Ok(vec![AccountDelegationStatus::default(); pubkeys.len()]);
+            return Ok(None);
         };
-        let remote_accounts = fetch_cloner.fetch_remote_accounts(pubkeys, fetch_context).await?;
-        if remote_accounts.len() != pubkeys.len() {
-            return Err(ChainlinkError::UnexpectedAccountCount(format!(
-                "expected {} remote accounts, got {}",
-                pubkeys.len(),
-                remote_accounts.len()
-            )));
-        }
-
-        let accessor = self.engine.accounts();
-        let loader = accessor.loader();
-        Ok(pubkeys
-            .iter()
-            .zip(remote_accounts)
-            .map(|(pubkey, remote_account)| {
-                let delegated_on_base = remote_account.is_owned_by_delegation_program();
-                let account_on_er = match loader
-                    .read(pubkey, |account| {
-                        account.is(AccountMode::Delegated)
-                            || account.owner().eq(&delegation_program_api::id())
-                    })
-                    .ok()
-                    .flatten()
-                {
-                    None => AccountStatusOnEr::Missing,
-                    Some(true) => AccountStatusOnEr::Delegated,
-                    Some(false) => AccountStatusOnEr::NotDelegated,
-                };
-                AccountDelegationStatus { delegated_on_base, account_on_er }
-            })
-            .collect())
+        fetch_cloner.undelegation_status(request).await
     }
 
     /// This is called via the committor service when an account is about to be undelegated
