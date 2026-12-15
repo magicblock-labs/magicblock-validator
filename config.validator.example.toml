@@ -129,7 +129,7 @@ bind-address = "127.0.0.1:10000"
 
 [aperture]
 # Network address to bind the main JSON RPC service to.
-# Websocket bind address is derived by incrementing the port
+# WebSocket uses this port plus one. With port 0, each listener gets its own ephemeral port.
 # Default: "127.0.0.1:8899"
 # CLI: -l, --listen <ADDR>
 # Env: MBV_APERTURE__LISTEN

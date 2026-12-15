@@ -13,14 +13,23 @@ the performance sampler and optional Yellowstone listener.
 ## Listeners
 
 Use the [leader configuration](../config.validator.example.toml) for listener
-addresses. The WebSocket listener uses the port immediately after HTTP.
+addresses. For a nonzero HTTP port, the WebSocket listener uses that port plus
+one. If the configured HTTP port is `0`, the OS assigns each listener a separate
+ephemeral port.
 
 Set `aperture.yellowstone-listen = "127.0.0.1:10001"` to serve live accounts,
 transactions, finalized slots, and block metadata over Yellowstone gRPC. Put
 TLS and authentication at the proxy, forwarding to the configured bind address.
 Remove `aperture.geyser-plugins` from existing configurations, even when empty;
-the validator no longer recognizes it. Slow consumers are disconnected, and
-subscribing again starts at the live tip without replay.
+the validator no longer recognizes it.
+
+Each named account filter needs at least one account or owner public key.
+`datasize` and `memcmp` narrow the match but cannot be used on their own.
+
+If a subscriber falls behind, the server stops queuing updates and reports an
+error when the client can read again. A stalled response holds its subscription
+slot until it ends or the client disconnects. Reconnecting starts at the live
+tip without replay.
 
 ## What responses mean
 
