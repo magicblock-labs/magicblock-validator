@@ -1,5 +1,6 @@
 use std::{future::Future, ops::ControlFlow, time::Duration};
 
+use metrics::metrics::settlement::SendRetry;
 use solana_rpc_client_api::{
     client_error::ErrorKind, custom_error::JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY, request::RpcError,
 };
@@ -14,6 +15,9 @@ pub trait SendErrorMapper<E> {
     type ExecutionError;
     fn map(&self, error: E) -> Self::ExecutionError;
     fn decide_flow(&self, mapped_error: &Self::ExecutionError) -> ControlFlow<(), Duration>;
+
+    /// Called after backoff, immediately before another send is attempted.
+    fn on_retry(&self, _error: &Self::ExecutionError) {}
 }
 
 /// Sends a Solana transaction repeatedly until it succeeds, a stop condition is met,
@@ -66,7 +70,8 @@ where
             return Err(mapped_error);
         }
 
-        sleep(sleep_duration).await
+        sleep(sleep_duration).await;
+        send_error_mapper.on_retry(&mapped_error);
     }
 }
 
@@ -221,35 +226,34 @@ pub fn decide_rpc_error_flow(error: &MagicBlockRpcClientError) -> ControlFlow<()
 pub fn decide_rpc_native_flow(
     err: &solana_rpc_client_api::client_error::Error,
 ) -> ControlFlow<(), Duration> {
-    match &*err.kind {
-        // Retry IO errors
-        ErrorKind::Io(_) => ControlFlow::Continue(Duration::from_millis(500)),
-        ErrorKind::Reqwest(err) => {
-            trace!(error = ?err, "HTTP error during sending transaction");
-            decide_reqwest_flow(err.status().map(|status| status.as_u16()))
-        }
-        // Node behind on slots reports itself unhealthy - transient
-        ErrorKind::RpcError(RpcError::RpcResponseError {
-            code: JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY,
-            ..
-        }) => ControlFlow::Continue(Duration::from_millis(500)),
-        _ => {
-            // Can't handle - propagate
-            ControlFlow::Break(())
-        }
+    if let ErrorKind::Reqwest(error) = &*err.kind {
+        trace!(?error, "HTTP error during sending transaction");
+    }
+    match native_send_retry(err) {
+        Some(SendRetry::ServerError) => ControlFlow::Continue(Duration::from_millis(100)),
+        Some(_) => ControlFlow::Continue(Duration::from_millis(500)),
+        None => ControlFlow::Break(()),
     }
 }
 
-/// A reqwest error with no status is a transport failure (connect, timeout,
-/// reset); 5xx and 429 are transient server conditions. All are retriable.
-fn decide_reqwest_flow(status: Option<u16>) -> ControlFlow<(), Duration> {
+pub fn native_send_retry(err: &solana_rpc_client_api::client_error::Error) -> Option<SendRetry> {
+    match &*err.kind {
+        ErrorKind::Io(_) => Some(SendRetry::Transport),
+        ErrorKind::Reqwest(err) => reqwest_retry(err.status().map(|status| status.as_u16())),
+        ErrorKind::RpcError(RpcError::RpcResponseError {
+            code: JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY,
+            ..
+        }) => Some(SendRetry::UnhealthyRpc),
+        _ => None,
+    }
+}
+
+fn reqwest_retry(status: Option<u16>) -> Option<SendRetry> {
     match status {
-        None => ControlFlow::Continue(Duration::from_millis(500)),
-        Some(status) if (500..600).contains(&status) => {
-            ControlFlow::Continue(Duration::from_millis(100))
-        }
-        Some(429) => ControlFlow::Continue(Duration::from_millis(500)),
-        Some(_) => ControlFlow::Break(()),
+        None => Some(SendRetry::Transport),
+        Some(500..=599) => Some(SendRetry::ServerError),
+        Some(429) => Some(SendRetry::RateLimited),
+        Some(_) => None,
     }
 }
 
@@ -259,17 +263,17 @@ mod tests {
 
     #[test]
     fn test_reqwest_transport_and_transient_statuses_retried() {
-        assert!(decide_reqwest_flow(None).is_continue());
-        assert!(decide_reqwest_flow(Some(500)).is_continue());
-        assert!(decide_reqwest_flow(Some(503)).is_continue());
-        assert!(decide_reqwest_flow(Some(429)).is_continue());
+        assert!(reqwest_retry(None).is_some());
+        assert!(reqwest_retry(Some(500)).is_some());
+        assert!(reqwest_retry(Some(503)).is_some());
+        assert!(reqwest_retry(Some(429)).is_some());
     }
 
     #[test]
     fn test_reqwest_client_errors_not_retried() {
-        assert!(decide_reqwest_flow(Some(400)).is_break());
-        assert!(decide_reqwest_flow(Some(403)).is_break());
-        assert!(decide_reqwest_flow(Some(404)).is_break());
+        assert!(reqwest_retry(Some(400)).is_none());
+        assert!(reqwest_retry(Some(403)).is_none());
+        assert!(reqwest_retry(Some(404)).is_none());
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub use types::{
     SubscriptionRegistrationOutcome, SubscriptionReleaseOutcome,
 };
 
+pub mod settlement;
 mod types;
 
 // -----------------
@@ -607,6 +608,7 @@ pub(crate) fn register() {
         register!(CHAINLINK_COMPANION_FETCH_ATTEMPTS);
         register!(CHAINLINK_COMPANION_FETCH_DURATION_SECONDS);
         register!(COMMITTOR_INTENTS_COUNT);
+        settlement::register();
         register!(COMMITTOR_INTENTS_BACKLOG_COUNT);
         register!(COMMITTOR_FAILED_INTENTS_COUNT);
         register!(COMMITTOR_EXECUTORS_BUSY_COUNT);

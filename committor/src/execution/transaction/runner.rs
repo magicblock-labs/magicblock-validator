@@ -1,6 +1,7 @@
 use std::{mem, time::Duration};
 
 use mbv_core::traits::ActionError;
+use metrics::metrics::settlement::Repair;
 use program::outbox::PendingTransaction;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::SerializableTransaction;
@@ -98,6 +99,7 @@ impl<'a> TransactionExecutor<'a> {
                         && self.has_tasks_after_commit()
                         && err.is_recoverable_by_splitting() =>
                 {
+                    self.record_repair(Repair::Split, &err, None);
                     let (current, follow_up) = split_for_follow_up(
                         &self.ctx.signer().pubkey(),
                         mem::take(&mut self.current),
@@ -184,7 +186,11 @@ impl<'a> TransactionExecutor<'a> {
         let ctx = self.ctx;
         let confirmed_commit = self.report.progress.confirmed_commit;
         let has_follow_up = self.follow_up.is_some();
-        let mut reconciled_outbox = false;
+        // Recovery may already have proved the outbox signature cannot land.
+        let mut reconciled_outbox = matches!(
+            self.report.progress.transaction,
+            TransactionProgress::Rejected(_)
+        );
         loop {
             if self.pending_transaction.is_none() && !reconciled_outbox {
                 reconciled_outbox = true;

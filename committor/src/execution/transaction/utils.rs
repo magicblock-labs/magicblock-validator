@@ -4,6 +4,7 @@ use mbv_core::{
     intent::BaseActionCallback,
     traits::{ActionError, ActionResult, ActionsCallbackScheduler},
 };
+use metrics::metrics::settlement::{self, Resolution};
 use program::outbox::PendingTransaction;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
@@ -116,9 +117,13 @@ pub(in crate::execution) async fn check_pending_signature(
         Some(Some(status)) if !status.satisfies_commitment(client.commitment()) => {
             Ok(PendingSignatureStatus::Pending)
         }
-        Some(Some(TransactionStatus { err: None, .. })) => Ok(PendingSignatureStatus::Succeeded),
+        Some(Some(TransactionStatus { err: None, .. })) => {
+            settlement::resolution(Resolution::Confirmed);
+            Ok(PendingSignatureStatus::Succeeded)
+        }
         Some(Some(TransactionStatus { err: Some(err), .. })) => {
-            info!(pending_signature = ?pending.signature, error = ?err, "Transaction corresponding to pending signature failed");
+            settlement::resolution(Resolution::Failed);
+            info!(pending_signature = %pending.signature, error = ?err, "Pending settlement transaction failed on chain");
             Ok(PendingSignatureStatus::Rejected)
         }
         // Not found on-chain (but present in the response): could be
@@ -127,7 +132,8 @@ pub(in crate::execution) async fn check_pending_signature(
             if blockhash_still_valid {
                 Ok(PendingSignatureStatus::Pending)
             } else {
-                info!(pending_signature = ?pending.signature, "Pending transaction's blockhash expired without landing");
+                settlement::resolution(Resolution::Expired);
+                info!(pending_signature = %pending.signature, "Pending settlement transaction expired without landing");
                 Ok(PendingSignatureStatus::Rejected)
             }
         }
@@ -163,7 +169,10 @@ pub(in crate::execution) async fn resolve_pending_signature(
 
     let mut consecutive_anomalies = 0u8;
     loop {
-        match check_pending_signature(client, pending).await? {
+        let status = check_pending_signature(client, pending)
+            .await
+            .inspect_err(|_| settlement::resolution(Resolution::RpcError))?;
+        match status {
             PendingSignatureStatus::Succeeded => return Ok(true),
             PendingSignatureStatus::Rejected => return Ok(false),
             PendingSignatureStatus::Pending => {
@@ -175,6 +184,7 @@ pub(in crate::execution) async fn resolve_pending_signature(
         }
 
         if consecutive_anomalies >= MAX_CONSECUTIVE_ANOMALIES {
+            settlement::resolution(Resolution::RpcError);
             break Err(IntentExecutorError::PendingSignatureResolutionError(
                 pending.signature,
             ));
@@ -248,24 +258,18 @@ pub(in crate::execution) fn split_for_follow_up(
 pub(in crate::execution) fn handle_undelegation_error(
     authority: &Pubkey,
     strategy: &mut TransactionStrategy,
+    position: usize,
 ) -> Vec<BaseActionCallback> {
-    let position = strategy.tasks.iter().position(|el| matches!(el, Task::Undelegate(_)));
-
-    if let Some(position) = position {
-        // Remove everything after undelegation including post undelegation actions
-        let callbacks = strategy
-            .tasks
-            .drain(position..)
-            .filter_map(|task| match task {
-                Task::BaseAction(mut action) => action.extract_callback(),
-                _ => None,
-            })
-            .collect();
-        strategy.refresh_lookup_table_keys(authority);
-        callbacks
-    } else {
-        Vec::new()
-    }
+    let callbacks = strategy
+        .tasks
+        .drain(position..)
+        .filter_map(|task| match task {
+            Task::BaseAction(mut action) => action.extract_callback(),
+            _ => None,
+        })
+        .collect();
+    strategy.refresh_lookup_table_keys(authority);
+    callbacks
 }
 
 pub(in crate::execution) fn handle_actions_result<A>(

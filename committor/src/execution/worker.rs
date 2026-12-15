@@ -10,7 +10,7 @@ use std::{
 #[cfg(test)]
 use tokio::sync::broadcast;
 
-use metrics::metrics;
+use ::metrics::metrics::{self, settlement};
 use parking_lot::Mutex;
 use program::outbox_intent_bundles::OutboxIntentBundle;
 use tokio::{
@@ -391,6 +391,7 @@ impl IntentExecutor {
             };
 
             if let Err(err) = &result.inner {
+                settlement::intent_retry();
                 warn!(intent_id = intent.intent_id, attempt, error = ?err, "Transient intent failure, retrying");
             }
 
