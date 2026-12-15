@@ -2,6 +2,7 @@ use solana_account::{Account, AccountBuilder, AccountMode, ReadableAccount};
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::system_program;
+use solana_system_interface::instruction::{create_account, transfer};
 
 use super::*;
 
@@ -12,7 +13,12 @@ use crate::{
     remote_account_provider::{
         RemoteAccountUpdateSource, chain_pubsub_client::mock::ChainPubsubClientMock,
     },
-    testing::{context::TestContext, rpc_client_mock::ChainRpcClientMock},
+    testing::{
+        context::TestContext,
+        deleg::add_delegation_record_for,
+        eatas::{create_ata_account, create_eata_account, derive_ata, derive_eata},
+        rpc_client_mock::ChainRpcClientMock,
+    },
 };
 
 fn request(account: AccountBuilder) -> AccountCloneRequest {
@@ -82,11 +88,11 @@ fn clone_request_classification() {
     );
 }
 
-/// Proves absent writable dependencies remain available for ER-only creation,
-/// while missing read-only and stale local writable dependencies are fetched.
+/// Proves absent dependencies and same-slot writable mirrors are fetched,
+/// without refreshing an already active delegation.
 #[test]
 fn post_delegation_dependency_fetch_policy() {
-    assert!(!TestFetchCloner::action_dependency_needs_fetch(
+    assert!(TestFetchCloner::action_dependency_needs_fetch(
         None, 10, true,
     ));
     assert!(TestFetchCloner::action_dependency_needs_fetch(
@@ -97,8 +103,18 @@ fn post_delegation_dependency_fetch_policy() {
         10,
         true,
     ));
-    assert!(!TestFetchCloner::action_dependency_needs_fetch(
+    assert!(TestFetchCloner::action_dependency_needs_fetch(
         Some((10, AccountMode::Mirrored)),
+        10,
+        true,
+    ));
+    assert!(TestFetchCloner::action_dependency_needs_fetch(
+        Some((10, AccountMode::Missing)),
+        10,
+        true,
+    ));
+    assert!(!TestFetchCloner::action_dependency_needs_fetch(
+        Some((11, AccountMode::Mirrored)),
         10,
         true,
     ));
@@ -107,6 +123,173 @@ fn post_delegation_dependency_fetch_policy() {
         10,
         true,
     ));
+}
+
+/// An unresolved ATA doesn't block other clones or count as absent. Cancelling
+/// the snapshot releases its watches, and activation waits for the projection.
+#[tokio::test]
+async fn activation_resolves_writable_dependencies_before_actions() {
+    let slot = 100;
+    let ctx = TestContext::init(slot).await;
+    let fetch = ctx.chainlink.fetch_cloner().unwrap();
+    let target = Pubkey::new_unique();
+    let remote_target = Account {
+        lamports: 10_000_000,
+        owner: delegation_program_api::id(),
+        ..Account::default()
+    };
+    ctx.rpc_client.add_account(target, remote_target.clone());
+    add_delegation_record_for(
+        &ctx.rpc_client,
+        target,
+        ctx.validator_pubkey,
+        system_program::ID,
+    );
+
+    let owner = Pubkey::new_unique();
+    let mut actions = Vec::new();
+    let mut destinations: Vec<(Pubkey, u64)> = Vec::new();
+    let mut delayed_eata = None;
+    for preexisting_mirror in [false, true] {
+        let mint = Pubkey::new_unique();
+        let ata = derive_ata(&owner, &mint);
+        let eata = derive_eata(&owner, &mint);
+        let base_ata = create_ata_account(&owner, &mint);
+        ctx.rpc_client.add_account(ata, base_ata.clone());
+        ctx.rpc_client.add_account(eata, create_eata_account(&owner, &mint, 42, true));
+        if preexisting_mirror {
+            let ready_ata = destinations[0].0;
+            let error = ctx
+                .chainlink
+                .fetch_accounts(&[ready_ata, ata], AccountFetchEntrypoint::RpcGetAccount)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ChainlinkError::MissingAtaDelegationRecords(keys) if keys == [ata]
+            ));
+            assert_eq!(fetch.account_mode(&ready_ata), Some(AccountMode::Delegated));
+
+            let provider = fetch.remote_account_provider();
+            provider
+                .acquire_subscription(&ata, SubscriptionReason::DirectAccount)
+                .await
+                .unwrap();
+            let before = ctx.rpc_client.multi_account_fetches();
+            ctx.rpc_client.block_fetches();
+            let mut summary = FetchAndCloneResult::default();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    () = async {
+                        while ctx.rpc_client.multi_account_fetches() == before {
+                            task::yield_now().await;
+                        }
+                        assert!(provider.has_subscription_reason(&eata, SubscriptionReason::AtaProjection).await);
+                    } => {},
+                    _ = ata_projection::resolve_ata_with_eata_projection(
+                        fetch,
+                        vec![(ata, mbv_core::token_programs::AtaInfo { owner, mint }, slot)],
+                        Some(slot),
+                        AccountFetchContext::rpc_get_account(),
+                        &mut summary,
+                    ) => panic!("the blocked projection must not finish"),
+                }
+                while provider
+                    .has_subscription_reason(&eata, SubscriptionReason::AtaProjection)
+                    .await
+                {
+                    task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            ctx.rpc_client.allow_fetches();
+            assert!(
+                provider.has_subscription_reason(&ata, SubscriptionReason::DirectAccount).await
+            );
+            provider
+                .release_single_subscription(&ata, SubscriptionReason::DirectAccount)
+                .await
+                .unwrap();
+
+            let mirror =
+                AccountBuilder::from(base_ata.clone()).mode(AccountMode::Mirrored).slot(slot);
+            ctx.bank.accounts().store(&[(ata, mirror.build())]).unwrap();
+            delayed_eata = Some(eata);
+        } else {
+            add_delegation_record_for(&ctx.rpc_client, eata, ctx.validator_pubkey, EATA_PROGRAM_ID);
+        }
+
+        actions.push(transfer(&target, &ata, 1));
+        destinations.push((ata, base_ata.lamports));
+    }
+    let activation = || AccountCloneRequest {
+        pubkey: target,
+        post_delegation_mode: ClonePostDelegationMode::from(DelegationActions::new(
+            system_program::ID,
+            actions.clone(),
+        )),
+        ..request(
+            AccountBuilder::from(remote_target.clone())
+                .owner(system_program::ID)
+                .mode(AccountMode::Delegated)
+                .slot(slot),
+        )
+    };
+
+    let error = fetch
+        .clone_account(activation(), AccountFetchContext::rpc_get_account(), 0)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ChainlinkError::MissingDelegationActionAccounts(keys) if keys == [destinations[1].0]
+    ));
+    // An unresolved companion must not schedule rescue or consume the activation.
+    assert_eq!(fetch.account_mode(&target), None);
+    assert_eq!(
+        fetch.account_mode(&destinations[0].0),
+        Some(AccountMode::Delegated)
+    );
+    add_delegation_record_for(
+        &ctx.rpc_client,
+        delayed_eata.unwrap(),
+        ctx.validator_pubkey,
+        EATA_PROGRAM_ID,
+    );
+    fetch
+        .clone_account(activation(), AccountFetchContext::rpc_get_account(), 0)
+        .await
+        .unwrap();
+
+    assert_eq!(fetch.account_mode(&target), Some(AccountMode::Delegated));
+    for (ata, base_lamports) in destinations {
+        let projected = ctx.test_engine.get_account(ata).unwrap();
+        assert!(projected.is(AccountMode::Delegated));
+        assert_eq!(projected.slot(), slot);
+        // The extra lamport proves the action ran against the projection.
+        assert_eq!(projected.lamports(), base_lamports + 1);
+    }
+
+    // Dependency acquisition must not install an image at an action's
+    // creation target when the base snapshot reports it absent.
+    let created = Pubkey::new_unique();
+    let creation = DelegationActions::new(
+        system_program::ID,
+        vec![create_account(&target, &created, 1_000_000, 0, &system_program::ID)],
+    )
+    .unwrap();
+    fetch
+        .ensure_delegation_action_dependencies(
+            target,
+            slot,
+            &creation,
+            AccountFetchContext::rpc_get_account(),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetch.account_mode(&created), None);
 }
 
 /// Proves a newer request waiting behind an older materialization re-reads the
@@ -138,7 +321,7 @@ async fn waiter_applies_newer_account_image() {
         AccountFetchContext::rpc_get_multiple_accounts(),
         true,
     );
-    let newer = fetch.clone_account(newer, AccountFetchContext::rpc_get_multiple_accounts());
+    let newer = fetch.clone_account(newer, AccountFetchContext::rpc_get_multiple_accounts(), 0);
     let (older, newer) = tokio::join!(older, newer);
     older.expect("older materialization succeeds");
     newer.expect("newer waiter materializes its own image");
@@ -155,7 +338,7 @@ async fn waiter_applies_newer_account_image() {
     let mut stale = build(10, 3);
     stale.account = stale.account.mode(AccountMode::Delegated);
     fetch
-        .clone_account(stale, AccountFetchContext::rpc_get_multiple_accounts())
+        .clone_account(stale, AccountFetchContext::rpc_get_multiple_accounts(), 0)
         .await
         .expect("stale source is skipped");
     let state = ctx
@@ -216,6 +399,7 @@ async fn undelegation_completion_requires_newer_base_slot() {
                 activation(slot),
                 AccountFetchContext::internal(AccountFetchReason::UndelegatingRefresh),
                 Some(watch),
+                0,
             ),
         )
         .await
@@ -442,6 +626,7 @@ async fn positive_undelegation_refresh_holds_watch_through_handoff() {
             request,
             AccountFetchContext::internal(AccountFetchReason::UndelegatingRefresh),
             Some(watch),
+            0,
         )
         .await
         .unwrap()
@@ -610,11 +795,7 @@ mod aml_check_strategy {
 
     #[test]
     fn relevant_programs_strategy_matches_native_sol_transfers() {
-        let actions = vec![solana_system_interface::instruction::transfer(
-            &Pubkey::new_unique(),
-            &Pubkey::new_unique(),
-            1_000,
-        )];
+        let actions = vec![transfer(&Pubkey::new_unique(), &Pubkey::new_unique(), 1_000)];
         assert!(delegation_actions_require_risk_check(
             AmlCheckStrategy::RelevantPrograms,
             &actions,
