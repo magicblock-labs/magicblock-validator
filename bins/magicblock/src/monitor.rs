@@ -1,85 +1,121 @@
-//! Passive, best-effort observation of Engine execution failures through Aperture.
+use std::{collections::HashMap, fmt, time::Duration};
 
-use std::time::Duration;
-
-use anyhow::{Context, Result, bail};
-use config::types::Remote;
+use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
-use json::Value;
-use tokio::{net::TcpStream, time::timeout};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use solana_pubkey::Pubkey;
+use solana_signature::Signature;
+use solana_transaction_error::TransactionError;
+use tokio::{signal, task::consume_budget, time::timeout};
 use tracing::{debug, info, warn};
+use url::Url;
+use yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcClient, GeyserStream};
+use yellowstone_grpc_proto::geyser::{
+    SubscribeRequest, SubscribeRequestFilterTransactions, SubscribeRequestPing,
+    SubscribeUpdateTransaction, subscribe_update::UpdateOneof,
+};
 
-/// Dedicated connection whose lifetime also owns the server-side subscription.
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const READY_PING: i32 = 1;
 
-/// Endpoint for passive monitoring; no signing identity or probe transaction is needed.
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Validator HTTP RPC or WebSocket URL.
+    /// Yellowstone gRPC endpoint (http:// or https://).
     #[arg(long)]
-    url: Remote,
+    url: Url,
 }
 
 impl Args {
-    /// Bounds connection setup, then logs live failures until Ctrl-C or disconnection.
-    /// Idle monitoring has no deadline and does not detect missed notifications.
     pub(crate) async fn run(self) -> Result<()> {
-        let url = self.url.to_websocket().context("monitor requires an HTTP or WebSocket URL")?;
-        let mut ws = timeout(Duration::from_secs(10), subscribe(url.url_str()))
-            .await
-            .context("timed out connecting and subscribing")??;
-        info!(websocket = %url, "Monitoring transaction failures");
-        let interrupt = tokio::signal::ctrl_c();
-        tokio::pin!(interrupt);
-        loop {
-            let notification = tokio::select! {
-                result = &mut interrupt => {
-                    result.context("listening for Ctrl-C")?;
-                    // Aperture owns subscriptions per connection; no separate unsubscribe is needed.
-                    let _ = timeout(Duration::from_secs(1), ws.close(None)).await;
-                    return Ok(());
-                },
-                notification = read_json(&mut ws) => notification?,
-            };
-            let event = &notification["params"]["result"];
-            warn!(
-                signature = event["signature"].as_str(),
-                slot = event["slot"].as_u64(),
-                error = %event["error"],
-                "Transaction failed"
-            );
-            debug!(failure = %event, "Transaction failure details");
-        }
-    }
-}
-
-/// Consumes the subscription acknowledgement before handing the socket to the monitor.
-/// This connection carries only one subscription, so updates need no local routing.
-async fn subscribe(url: &str) -> Result<Socket> {
-    let (mut ws, _) = connect_async(url).await.context("connecting to WebSocket RPC")?;
-    ws.send(Message::text(json::to_string(&json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "transactionFailureSubscribe", "params": []
-    }))?))
-    .await?;
-    let response = read_json(&mut ws).await.context("receiving subscription response")?;
-    if !response["error"].is_null() {
-        bail!("failure subscription rejected: {}", response["error"]);
-    }
-    Ok(ws)
-}
-
-/// Reads text messages, skipping control frames and treating transport closure as an error.
-/// Failure payloads come from the paired Aperture server and are not schema-validated here.
-async fn read_json(ws: &mut Socket) -> Result<Value> {
-    while let Some(message) = ws.next().await {
-        match message? {
-            Message::Text(text) => {
-                return json::from_str(&text).context("malformed WebSocket JSON");
+        let monitor = async {
+            let mut updates = timeout(SETUP_TIMEOUT, subscribe(&self.url))
+                .await
+                .context("timed out connecting and subscribing to Yellowstone")??;
+            info!(endpoint = %self.url, "Monitoring transaction failures");
+            loop {
+                handle_update(&mut updates).await?;
             }
-            Message::Close(_) => break,
-            _ => {}
+        };
+        tokio::select! {
+            result = signal::ctrl_c() => result.context("listening for Ctrl-C"),
+            result = monitor => result,
         }
     }
-    bail!("failure stream disconnected")
+}
+
+async fn subscribe(url: &Url) -> Result<GeyserStream> {
+    ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "monitor requires the Yellowstone gRPC endpoint (http:// or https://)"
+    );
+    let mut builder = GeyserGrpcClient::build_from_shared(url.to_string())?;
+    if url.scheme() == "https" {
+        builder = builder.tls_config(ClientTlsConfig::new().with_native_roots())?;
+    }
+    let mut client = builder.connect().await.context("connecting to Yellowstone")?;
+    let (mut requests, mut updates) = client
+        .subscribe_with_request(Some(SubscribeRequest {
+            transactions: HashMap::from([(
+                "failed".into(),
+                SubscribeRequestFilterTransactions {
+                    failed: Some(true),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        }))
+        .await
+        .context("opening Yellowstone failure subscription")?;
+    // Aperture answers after applying the filter and keeps streaming when requests close.
+    requests
+        .send(SubscribeRequest {
+            ping: Some(SubscribeRequestPing { id: READY_PING }),
+            ..Default::default()
+        })
+        .await
+        .context("confirming Yellowstone failure filter")?;
+    drop(requests);
+    while handle_update(&mut updates).await? != Some(READY_PING) {}
+    Ok(updates)
+}
+
+/// Logs failures even if they arrive before the readiness pong.
+async fn handle_update(updates: &mut GeyserStream) -> Result<Option<i32>> {
+    // Let the deadline and Ctrl-C run even while gRPC has buffered updates.
+    consume_budget().await;
+    let update = updates
+        .next()
+        .await
+        .context("Yellowstone failure stream disconnected")?
+        .context("receiving Yellowstone failure updates")?;
+    match update.update_oneof {
+        Some(UpdateOneof::Pong(pong)) => return Ok(Some(pong.id)),
+        Some(UpdateOneof::Transaction(update)) => log_failure(update)?,
+        _ => {}
+    }
+    Ok(None)
+}
+
+fn log_failure(update: SubscribeUpdateTransaction) -> Result<()> {
+    let tx = update.transaction.context("Yellowstone update is missing its transaction")?;
+    let meta = tx.meta.context("Yellowstone transaction is missing metadata")?;
+    let Some(error) = meta.err else { return Ok(()) };
+    let signature = Signature::try_from(tx.signature.as_slice())
+        .context("invalid signature in Yellowstone transaction")?;
+    let error: TransactionError =
+        wincode::deserialize(&error.err).context("decoding Yellowstone transaction error")?;
+    warn!(%signature, slot = update.slot, ?error, "Transaction failed");
+
+    let message = tx.transaction.as_ref().and_then(|tx| tx.message.as_ref());
+    debug!(
+        %signature,
+        account_keys = ?message.map(|message| fmt::from_fn(|f| {
+            f.debug_list()
+                .entries(message.account_keys.iter().map(|key| Pubkey::try_from(key.as_slice()).ok()))
+                .finish()
+        })),
+        instructions = ?message.map(|message| &message.instructions),
+        logs = ?(!meta.log_messages_none).then_some(&meta.log_messages),
+        "Transaction failure details"
+    );
+    Ok(())
 }

@@ -10,15 +10,16 @@ use keeper::testkit::{signed_view, store_v42};
 use magicblock_aperture::Aperture;
 use nucleus::shutdown::{Service, ShutdownManager, ShutdownReason};
 use solana_account::{AccountMode, ReadableAccount};
+use solana_transaction_error::TransactionError;
 use v42_calculator_interface::builder::Expr;
-use yellowstone_grpc_client::GeyserGrpcClient;
+use yellowstone_grpc_client::{GeyserGrpcClient, GeyserStream, SubscribeRequestSink};
 use yellowstone_grpc_proto::geyser::{
     SlotStatus, SubscribeRequest, SubscribeRequestAccountsDataSlice,
     SubscribeRequestFilterAccounts, SubscribeRequestFilterBlocksMeta, SubscribeRequestFilterSlots,
     SubscribeRequestFilterTransactions, SubscribeRequestPing, subscribe_update::UpdateOneof,
 };
 
-/// Proves the official client receives all four updates for one Engine write and can replace its filters.
+/// Proves the official client filters outcomes, receives native updates, and can replace its filters.
 #[tokio::test]
 async fn official_client_receives_native_yellowstone_updates() {
     let mut engine = TestEngine::new().await;
@@ -52,13 +53,22 @@ async fn official_client_receives_native_yellowstone_updates() {
                         ..Default::default()
                     },
                 )]),
-                transactions: HashMap::from([(
-                    "transaction".into(),
-                    SubscribeRequestFilterTransactions {
-                        account_include: vec![account.to_string()],
-                        ..Default::default()
-                    },
-                )]),
+                transactions: HashMap::from([
+                    (
+                        "transaction".into(),
+                        SubscribeRequestFilterTransactions {
+                            account_include: vec![account.to_string()],
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "failed".into(),
+                        SubscribeRequestFilterTransactions {
+                            failed: Some(true),
+                            ..Default::default()
+                        },
+                    ),
+                ]),
                 slots: HashMap::from([(
                     "slot".into(),
                     SubscribeRequestFilterSlots {
@@ -74,24 +84,20 @@ async fn official_client_receives_native_yellowstone_updates() {
             }))
             .await
             .unwrap();
-        // The listener processes the ping after applying the preceding filter request.
-        sink.send(SubscribeRequest {
-            ping: Some(SubscribeRequestPing { id: 7 }),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let pong = updates.next().await.unwrap().unwrap();
-        assert!(matches!(pong.update_oneof, Some(UpdateOneof::Pong(pong)) if pong.id == 7));
+        confirm_filters(&mut sink, &mut updates, 7).await;
 
         let (signature, view) = signed_view(&engine, None, Expr::lit(42).compose(account, &[]));
         let slot = engine.blocks().current_slot();
-        engine.transaction(view).unwrap().execute().await.unwrap().unwrap();
+        engine.execute(view).await.unwrap();
         let image = engine.get_account(account).expect("committed v42 account");
+        let overflow = (Expr::lit(i64::MIN) - Expr::lit(1)).compose(account, &[]);
+        let (failed_signature, failure) = signed_view(&engine, None, overflow);
+        let expected = engine.execute(failure).await.expect_err("v42 subtraction overflows");
         engine.advance(1).await;
 
-        let mut seen = [false; 4];
-        while seen.contains(&false) {
+        let (mut account_seen, mut success_seen, mut failure_seen) = (false, false, false);
+        let (mut slot_seen, mut metadata_seen) = (false, false);
+        while !(account_seen && success_seen && failure_seen && slot_seen && metadata_seen) {
             let update = updates.next().await.expect("subscription stays open").unwrap();
             match update.update_oneof {
                 Some(UpdateOneof::Account(value)) if value.slot == slot => {
@@ -100,30 +106,41 @@ async fn official_client_receives_native_yellowstone_updates() {
                     assert_eq!(info.pubkey, account.as_ref());
                     assert_eq!(info.data, image.data());
                     assert!(!value.is_startup);
-                    seen[0] = true;
+                    account_seen = true;
                 }
                 Some(UpdateOneof::Transaction(value)) if value.slot == slot => {
-                    assert_eq!(update.filters, ["transaction"]);
                     let info = value.transaction.unwrap();
-                    assert_eq!(info.signature, signature.as_ref());
-                    assert!(info.meta.unwrap().err.is_none());
-                    seen[1] = true;
+                    let error = info.meta.unwrap().err;
+                    if info.signature == failed_signature.as_ref() {
+                        let mut labels = update.filters;
+                        labels.sort_unstable();
+                        assert_eq!(labels, ["failed", "transaction"]);
+                        let error: TransactionError =
+                            wincode::deserialize(&error.unwrap().err).unwrap();
+                        assert_eq!(error, expected);
+                        failure_seen = true;
+                    } else {
+                        assert_eq!(info.signature, signature.as_ref());
+                        assert_eq!(update.filters, ["transaction"]);
+                        assert!(error.is_none());
+                        success_seen = true;
+                    }
                 }
                 Some(UpdateOneof::Slot(value)) if value.slot == slot => {
                     assert_eq!(update.filters, ["slot"]);
                     assert_eq!(value.status, i32::from(SlotStatus::SlotFinalized));
                     assert!(
-                        seen[0] && seen[1],
-                        "slot closes after the write and transaction"
+                        account_seen && success_seen && failure_seen,
+                        "slot closes after the write and both transaction updates"
                     );
-                    seen[2] = true;
+                    slot_seen = true;
                 }
                 Some(UpdateOneof::BlockMeta(value)) if value.slot == slot => {
                     assert_eq!(update.filters, ["metadata"]);
                     assert!(!value.blockhash.is_empty());
                     assert_eq!(value.parent_slot, slot - 1);
                     assert_eq!(value.executed_transaction_count, 0);
-                    seen[3] = true;
+                    metadata_seen = true;
                 }
                 _ => {}
             }
@@ -144,14 +161,7 @@ async fn official_client_receives_native_yellowstone_updates() {
         })
         .await
         .unwrap();
-        sink.send(SubscribeRequest {
-            ping: Some(SubscribeRequestPing { id: 8 }),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        let pong = updates.next().await.unwrap().unwrap();
-        assert!(matches!(pong.update_oneof, Some(UpdateOneof::Pong(pong)) if pong.id == 8));
+        confirm_filters(&mut sink, &mut updates, 8).await;
 
         let (_, view) = signed_view(&engine, None, Expr::lit(0x1234_5678).compose(account, &[]));
         engine.execute(view).await.unwrap();
@@ -172,11 +182,23 @@ async fn official_client_receives_native_yellowstone_updates() {
         assert_eq!(status.code(), tonic::Code::Unimplemented);
     })
     .await
-    .expect("all four updates within the deadline");
+    .expect("Yellowstone updates within the deadline");
 
     assert!(matches!(
         shutdown.terminate().await,
         ShutdownReason::Signalled
     ));
     engine.close().await;
+}
+
+/// A pong fences the preceding filter change without waiting for a transaction.
+async fn confirm_filters(sink: &mut SubscribeRequestSink, updates: &mut GeyserStream, id: i32) {
+    sink.send(SubscribeRequest {
+        ping: Some(SubscribeRequestPing { id }),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let pong = updates.next().await.unwrap().unwrap();
+    assert!(matches!(pong.update_oneof, Some(UpdateOneof::Pong(pong)) if pong.id == id));
 }

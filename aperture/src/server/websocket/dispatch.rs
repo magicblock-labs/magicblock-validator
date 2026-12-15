@@ -50,12 +50,8 @@ impl WsDispatcher {
         use JsonRpcWsMethod::*;
         RPC_REQUESTS_COUNT.with_label_values(&[request.method.as_str()]).inc();
         match request.method {
-            AccountUnsubscribe
-            | ProgramUnsubscribe
-            | LogsUnsubscribe
-            | SlotUnsubscribe
-            | SignatureUnsubscribe
-            | TransactionFailureUnsubscribe => self.unsubscribe(request),
+            AccountUnsubscribe | ProgramUnsubscribe | LogsUnsubscribe | SlotUnsubscribe
+            | SignatureUnsubscribe => self.unsubscribe(request),
             Ping => Ok(SubResult::Pong("pong")),
             MethodNotFound => Err(RpcError::method_not_found()),
             // Dispatch is serial per connection, so admission precedes any Engine registration.
@@ -68,7 +64,6 @@ impl WsDispatcher {
             SignatureSubscribe => self.signature_subscribe(request).await,
             SlotSubscribe => self.slot_subscribe().await,
             LogsSubscribe => self.logs_subscribe(request).await,
-            TransactionFailureSubscribe => self.transaction_failure_subscribe().await,
         }
     }
 
