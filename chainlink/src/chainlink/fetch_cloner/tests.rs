@@ -125,8 +125,8 @@ fn post_delegation_dependency_fetch_policy() {
     ));
 }
 
-/// Defers while a writable dependency is unresolved, then projects same-slot
-/// ATAs before activation without materializing an action's creation target.
+/// An unresolved ATA doesn't block other clones or count as absent. Cancelling
+/// the snapshot releases its watches, and activation waits for the projection.
 #[tokio::test]
 async fn activation_resolves_writable_dependencies_before_actions() {
     let slot = 100;
@@ -148,7 +148,7 @@ async fn activation_resolves_writable_dependencies_before_actions() {
 
     let owner = Pubkey::new_unique();
     let mut actions = Vec::new();
-    let mut destinations = Vec::new();
+    let mut destinations: Vec<(Pubkey, u64)> = Vec::new();
     let mut delayed_eata = None;
     for preexisting_mirror in [false, true] {
         let mint = Pubkey::new_unique();
@@ -158,6 +158,60 @@ async fn activation_resolves_writable_dependencies_before_actions() {
         ctx.rpc_client.add_account(ata, base_ata.clone());
         ctx.rpc_client.add_account(eata, create_eata_account(&owner, &mint, 42, true));
         if preexisting_mirror {
+            let ready_ata = destinations[0].0;
+            let error = ctx
+                .chainlink
+                .fetch_accounts(&[ready_ata, ata], AccountFetchEntrypoint::RpcGetAccount)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ChainlinkError::MissingAtaDelegationRecords(keys) if keys == [ata]
+            ));
+            assert_eq!(fetch.account_mode(&ready_ata), Some(AccountMode::Delegated));
+
+            let provider = fetch.remote_account_provider();
+            provider
+                .acquire_subscription(&ata, SubscriptionReason::DirectAccount)
+                .await
+                .unwrap();
+            let before = ctx.rpc_client.multi_account_fetches();
+            ctx.rpc_client.block_fetches();
+            let mut summary = FetchAndCloneResult::default();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    () = async {
+                        while ctx.rpc_client.multi_account_fetches() == before {
+                            task::yield_now().await;
+                        }
+                        assert!(provider.has_subscription_reason(&eata, SubscriptionReason::AtaProjection).await);
+                    } => {},
+                    _ = ata_projection::resolve_ata_with_eata_projection(
+                        fetch,
+                        vec![(ata, mbv_core::token_programs::AtaInfo { owner, mint }, slot)],
+                        Some(slot),
+                        AccountFetchContext::rpc_get_account(),
+                        &mut summary,
+                    ) => panic!("the blocked projection must not finish"),
+                }
+                while provider
+                    .has_subscription_reason(&eata, SubscriptionReason::AtaProjection)
+                    .await
+                {
+                    task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            ctx.rpc_client.allow_fetches();
+            assert!(
+                provider.has_subscription_reason(&ata, SubscriptionReason::DirectAccount).await
+            );
+            provider
+                .release_single_subscription(&ata, SubscriptionReason::DirectAccount)
+                .await
+                .unwrap();
+
             let mirror =
                 AccountBuilder::from(base_ata.clone()).mode(AccountMode::Mirrored).slot(slot);
             ctx.bank.accounts().store(&[(ata, mirror.build())]).unwrap();

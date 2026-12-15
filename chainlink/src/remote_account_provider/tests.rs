@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicU64},
     time::Duration,
@@ -1321,6 +1322,8 @@ async fn test_remote_account_claims_ignore_companion_fetch_reason() {
     );
 }
 
+/// Joined fetches keep their own placeholder policy and minimum slot while
+/// counting as waiters, not new claims.
 #[tokio::test]
 async fn test_pending_fetch_metrics_count_remote_provider_owner_and_waiter() {
     let _metrics_guard = crate::testing::pending_metric_test_lock().lock().await;
@@ -1338,7 +1341,7 @@ async fn test_pending_fetch_metrics_count_remote_provider_owner_and_waiter() {
         rpc_client,
         _forward_rx,
         ..
-    } = setup_provider(pubkey, account).await;
+    } = setup_provider_multi(Vec::new()).await;
 
     let fetch_context = AccountFetchContext::rpc_get_multiple_accounts();
     let owned_baseline =
@@ -1354,18 +1357,26 @@ async fn test_pending_fetch_metrics_count_remote_provider_owner_and_waiter() {
     let owner_task = tokio::spawn({
         let provider = provider.clone();
         let fetch_context = fetch_context.clone();
-        async move { provider.try_get_multi(&[pubkey], None, fetch_context.clone(), None).await }
+        async move {
+            provider
+                .try_get_multi(&[pubkey], Some(&[pubkey]), fetch_context, Some(100))
+                .await
+        }
     });
 
     wait_for_fetching_waiter_count(&provider, pubkey, 1).await;
 
-    let waiter_task = tokio::spawn({
+    let spawn_waiter = |floor| {
         let provider = provider.clone();
         let fetch_context = fetch_context.clone();
-        async move { provider.try_get_multi(&[pubkey], None, fetch_context.clone(), None).await }
-    });
+        tokio::spawn(async move {
+            provider.try_get_multi(&[pubkey], None, fetch_context, Some(floor)).await
+        })
+    };
+    let waiter_task = spawn_waiter(100);
+    let newer_waiter_task = spawn_waiter(101);
 
-    wait_for_fetching_waiter_count(&provider, pubkey, 2).await;
+    wait_for_fetching_waiter_count(&provider, pubkey, 3).await;
     assert!(
         pending_waiters_gauge_value() >= 1,
         "remote provider waiter gauge should include this test's joined waiter"
@@ -1373,16 +1384,32 @@ async fn test_pending_fetch_metrics_count_remote_provider_owner_and_waiter() {
 
     rpc_client.allow_fetches();
 
-    time::timeout(Duration::from_secs(2), owner_task)
+    let owner = time::timeout(Duration::from_secs(2), owner_task)
         .await
         .expect("owner task should complete")
         .expect("owner task should not panic")
         .expect("owner fetch should succeed");
-    time::timeout(Duration::from_secs(2), waiter_task)
+    let waiter = time::timeout(Duration::from_secs(2), waiter_task)
         .await
         .expect("waiter task should complete")
         .expect("waiter task should not panic")
         .expect("waiter fetch should succeed");
+    assert_eq!(
+        owner[0].fresh_account().unwrap().mode(),
+        AccountMode::Missing
+    );
+    assert_eq!(waiter, vec![RemoteAccount::NotFound(100)]);
+
+    // The higher-floor waiter must not inherit the miss from slot 100.
+    rpc_client.add_account(pubkey, account.clone());
+    rpc_client.set_slot(101);
+    let newer_waiter = time::timeout(Duration::from_secs(2), newer_waiter_task)
+        .await
+        .expect("higher-floor waiter should complete")
+        .expect("higher-floor waiter should not panic")
+        .expect("higher-floor fetch should succeed");
+    assert_eq!(newer_waiter[0].slot(), 101);
+    assert_eq!(newer_waiter[0].fresh_lamports(), Some(account.lamports));
 
     let owned_delta =
         pending_accounts_value(fetch_context.clone(), ChainlinkPendingFetchOutcome::Owned)

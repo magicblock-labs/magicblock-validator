@@ -2689,8 +2689,6 @@ where
         let mut all_requested_pubkeys = pubkeys.to_vec();
         all_requested_pubkeys.extend(program_data_subs.iter().copied());
 
-        result.missing_delegation_record.extend(missing_delegation_record);
-
         let releases = pipeline::compute_subscription_releases(
             &all_requested_pubkeys,
             accounts_to_clone.iter(),
@@ -2709,6 +2707,22 @@ where
         .await;
         release_subs(&self.remote_account_provider, releases).await;
         cloned?;
+
+        // Requests that represent absence with placeholders must not mistake
+        // incomplete ATAs for missing accounts. Background clones use the summary.
+        if dependency_depth == 0
+            && let Some(mark_empty) = mark_empty_if_not_found
+        {
+            let unresolved: Vec<_> = result
+                .missing_delegation_record
+                .iter()
+                .filter_map(|(pubkey, _)| mark_empty.contains(pubkey).then_some(*pubkey))
+                .collect();
+            if !unresolved.is_empty() {
+                return Err(ChainlinkError::MissingAtaDelegationRecords(unresolved));
+            }
+        }
+        result.missing_delegation_record.extend(missing_delegation_record);
         Ok(result)
     }
 

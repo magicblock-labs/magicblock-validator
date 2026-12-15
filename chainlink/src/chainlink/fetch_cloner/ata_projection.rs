@@ -32,12 +32,6 @@ use crate::{
     },
 };
 
-enum AtaResolution {
-    Clone(AccountCloneRequest),
-    NotFound(Pubkey, u64),
-    MissingRecord(Pubkey, u64),
-}
-
 pub(crate) fn derive_eata_pubkey_from_ata_account(
     ata_pubkey: &Pubkey,
     ata_account: &AccountBuilder,
@@ -456,129 +450,169 @@ where
     T: ChainRpcClient,
     U: ChainPubsubClient,
 {
-    let targets: Vec<_> = atas
-        .into_iter()
-        .map(|(ata, info, slot)| (ata, derive_eata_pubkey(info), slot))
-        .collect();
-    let projection_subs: HashSet<_> = targets
-        .iter()
-        .flat_map(|(ata, eata, _)| std::iter::once(*ata).chain(*eata))
-        .collect();
-    let provider = &this.remote_account_provider;
-    let acquired = acquire_subs(
-        provider,
-        projection_subs.iter().copied(),
-        SubscriptionReason::AtaProjection,
-    )
-    .await
-    .inspect_err(|err| warn!(error = ?err, "Failed to subscribe to ATA/eATA account"))
-    .is_ok();
-    let fetch_context = fetch_context.with_reason(metrics::AccountFetchReason::AtaProjection);
-    let requests = join_all(targets.into_iter().map(|(ata, eata, slot)| {
-        let fetch_context = fetch_context.clone();
-        async move {
-            let record = eata.as_ref().map(delegation_record_pda_from_delegated_account);
-            let keys: Vec<_> = std::iter::once(ata).chain(eata).chain(record).collect();
-            let floor = slot.max(min_context_slot.unwrap_or_default()).max(provider.chain_slot());
-            this.fetch_count.fetch_add(keys.len() as u64, Ordering::Relaxed);
-            let accounts = provider
-                .fetch_snapshot_until_slot(
-                    &keys,
-                    floor,
-                    fetch_context.clone(),
-                    Some(ChainlinkCompanionFetchKind::AtaProjection),
-                )
-                .await
-                .inspect_err(|error| {
-                    log_companion_fetch_failure(
-                        &CompanionFetchLogContext {
-                            origin: fetch_context,
-                            primary_pubkey: ata,
-                            context_slot: floor,
-                        },
-                        eata.unwrap_or(ata),
-                        ChainlinkCompanionFetchKind::AtaProjection,
-                        error,
-                    );
-                })?;
-            let mut accounts = accounts.into_iter();
-            // The provider checks the response length against the requested keys.
-            let account = match accounts.next().unwrap() {
-                RemoteAccount::Found(state) => state.account,
-                RemoteAccount::NotFound(slot) => return Ok(AtaResolution::NotFound(ata, slot)),
-            };
-            let context_slot = account.slot();
-            let mut request = AccountCloneRequest {
-                pubkey: ata,
-                account: AccountBuilder::from(account),
-                post_delegation_mode: ClonePostDelegationMode::None,
-                delegated_to_other: None,
-                source_slots: None,
-            };
-            let Some((eata, record_pubkey)) = eata.zip(record) else {
-                return Ok(AtaResolution::Clone(request));
-            };
-            let Some(backing) = accounts.next().and_then(RemoteAccount::into_fresh_account) else {
-                return Ok(AtaResolution::Clone(request));
-            };
-            if backing.owner() != &delegation_program_api::id()
-                || delegation::parse_raw_eata_pda(&eata, backing.data(), EATA_PROGRAM_ID).is_none()
-                || derive_eata_pubkey_from_ata_account(&ata, &request.account) != Some(eata)
-            {
-                return Ok(AtaResolution::Clone(request));
-            }
-
-            let Some(record_account) = accounts
-                .next()
-                .and_then(RemoteAccount::into_fresh_account)
-                .filter(|account| account.owner() == &delegation_program_api::id())
-            else {
-                return Ok(AtaResolution::MissingRecord(ata, context_slot));
-            };
-            let (record, actions) =
-                this.parse_delegation_record(record_account.data(), record_pubkey)?;
-            if record.delegation_slot > context_slot {
-                return Ok(AtaResolution::MissingRecord(ata, context_slot));
-            }
-
-            request.delegated_to_other =
-                delegation::delegated_to_other(&this.validator_pubkey, &record);
-            if let Some(projected) = project_delegated_ata(
-                &this.validator_pubkey,
-                request.account.clone(),
-                backing.data(),
-                backing.slot(),
-                &record,
-            ) {
-                request.account = projected;
-                request.post_delegation_mode = ClonePostDelegationMode::from(actions);
-                request.source_slots = Some(CloneSourceSlots::single(context_slot));
-            }
-            Ok::<_, ChainlinkError>(AtaResolution::Clone(request))
-        }
-    }))
-    .await;
-    if acquired {
-        // Release only our temporary reasons. The caller owns the primary watches.
-        release_subs(
-            provider,
-            projection_subs.into_iter().map(|pubkey| SubscriptionRelease::Pubkey {
-                pubkey,
-                reason: SubscriptionReason::AtaProjection,
-            }),
-        )
-        .await;
+    if atas.is_empty() {
+        return Ok(Vec::new());
     }
+    let provider = this.remote_account_provider.clone();
+    let fetch_count = this.fetch_count.clone();
+    let stop = this.background.stop.child_token();
+    let _cancel_on_drop = stop.clone().drop_guard();
+    let fetch_context = fetch_context.with_reason(metrics::AccountFetchReason::AtaProjection);
+
+    // The task owns the watches so cancelling its caller only interrupts the RPC reads.
+    let snapshots = this
+        .background
+        .tasks
+        .spawn(
+            async move {
+                let targets: Vec<_> = atas
+                    .into_iter()
+                    .map(|(ata, info, slot)| {
+                        let backing = derive_eata_pubkey(info).map(|eata| {
+                            (eata, delegation_record_pda_from_delegated_account(&eata))
+                        });
+                        (ata, backing, slot)
+                    })
+                    .collect();
+                let watches: HashSet<_> = targets
+                    .iter()
+                    .flat_map(|(ata, backing, _)| {
+                        std::iter::once(*ata).chain(backing.map(|(eata, _)| eata))
+                    })
+                    .collect();
+                let reason = SubscriptionReason::AtaProjection;
+                let acquired = acquire_subs(&provider, watches.iter().copied(), reason)
+                    .await
+                    .inspect_err(|error| warn!(?error, "Failed to subscribe to ATA/eATA account"))
+                    .is_ok();
+
+                let snapshots = join_all(targets.into_iter().map(|(ata, backing, slot)| {
+                    let provider = &provider;
+                    let fetch_count = &fetch_count;
+                    let fetch_context = fetch_context.clone();
+                    async move {
+                        let mut keys = vec![ata];
+                        if let Some((eata, record)) = backing {
+                            keys.extend([eata, record]);
+                        }
+                        let floor = slot
+                            .max(min_context_slot.unwrap_or_default())
+                            .max(provider.chain_slot());
+                        let kind = ChainlinkCompanionFetchKind::AtaProjection;
+                        fetch_count.fetch_add(keys.len() as u64, Ordering::Relaxed);
+                        let accounts = provider
+                            .fetch_snapshot_until_slot(
+                                &keys,
+                                floor,
+                                fetch_context.clone(),
+                                Some(kind),
+                            )
+                            .await
+                            .inspect_err(|error| {
+                                log_companion_fetch_failure(
+                                    &CompanionFetchLogContext {
+                                        origin: fetch_context,
+                                        primary_pubkey: ata,
+                                        context_slot: floor,
+                                    },
+                                    backing.map_or(ata, |(eata, _)| eata),
+                                    kind,
+                                    error,
+                                );
+                            })?;
+                        Ok::<_, ChainlinkError>((ata, backing, accounts))
+                    }
+                }));
+                let snapshots = stop.run_until_cancelled(snapshots).await;
+                if acquired {
+                    release_subs(
+                        &provider,
+                        watches
+                            .into_iter()
+                            .map(|pubkey| SubscriptionRelease::Pubkey { pubkey, reason }),
+                    )
+                    .await;
+                }
+                snapshots.ok_or(ChainlinkError::AtaProjectionCancelled)
+            }
+            .in_current_span(),
+        )
+        .await??;
 
     let mut clones = Vec::new();
-    for resolution in requests {
-        match resolution? {
-            AtaResolution::Clone(request) => clones.push(request),
-            AtaResolution::NotFound(pubkey, slot) => result.not_found_on_chain.push((pubkey, slot)),
-            AtaResolution::MissingRecord(pubkey, slot) => {
-                result.missing_delegation_record.push((pubkey, slot));
-            }
+    for snapshot in snapshots {
+        let (ata, backing, accounts) = snapshot?;
+        if let Some(request) = resolve_ata_snapshot(this, ata, backing, accounts, result)? {
+            clones.push(request);
         }
     }
     Ok(clones)
+}
+
+fn resolve_ata_snapshot<T: ChainRpcClient, U: ChainPubsubClient>(
+    this: &FetchCloner<T, U>,
+    ata: Pubkey,
+    backing: Option<(Pubkey, Pubkey)>,
+    accounts: Vec<RemoteAccount>,
+    result: &mut FetchAndCloneResult,
+) -> ChainlinkResult<Option<AccountCloneRequest>> {
+    let mut accounts = accounts.into_iter();
+    let primary = accounts.next().ok_or_else(|| {
+        ChainlinkError::UnexpectedAccountCount(format!("empty ATA snapshot for {ata}"))
+    })?;
+    let account = match primary {
+        RemoteAccount::Found(state) => state.account,
+        RemoteAccount::NotFound(slot) => {
+            result.not_found_on_chain.push((ata, slot));
+            return Ok(None);
+        }
+    };
+    let context_slot = account.slot();
+    let mut request = AccountCloneRequest {
+        pubkey: ata,
+        account: AccountBuilder::from(account),
+        post_delegation_mode: ClonePostDelegationMode::None,
+        delegated_to_other: None,
+        source_slots: None,
+    };
+    let Some((eata, record_pubkey)) = backing else {
+        return Ok(Some(request));
+    };
+    let Some(backing) = accounts.next().and_then(RemoteAccount::into_fresh_account) else {
+        return Ok(Some(request));
+    };
+    if backing.owner() != &delegation_program_api::id()
+        || delegation::parse_raw_eata_pda(&eata, backing.data(), EATA_PROGRAM_ID).is_none()
+        || derive_eata_pubkey_from_ata_account(&ata, &request.account) != Some(eata)
+    {
+        return Ok(Some(request));
+    }
+
+    let Some(record_account) = accounts
+        .next()
+        .and_then(RemoteAccount::into_fresh_account)
+        .filter(|account| account.owner() == &delegation_program_api::id())
+    else {
+        result.missing_delegation_record.push((ata, context_slot));
+        return Ok(None);
+    };
+    let (record, actions) = this.parse_delegation_record(record_account.data(), record_pubkey)?;
+    if record.delegation_slot > context_slot {
+        result.missing_delegation_record.push((ata, context_slot));
+        return Ok(None);
+    }
+
+    request.delegated_to_other = delegation::delegated_to_other(&this.validator_pubkey, &record);
+    if let Some(projected) = project_delegated_ata(
+        &this.validator_pubkey,
+        request.account.clone(),
+        backing.data(),
+        backing.slot(),
+        &record,
+    ) {
+        request.account = projected;
+        request.post_delegation_mode = ClonePostDelegationMode::from(actions);
+        request.source_slots = Some(CloneSourceSlots::single(context_slot));
+    }
+    Ok(Some(request))
 }
