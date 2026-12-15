@@ -14,7 +14,7 @@ pub(crate) enum TransactionProgress {
 }
 
 impl TransactionProgress {
-    fn signature(self) -> Option<Signature> {
+    pub(super) fn signature(self) -> Option<Signature> {
         match self {
             Self::Preparing => None,
             Self::Prepared(signature)

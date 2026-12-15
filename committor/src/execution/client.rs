@@ -1,13 +1,13 @@
 use std::{ops::ControlFlow, time::Duration};
 
+use ::metrics::metrics::{self, settlement};
 use delegation_program_api::pda::commit_record_pda_from_delegated_account;
-use metrics::metrics;
 use rpc_client::{
     MagicBlockRpcClientError, MagicBlockRpcClientResult, MagicBlockSendTransactionConfig,
     MagicblockRpcClient,
     utils::{
         SendErrorMapper, TransactionErrorMapper, decide_rpc_error_flow, get_with_retries,
-        map_magicblock_client_error, send_transaction_with_retries,
+        map_magicblock_client_error, native_send_retry, send_transaction_with_retries,
     },
 };
 use solana_commitment_config::CommitmentConfig;
@@ -238,6 +238,18 @@ where
                 err,
             )) => decide_rpc_error_flow(err),
             _ => ControlFlow::Break(()),
+        }
+    }
+
+    fn on_retry(&self, err: &Self::ExecutionError) {
+        if let TransactionExecutionError::InternalError(InternalError::MagicBlockRpcClientError(
+            error,
+        )) = err
+            && let MagicBlockRpcClientError::RpcClientError(error)
+            | MagicBlockRpcClientError::SendTransaction(error) = error.as_ref()
+            && let Some(reason) = native_send_retry(error)
+        {
+            settlement::send_retry(reason);
         }
     }
 }

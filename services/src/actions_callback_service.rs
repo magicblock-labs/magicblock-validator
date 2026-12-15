@@ -13,8 +13,9 @@ use magic_program_api::{
 };
 use mbv_core::{
     intent::BaseActionCallback,
-    traits::{ActionResult, ActionsCallbackScheduler, CallbackScheduleError},
+    traits::{ActionError, ActionResult, ActionsCallbackScheduler, CallbackScheduleError},
 };
+use metrics::metrics::settlement::{self, Callback};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_message::{Message, VersionedMessage};
 use solana_pubkey::Pubkey;
@@ -152,6 +153,12 @@ impl ActionsCallbackScheduler for ActionsCallbackService {
         signature: Option<Signature>,
         result: ActionResult,
     ) -> Vec<Result<Signature, CallbackScheduleError>> {
+        let event = match &result {
+            Ok(()) => Callback::Success,
+            Err(ActionError::TimeoutError) => Callback::Timeout,
+            Err(_) => Callback::Error,
+        };
+        settlement::callback(event, callbacks.len() as u64);
         let transactions_result = self.build_transactions(callbacks, signature, result);
 
         let mut valid_transactions = vec![];
@@ -159,11 +166,15 @@ impl ActionsCallbackScheduler for ActionsCallbackService {
             .into_iter()
             .map(|el| match el {
                 Ok(tx) => {
+                    settlement::callback(Callback::Built, 1);
                     let signature = *tx.get_signature();
                     valid_transactions.push(tx);
                     Ok(signature)
                 }
-                Err(err) => Err(err),
+                Err(err) => {
+                    settlement::callback(Callback::BuildFailed, 1);
+                    Err(err)
+                }
             })
             .collect();
 
@@ -173,12 +184,15 @@ impl ActionsCallbackScheduler for ActionsCallbackService {
                 let send_futs = valid_transactions.iter().map(|tx| rpc_client.send_transaction(tx));
                 join_all(send_futs).await.into_iter().enumerate().for_each(|(i, result)| {
                     if let Err(err) = result {
+                        settlement::callback(Callback::RpcFailed, 1);
                         let signature = valid_transactions[i].get_signature();
                         info!(
                             error = ?err,
                             signature = ?signature,
                             "Failed to send action callback transaction"
                         );
+                    } else {
+                        settlement::callback(Callback::RpcAccepted, 1);
                     }
                 });
             });

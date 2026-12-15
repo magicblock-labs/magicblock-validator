@@ -1,3 +1,6 @@
+use metrics::metrics::settlement;
+use tracing::warn;
+
 use crate::{
     execution::{
         ExecutionOutput, IntentExecutionReport,
@@ -28,7 +31,12 @@ pub(in crate::execution) async fn report_and_close_intent(
     }
 
     let payload = crate::execution::report::build_sent_commit(meta, &result, execution_report);
-    outbox_client.notify_commit_sent(payload).await?;
+    let intent_id = payload.intent_id;
+    let base_confirmed = result.is_ok() || execution_report.progress.confirmed_commit.is_some();
+    outbox_client.notify_commit_sent(payload).await.inspect_err(|error| {
+        settlement::receipt_write_failed(base_confirmed);
+        warn!(intent_id, base_confirmed, %error, "Settlement receipt write failed");
+    })?;
 
     result
 }

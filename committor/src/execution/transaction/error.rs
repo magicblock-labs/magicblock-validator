@@ -72,14 +72,16 @@ impl TransactionExecutionError {
     }
 
     pub fn task_index(&self, task_instruction_offset: u8) -> Option<u8> {
+        self.instruction_index()?.checked_sub(task_instruction_offset)
+    }
+
+    pub(super) fn instruction_index(&self) -> Option<u8> {
         match self {
             Self::CommitIDError(TransactionError::InstructionError(index, _), _)
             | Self::ActionsError(TransactionError::InstructionError(index, _), _)
             | Self::UndelegationError(TransactionError::InstructionError(index, _), _)
             | Self::UnfinalizedAccountError(TransactionError::InstructionError(index, _), _)
-            | Self::CpiLimitError(TransactionError::InstructionError(index, _), _) => {
-                index.checked_sub(task_instruction_offset)
-            }
+            | Self::CpiLimitError(TransactionError::InstructionError(index, _), _) => Some(*index),
             _ => None,
         }
     }
