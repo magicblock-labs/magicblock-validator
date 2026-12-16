@@ -32,13 +32,16 @@ solana-sdk-ids = { workspace = true }
 solana-signature = { workspace = true }
 solana-signer = { workspace = true }
 solana-transaction = { workspace = true }
+solana-transaction-error = { workspace = true, features = ["wincode"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["signal", "time"] }
-tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 v42-calculator-interface = { workspace = true, features = ["builder"] }
+wincode = { workspace = true }
+yellowstone-grpc-client = { workspace = true }
+yellowstone-grpc-proto = { workspace = true }
 
 [lints]
 workspace = true

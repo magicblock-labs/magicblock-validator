@@ -30,7 +30,7 @@ enum Command {
     Domain(domain::Args),
     /// Check a validator's RPC, execution, and subscription paths.
     Healthcheck(healthcheck::Args),
-    /// Passively log Engine transaction failures.
+    /// Passively log public transaction failures over Yellowstone gRPC.
     Monitor(monitor::Args),
     /// Check the leader identity and provision its Magic fee vault on the base chain.
     SetupValidator(ConfigArgs),

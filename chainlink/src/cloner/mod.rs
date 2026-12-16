@@ -399,15 +399,16 @@ mod tests {
             engine.execute(create.as_slice()).await.unwrap();
             let created = engine.get_account(pubkey).unwrap();
 
-            let mut failures = engine.transactions().subscribe_failures().await;
+            let mut executions = engine.transactions().subscribe_logs(pubkey).await;
             let clone = clone_account(&engine, accessor, request, true);
             tokio::pin!(clone);
             // Submit once, then keep recovery suspended until the local close.
             assert!(futures_util::poll!(&mut clone).is_pending());
-            let failure = time::timeout(Duration::from_secs(5), failures.recv())
+            let failure = time::timeout(Duration::from_secs(5), executions.recv())
                 .await
                 .expect("stale clone reaches execution")
-                .expect("failure subscription remains open");
+                .expect("account log subscription remains open");
+            drop(executions);
             assert_eq!(
                 failure.execution.result.as_ref().unwrap().execution_details.status,
                 Err(TransactionError::InstructionError(

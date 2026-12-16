@@ -78,14 +78,14 @@ services = { package = "magicblock-services", path = "services" }
 table-mania = { package = "magicblock-table-mania", path = "table-mania" }
 task-scheduler = { package = "magicblock-task-scheduler", path = "task-scheduler" }
 
-accountsdb = { package = "magicblock-accountsdb", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-engine = { package = "magicblock-engine", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-keeper = { package = "magicblock-keeper", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-ledger = { package = "magicblock-ledger", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-magic-root-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-nucleus = { package = "magicblock-engine-nucleus", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-replicator = { package = "magicblock-replicator", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-v42-calculator-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+accountsdb = { package = "magicblock-accountsdb", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+engine = { package = "magicblock-engine", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+keeper = { package = "magicblock-keeper", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+ledger = { package = "magicblock-ledger", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+magic-root-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+nucleus = { package = "magicblock-engine-nucleus", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+replicator = { package = "magicblock-replicator", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+v42-calculator-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
 
 agave-precompiles = { version = "=4.2.2", features = ["agave-unstable-api"] }
 agave-syscalls = { package = "solana-syscalls", version = "=4.2.2", features = [
@@ -235,8 +235,8 @@ spl-token-2022 = { package = "spl-token-2022-interface", version = "2.1" }
 [patch.crates-io]
 libsodium-rs = { git = "https://github.com/jedisct1/libsodium-rs.git", rev = "0397a6c5785233f9f2ac91f3eedc3cceb74e0060" }
 
-agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-solana-account = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-solana-program-runtime = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-solana-svm = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
-solana-transaction-context = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+solana-account = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+solana-program-runtime = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+solana-svm = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
+solana-transaction-context = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.0" }
