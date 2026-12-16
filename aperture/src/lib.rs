@@ -11,7 +11,6 @@ use tokio::task::JoinSet;
 use config::config::aperture::ApertureConfig;
 pub use error::ApertureError;
 use error::RpcError;
-use geyser::GeyserPluginManager;
 use server::{http::HttpServer, websocket::WebsocketServer};
 use tokio::net::TcpListener;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -20,19 +19,19 @@ use tracing::info;
 type RpcResult<T> = Result<T, RpcError>;
 type ApertureResult<T> = Result<T, ApertureError>;
 
-/// Bound HTTP/PubSub service whose consuming run owns background delivery tasks.
+/// Bound RPC and subscription listeners. Running the service owns their delivery tasks.
 pub struct Aperture {
     http: HttpServer,
     websocket: WebsocketServer,
     http_addr: SocketAddr,
     ws_addr: SocketAddr,
     handlers: Arc<RpcHandlers>,
-    geyser: Option<geyser::Delivery>,
+    yellowstone: Option<yellowstone::Listener>,
     cancel: CancellationToken,
 }
 
 impl Aperture {
-    /// Bind both listeners and prepare delivery without starting background tasks.
+    /// Bind the configured listeners and prepare delivery without starting background tasks.
     pub async fn bind(
         config: &ApertureConfig,
         engine: Engine,
@@ -40,7 +39,6 @@ impl Aperture {
         blocktime: Duration,
     ) -> ApertureResult<Self> {
         let cancel = CancellationToken::new();
-        // try to bind to socket before spawning anything (handy in tests)
         let http = TcpListener::bind(config.listen.0).await?;
         let http_addr = http.local_addr()?;
 
@@ -64,20 +62,21 @@ impl Aperture {
         let ws = TcpListener::bind(ws_addr).await?;
         let ws_addr = ws.local_addr()?;
 
-        // Initialize HTTP and Websocket servers before starting any background
-        // delivery tasks, so a bind failure cannot leak engine subscriptions.
         let websocket = WebsocketServer::new(ws, engine.clone(), cancel.clone());
         let accounts = Accounts::new(engine.clone(), chainlink);
         let handlers = RpcHandlers::new(engine.clone(), accounts, blocktime);
         let http = HttpServer::new(http, handlers.clone(), cancel.clone());
-        let geyser = GeyserPluginManager::load(&config.geyser_plugins).prepare(&engine).await?;
+        let yellowstone = match config.yellowstone_listen {
+            Some(addr) => Some(yellowstone::Listener::bind(addr.0, engine).await?),
+            None => None,
+        };
         Ok(Self {
             http,
             websocket,
             http_addr,
             ws_addr,
             handlers,
-            geyser,
+            yellowstone,
             cancel,
         })
     }
@@ -90,6 +89,11 @@ impl Aperture {
         self.ws_addr
     }
 
+    /// The bound Yellowstone address, or `None` when the listener is disabled.
+    pub fn yellowstone_addr(&self) -> Option<SocketAddr> {
+        self.yellowstone.as_ref().map(yellowstone::Listener::addr)
+    }
+
     /// Runs until cancellation or any service task exits, then aborts and drains background tasks.
     pub async fn run(self, shutdown: ShutdownHandle) -> ShutdownReason {
         let _cancel_on_drop = self.cancel.clone().drop_guard();
@@ -97,8 +101,8 @@ impl Aperture {
         let connections = TaskTracker::new();
         let mut tasks = JoinSet::new();
         tasks.spawn(self.handlers.run_perf_samples_collector(self.cancel.clone()));
-        if let Some(geyser) = self.geyser {
-            geyser.spawn(&mut tasks, self.cancel.clone());
+        if let Some(yellowstone) = self.yellowstone {
+            tasks.spawn(yellowstone.run(self.cancel.clone()));
         }
         let reason = tokio::select! {
             biased;
@@ -119,8 +123,8 @@ impl Aperture {
 mod account;
 mod encoder;
 mod error;
-mod geyser;
 mod requests;
 mod server;
 mod state;
 mod transaction;
+mod yellowstone;

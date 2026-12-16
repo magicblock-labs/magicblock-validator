@@ -237,6 +237,20 @@ lazy_static::lazy_static! {
         &["name"],
     ).unwrap();
 
+    pub static ref YELLOWSTONE_ACTIVE_SUBSCRIPTIONS: IntGauge = IntGauge::new(
+        "yellowstone_active_subscriptions", "Open Yellowstone Subscribe RPCs",
+    ).unwrap();
+
+    pub static ref YELLOWSTONE_SLOW_SUBSCRIBER_DISCONNECTS: IntCounter = IntCounter::new(
+        "yellowstone_slow_subscriber_disconnects_total",
+        "Yellowstone subscriptions stopped because the subscriber fell behind",
+    ).unwrap();
+
+    pub static ref YELLOWSTONE_FEED_UPDATES: IntCounter = IntCounter::new(
+        "yellowstone_feed_updates_total",
+        "Updates read from the shared Yellowstone feed before fanout",
+    ).unwrap();
+
     // Account fetch results from network (RPC)
     static ref ACCOUNT_FETCHES_SUCCESS_COUNT: IntCounter =
         IntCounter::new(
@@ -629,6 +643,9 @@ pub(crate) fn register() {
         register!(TRANSACTION_PROCESSING_TIME);
         register!(TRANSACTION_SKIP_PREFLIGHT);
         register!(RPC_REQUESTS_COUNT);
+        register!(YELLOWSTONE_ACTIVE_SUBSCRIPTIONS);
+        register!(YELLOWSTONE_SLOW_SUBSCRIBER_DISCONNECTS);
+        register!(YELLOWSTONE_FEED_UPDATES);
         register!(ACCOUNT_FETCHES_SUCCESS_COUNT);
         register!(ACCOUNT_FETCHES_FAILED_COUNT);
         register!(ACCOUNT_FETCHES_FOUND_COUNT);

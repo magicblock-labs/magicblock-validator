@@ -48,7 +48,7 @@ pub struct CliMetricsConfig {
     pub address: Option<BindAddress>,
 }
 
-/// CLI analog of configuration for Aperture functionality: RPC, Websocket, Geyser
+/// CLI options for the Aperture listener configuration.
 #[derive(Args, Serialize, Debug)]
 #[clap(rename_all = "kebab-case")]
 pub struct CliApertureConfig {

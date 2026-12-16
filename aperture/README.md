@@ -1,34 +1,35 @@
 # magicblock-aperture
 
-Serves the leader's Solana-style HTTP RPC and WebSocket subscriptions.
+Serves the leader's Solana-style HTTP RPC, WebSocket subscriptions, and optional Yellowstone stream.
 Applications use Aperture to submit transactions, read accounts and history,
 and follow live updates.
 
 It works with [Chainlink](../chainlink/README.md) to load accounts and
 Engine to execute transactions. Verifiers do not run this service.
 
-Embed the service with `Aperture::bind(config, engine, chainlink, legacy, blocktime, cancel)`,
-then use its address accessors and consuming `run()`. Binding prepares both listeners
-and Geyser subscriptions without spawning delivery tasks. `run()` owns the performance
-sampler and Geyser tasks and cancels them on exit.
+Bind the configured listeners with `Aperture::bind`; the consuming `run` owns
+the performance sampler and optional Yellowstone listener.
 
-## Configuration and plugins
+## Listeners
 
-Use the [leader configuration](../config.validator.example.toml) for listener addresses,
-request limits, and Geyser plugin settings. The WebSocket listener uses the port
-immediately after the HTTP port.
+Use the [leader configuration](../config.validator.example.toml) for listener
+addresses. For a nonzero HTTP port, the WebSocket listener uses that port plus
+one. If the configured HTTP port is `0`, the OS assigns each listener a separate
+ephemeral port.
 
-Geyser plugins need a shared library compatible with the validator's Rust and
-Agave ABI. Notifications expose the data available from Engine, not every field
-a full Solana validator would provide. One delivery worker calls every interested
-plugin serially, preserving feeder order but not global ordering across Engine's
-separate transaction and block streams. Plugin failures are logged independently.
-The feeder is bounded; Engine's processed-transaction receiver is not.
+Set `aperture.yellowstone-listen = "127.0.0.1:10001"` to serve live accounts,
+transactions, finalized slots, and block metadata over Yellowstone gRPC. Put
+TLS and authentication at the proxy, forwarding to the configured bind address.
+Remove `aperture.geyser-plugins` from existing configurations, even when empty;
+the validator no longer recognizes it.
 
-Remove `event-processors` from existing configurations,
-`MBV_APERTURE__EVENT_PROCESSORS` from the environment, and `--event-processors`
-from command lines. These settings are no longer supported. Deployments that used
-multiple workers may see lower callback throughput.
+Each named account filter needs at least one account or owner public key.
+`datasize` and `memcmp` narrow the match but cannot be used on their own.
+
+If a subscriber falls behind, the server stops queuing updates and reports an
+error when the client can read again. A stalled response holds its subscription
+slot until it ends or the client disconnects. Reconnecting starts at the live
+tip without replay.
 
 ## What responses mean
 

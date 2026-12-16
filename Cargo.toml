@@ -78,16 +78,15 @@ services = { package = "magicblock-services", path = "services" }
 table-mania = { package = "magicblock-table-mania", path = "table-mania" }
 task-scheduler = { package = "magicblock-task-scheduler", path = "task-scheduler" }
 
-accountsdb = { package = "magicblock-accountsdb", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-engine = { package = "magicblock-engine", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-keeper = { package = "magicblock-keeper", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-ledger = { package = "magicblock-ledger", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-magic-root-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-nucleus = { package = "magicblock-engine-nucleus", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-replicator = { package = "magicblock-replicator", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-v42-calculator-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
+accountsdb = { package = "magicblock-accountsdb", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+engine = { package = "magicblock-engine", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+keeper = { package = "magicblock-keeper", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+ledger = { package = "magicblock-ledger", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+magic-root-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+nucleus = { package = "magicblock-engine-nucleus", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+replicator = { package = "magicblock-replicator", git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+v42-calculator-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
 
-agave-geyser-plugin-interface = { version = "=4.2.2" }
 agave-precompiles = { version = "=4.2.2", features = ["agave-unstable-api"] }
 agave-syscalls = { package = "solana-syscalls", version = "=4.2.2", features = [
     "agave-unstable-api"
@@ -97,11 +96,13 @@ anyhow = "1.0.104"
 arc-swap = { version = "1.9.2" }
 assert_matches = "1.5.0"
 async-nats = "0.46.0"
+async-stream = "0.3.6"
 async-trait = "0.1.92"
 base64 = "0.22.1"
 bincode = "1.3.3"
 blake3 = "1.8.7"
 borsh = { version = "1.8.1", features = ["derive", "unstable__schema"] }
+bytes = "1.12.0"
 bs58 = "0.5.1"
 chrono = "0.4.45"
 clap = "4.6.6"
@@ -124,7 +125,6 @@ itertools = "0.14.0"
 json = { package = "serde_json", version = "1.0.151" }
 lazy_static = "1.5.0"
 libc = "0.2.189"
-libloading = "0.9.0"
 light-client = "0.23.0"
 light-compressed-account = "0.11.0"
 light-hasher = "5.0.0"
@@ -165,6 +165,8 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 twox-hash = { version = "2.1.4", default-features = false, features = ["alloc", "xxhash3_64"] }
 url = "2.5.8"
 wincode = "0.5.5"
+yellowstone-grpc-client = { git = "https://github.com/rpcpool/yellowstone-grpc.git", rev = "d5290797c2f9bba070de12b27d9c6c38762f3690" }
+yellowstone-grpc-proto = { git = "https://github.com/rpcpool/yellowstone-grpc.git", rev = "d5290797c2f9bba070de12b27d9c6c38762f3690" }
 
 # SPL Token crates used across the workspace
 solana-account = { version = "=4.3.1" }
@@ -223,7 +225,7 @@ solana-sysvar = { version = "4.0" }
 solana-transaction = { version = ">=4.1.4,<4.2.0" }
 solana-transaction-context = { version = "=4.2.2" }
 solana-transaction-error = { version = "3.2" }
-solana-transaction-status = { version = "=4.2.2" }
+solana-transaction-status = { version = "=4.2.2", features = ["agave-unstable-api"] }
 solana-transaction-status-client-types = "=4.2.2"
 solana-zk-elgamal-proof-program = { version = "=4.2.2", features = ["agave-unstable-api"] }
 spl-token = { package = "spl-token-interface", version = "2.0" }
@@ -233,8 +235,8 @@ spl-token-2022 = { package = "spl-token-2022-interface", version = "2.1" }
 [patch.crates-io]
 libsodium-rs = { git = "https://github.com/jedisct1/libsodium-rs.git", rev = "0397a6c5785233f9f2ac91f3eedc3cceb74e0060" }
 
-agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-solana-account = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-solana-program-runtime = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-solana-svm = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
-solana-transaction-context = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.29.1" }
+agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+solana-account = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+solana-program-runtime = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+solana-svm = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }
+solana-transaction-context = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "002727f6bca7c83148f34c3e95c01acf450a60ae" }

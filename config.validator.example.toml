@@ -129,15 +129,15 @@ bind-address = "127.0.0.1:10000"
 
 [aperture]
 # Network address to bind the main JSON RPC service to.
-# Websocket bind address is derived by incrementing the port
+# WebSocket uses this port plus one. With port 0, each listener gets its own ephemeral port.
 # Default: "127.0.0.1:8899"
 # CLI: -l, --listen <ADDR>
 # Env: MBV_APERTURE__LISTEN
 listen = "127.0.0.1:8899"
 
-# List of paths to geyser json configuration files
-# Default: empty list (no plugins)
-geyser-plugins = ["config.json"]
+# Opt-in native Yellowstone gRPC. Keep this behind the TLS/auth proxy.
+# Default: disabled
+# yellowstone-listen = "127.0.0.1:10001"
 
 # ==============================================================================
 # Chain Commitment Strategy (ER -> BASE)
