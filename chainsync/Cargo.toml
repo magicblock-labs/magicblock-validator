@@ -33,6 +33,7 @@ sha1 = { workspace = true }
 smallvec = { workspace = true }
 solana-account = { workspace = true }
 solana-instruction = { workspace = true, features = ["wincode"] }
+solana-instruction-error = { workspace = true }
 solana-loader-v3-interface = { workspace = true }
 solana-loader-v4-interface = { workspace = true }
 solana-program-option = "3.1"
@@ -40,6 +41,7 @@ solana-program-pack = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-rent = { workspace = true }
 solana-sdk-ids = { workspace = true }
+solana-signer = { workspace = true }
 solana-transaction-error = { workspace = true }
 spl-token = { workspace = true }
 spl-token-2022 = { workspace = true }
@@ -68,7 +70,6 @@ nucleus = { workspace = true, features = ["testkit"] }
 solana-account = { workspace = true, features = ["testkit"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }
-yellowstone-grpc-geyser = { workspace = true }
 v42-calculator-interface = { workspace = true, features = ["builder"] }
 
 [lints]

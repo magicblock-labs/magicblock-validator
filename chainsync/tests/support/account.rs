@@ -1,12 +1,12 @@
 //! Provider-independent account images and canonical delegation/ATA fixtures.
 
-use std::sync::Arc;
-
 use base64::{Engine, engine::general_purpose::STANDARD};
 use delegation_program_api::{
     pda::delegation_record_pda_from_delegated_account, state::DelegationRecord,
 };
-use mbv_core::token_programs::{EATA_PROGRAM_ID, derive_ata_with_token_program, try_derive_eata_address_and_bump};
+use mbv_core::token_programs::{
+    EATA_PROGRAM_ID, derive_ata_with_token_program, try_derive_eata_address_and_bump,
+};
 use serde_json::{Value, json};
 use solana_account::{AccountBuilder, StateFlags, testkit::delegated_account};
 use solana_instruction::Instruction;
@@ -15,7 +15,7 @@ use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use solana_rent::Rent;
 use spl_token_2022::state::{Account as TokenAccount, AccountState};
-use yellowstone_grpc_geyser::plugin::message::{Message, MessageAccount, MessageAccountInfo};
+use yellowstone_grpc_proto::prelude::{SubscribeUpdateAccount, SubscribeUpdateAccountInfo};
 
 use super::{
     ACCOUNT_DATA, DELEGATED_TOKEN_BALANCE, NATIVE_RESERVE, TOKEN_BALANCE, TOKEN_LAMPORTS,
@@ -44,7 +44,7 @@ impl Account {
         }
     }
 
-    /// Shares an Engine testkit image across the HTTP, WebSocket, and plugin encoders.
+    /// Shares an Engine testkit image across the HTTP, WebSocket, and gRPC encoders.
     pub(crate) fn from_builder(key: Pubkey, image: &AccountBuilder) -> Self {
         let image = image.read();
         Self {
@@ -63,25 +63,23 @@ impl Account {
             "executable": self.executable, "data": [STANDARD.encode(compressed), "base64+zstd"]})
     }
 
-    /// Plugin input image with a transaction signature, eligible for DLP account filters.
-    pub(crate) fn geyser(&self, slot: u64) -> Message {
-        Message::Account(Arc::new(MessageAccount {
-            account: MessageAccountInfo {
-                pubkey: self.key,
-                owner: self.owner,
+    /// Supplies a transaction signature so the update is eligible for DLP account filters.
+    pub(crate) fn geyser(&self, slot: u64) -> SubscribeUpdateAccount {
+        SubscribeUpdateAccount {
+            account: Some(SubscribeUpdateAccountInfo {
+                pubkey: self.key.to_bytes().to_vec(),
+                owner: self.owner.to_bytes().to_vec(),
                 lamports: self.lamports,
                 data: self.data.clone().into(),
                 executable: self.executable,
-                rent_epoch: 0,
                 write_version: slot,
-                txn_signature: Some(Default::default()),
-                pre_encoded: Default::default(),
-            },
+                txn_signature: Some(vec![0; 64]),
+                ..Default::default()
+            }),
             slot,
             is_startup: false,
-            bank_id: None,
-            created_at: Default::default(),
-        }))
+            bank_id: Some(slot),
+        }
     }
 }
 
@@ -199,7 +197,7 @@ impl Ata {
         }
     }
 
-    /// DLP-owned application and canonical record images for HTTP or the plugin.
+    /// DLP-owned application and canonical record images for HTTP or gRPC.
     pub(crate) fn delegation(&self) -> [Account; 2] {
         let mut account = Account::from_builder(self.eata, &self.delegated);
         account.owner = delegation_program_api::id();

@@ -1,8 +1,8 @@
 //! Event-driven aperture metrics registered in the default Prometheus registry.
 
 use nucleus::metrics::{
-    HistogramOpts, HistogramTimer, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts, counter, gauge,
-    counter_vec, histogram_vec,
+    HistogramOpts, HistogramTimer, HistogramVec, IntCounter, IntCounterVec, IntGauge, Opts,
+    counter, counter_vec, gauge, histogram_vec,
 };
 use std::sync::OnceLock;
 
@@ -64,7 +64,10 @@ pub(crate) fn yellowstone() -> &'static Yellowstone {
     static METRICS: OnceLock<Yellowstone> = OnceLock::new();
     METRICS.get_or_init(|| Yellowstone {
         active_subscriptions: gauge(
-            Opts::new("mbv_yellowstone_active_subscriptions", "Open Yellowstone Subscribe RPCs"),
+            Opts::new(
+                "mbv_yellowstone_active_subscriptions",
+                "Open Yellowstone Subscribe RPCs",
+            ),
             0,
         ),
         slow_subscriber_disconnects: counter(
@@ -75,7 +78,10 @@ pub(crate) fn yellowstone() -> &'static Yellowstone {
             0,
         ),
         feed_updates: counter(
-            Opts::new("mbv_yellowstone_feed_updates_total", "Updates read from the shared Yellowstone feed before fanout"),
+            Opts::new(
+                "mbv_yellowstone_feed_updates_total",
+                "Updates read from the shared Yellowstone feed before fanout",
+            ),
             0,
         ),
     })

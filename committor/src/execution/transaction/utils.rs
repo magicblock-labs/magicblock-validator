@@ -1,10 +1,10 @@
 use std::time::Duration;
 
+use crate::metrics::settlement::{self, Resolution};
 use mbv_core::{
     intent::BaseActionCallback,
     traits::{ActionError, ActionResult, ActionsCallbackScheduler},
 };
-use crate::metrics::settlement::{self, Resolution};
 use program::outbox::PendingTransaction;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;

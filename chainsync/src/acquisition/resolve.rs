@@ -54,14 +54,13 @@ impl<'engine> Acquisition<'engine> {
                 .fetch(BatchKind::AtaCompanion, &keys, Some(fetched.context_slot))
                 .await?;
             self.count += keys.len() as u64;
-            for (&(pubkey, eata, base), pair) in
-                chunk.iter().zip(companions.accounts.chunks_exact(2))
-            {
-                let Some(delegated) = pair[0].as_ref() else {
+            let (pairs, _) = companions.accounts.as_chunks::<2>();
+            for (&(pubkey, eata, base), [delegated, record]) in chunk.iter().zip(pairs) {
+                let Some(delegated) = delegated.as_ref() else {
                     continue;
                 };
                 let Some((backing, slot, record)) =
-                    ata::accepted_backing(eata, delegated, pair[1].as_ref(), authority)
+                    ata::accepted_backing(eata, delegated, record.as_ref(), authority)
                 else {
                     continue;
                 };

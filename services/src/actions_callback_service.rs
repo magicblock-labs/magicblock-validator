@@ -242,7 +242,10 @@ fn callback_metrics() -> &'static IntCounterVec {
     static CALLBACKS: OnceLock<IntCounterVec> = OnceLock::new();
     CALLBACKS.get_or_init(|| {
         let callbacks = counter_vec(
-            Opts::new("mbv_committor_action_callbacks_total", "Action callback events by local lifecycle phase"),
+            Opts::new(
+                "mbv_committor_action_callbacks_total",
+                "Action callback events by local lifecycle phase",
+            ),
             &["phase", "outcome"],
         );
         for &event in Callback::ALL {

@@ -24,8 +24,9 @@ use table_mania::{TableMania, error::TableManiaError};
 use tracing::{error, info};
 
 use crate::{
-    ComputeBudgetConfig, metrics,
+    ComputeBudgetConfig,
     execution::preparation::cleanup_resources::CleanupResources,
+    metrics,
     shared::tasks::{
         Task,
         buffer_task::{BufferCleanup, BufferPreparation},
@@ -73,19 +74,15 @@ impl Preparator {
                 _ => None,
             })
             .collect();
-        let tasks = strategy.tasks.iter().map(|task| async move {
-            let _timer = metrics::time_task(task);
-            self.prepare_task(authority, task, strategy.uniqueness_nonce).await
-        });
-        let tables = async {
-            let _timer = metrics::time_alt();
-            self.prepare_lookup_tables(
-                authority,
-                &strategy.lookup_tables_keys,
-                &mut cleanup.alt_reservation,
-            )
-            .await
-        };
+        let tasks = strategy
+            .tasks
+            .iter()
+            .map(|task| self.prepare_task(authority, task, strategy.uniqueness_nonce));
+        let tables = self.prepare_lookup_tables(
+            authority,
+            &strategy.lookup_tables_keys,
+            &mut cleanup.alt_reservation,
+        );
 
         let (tasks, tables) = join(join_all(tasks), tables).await;
         tasks
@@ -101,7 +98,7 @@ impl Preparator {
         task: &Task,
         uniqueness_nonce: Option<u64>,
     ) -> Result<(), BufferExecutionError> {
-        let _timer = metrics::observe_committor_intent_task_preparation_time(task);
+        let _timer = metrics::time_task(task);
         let Task::CommitFinalize(task) = task else {
             return Ok(());
         };
@@ -300,7 +297,7 @@ impl Preparator {
         lookup_table_keys: &[Pubkey],
         reserved: &mut HashSet<Pubkey>,
     ) -> DeliveryPreparatorResult<Vec<AddressLookupTableAccount>, InternalError> {
-        let _timer = metrics::observe_committor_intent_alt_preparation_time();
+        let _timer = metrics::time_alt();
         if lookup_table_keys.is_empty() {
             return Ok(vec![]);
         }

@@ -29,8 +29,9 @@ struct PendingAccount {
 impl PendingAccount {
     /// Builds Engine account state from the application update and its matching record.
     fn resolve(self, record: PendingRecord) -> Delegation {
-        let account =
-            AccountBuilder::default().lamports(self.update.lamports).data(self.update.data.to_vec());
+        let account = AccountBuilder::default()
+            .lamports(self.update.lamports)
+            .data(Vec::from(self.update.data));
         Delegation {
             pubkey: self.pubkey,
             account: delegation::account(account, &record.metadata),

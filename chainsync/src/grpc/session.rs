@@ -397,13 +397,17 @@ impl Session {
         {
             let owner = super::pubkey(&account.owner)?;
             // Keep DLP-owned data for delegation matching after forwarding the account update.
-            let data = if candidate { account.data.clone() } else { mem::take(&mut account.data) };
+            let data = if candidate {
+                account.data.to_vec()
+            } else {
+                Vec::from(mem::take(&mut account.data))
+            };
             let image = AccountBuilder::default()
                 .owner(owner)
                 .lamports(account.lamports)
                 .executable(account.executable)
                 .slot(slot)
-                .data(data.to_vec());
+                .data(data);
             let event = Event::Update {
                 stream: self.id,
                 sub: desired.sub,
@@ -414,6 +418,9 @@ impl Session {
         if !candidate || account.lamports == 0 {
             return Ok(());
         }
+        // Yellowstone can borrow an unaligned protobuf field; DLP's zero-copy decoders
+        // expect account data in an owned buffer, as provided by HTTP.
+        account.data = Vec::from(mem::take(&mut account.data)).into();
         let request = UndelegationRequest::try_from_bytes_with_discriminator(&account.data)
             .ok()
             .map(|request| request.delegated_account)

@@ -1,8 +1,8 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
-use chainlink::ProdChainlink;
+use chainsync::{ChainSync, ChainSyncConfig, GrpcStreamConfig, WebSocketConfig};
 use config::config::aperture::ApertureConfig;
 use engine::testkit::TestEngine;
 use futures::{SinkExt, StreamExt};
@@ -24,7 +24,19 @@ use yellowstone_grpc_proto::geyser::{
 async fn official_client_receives_native_yellowstone_updates() {
     let mut engine = TestEngine::new().await;
     let account = store_v42(&engine, 0, AccountMode::Magic);
-    let chainlink = Arc::new(ProdChainlink::try_new((*engine).clone(), None).unwrap());
+    let mut shutdown = ShutdownManager::default();
+    let unavailable = "http://127.0.0.1:1";
+    let sync_config = ChainSyncConfig {
+        aml: None,
+        http: vec![unavailable.parse().unwrap()],
+        websocket: WebSocketConfig(Vec::new()),
+        grpc: vec![GrpcStreamConfig {
+            endpoint: unavailable.parse().unwrap(),
+            token: None,
+            duplication_delay: Duration::from_secs(1),
+        }],
+    };
+    let chainsync = ChainSync::new((*engine).clone(), sync_config, &mut shutdown).unwrap();
     let config = ApertureConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         yellowstone_listen: Some("127.0.0.1:0".parse().unwrap()),
@@ -32,13 +44,12 @@ async fn official_client_receives_native_yellowstone_updates() {
     let aperture = Aperture::bind(
         &config,
         (*engine).clone(),
-        chainlink,
+        chainsync,
         Duration::from_millis(100),
     )
     .await
     .unwrap();
     let endpoint = format!("http://{}", aperture.yellowstone_addr().unwrap());
-    let mut shutdown = ShutdownManager::default();
     shutdown.spawn_async(Service::Rpc, |stop| aperture.run(stop));
 
     tokio::time::timeout(Duration::from_secs(15), async {

@@ -15,7 +15,7 @@ use tokio::{
 };
 use tokio_rustls::{
     TlsConnector,
-    rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName},
+    rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName},
 };
 use url::{Host, Position, Url};
 use webpki_roots::TLS_SERVER_ROOTS;
@@ -33,7 +33,7 @@ pub(super) const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
 /// Shared TLS configuration, initialized only for secure endpoints.
 static TLS: LazyLock<TlsResult<TlsConnector, tokio_rustls::rustls::Error>> = LazyLock::new(|| {
-    let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(RootCertStore::from_iter(TLS_SERVER_ROOTS.iter().cloned()))
         .with_no_client_auth();

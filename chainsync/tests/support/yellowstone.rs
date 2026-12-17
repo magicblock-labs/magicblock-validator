@@ -1,12 +1,11 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     pin::Pin,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use engine::testkit::TestEngine;
-use futures::{Stream, stream};
+use futures::{Stream, future::Either, stream};
 use mbv_core::token_programs::EATA_PROGRAM_ID;
 use nucleus::testkit::V42_ID;
 use solana_account::{AccountMode, AccountSharedData, ReadableAccount};
@@ -15,19 +14,20 @@ use solana_sdk_ids::sysvar::clock;
 use tokio::{net::TcpListener, sync::broadcast};
 use tokio_stream::wrappers::TcpListenerStream;
 use url::Url;
-use yellowstone_grpc_geyser::plugin::{
-    filter::{Filter, limits::FilterLimits, name::FilterNames},
-    message::{CommitmentLevel, Message, MessageBlockMeta, MessageTransaction, MessageTransactionInfo},
-};
 use yellowstone_grpc_proto::{
-    prelude::{Message as TransactionMessage, *, geyser_server::{Geyser, GeyserServer}},
-    prost::Message as _,
+    cuckoo::CuckooFilter,
+    prelude::{
+        Message as TransactionMessage,
+        geyser_server::{Geyser, GeyserServer},
+        subscribe_update::UpdateOneof,
+        *,
+    },
     tonic::{self, Request, Response, Status, Streaming},
 };
 
 use super::{Account, LOOPBACK, REPLAY_SLOT, Tasks, delegation, within};
 
-type Batch = Arc<Vec<Message>>;
+type Batch = Arc<Vec<UpdateOneof>>;
 
 #[derive(Clone)]
 struct Feed {
@@ -35,7 +35,7 @@ struct Feed {
     history: Arc<Mutex<BTreeMap<u64, Batch>>>,
 }
 
-/// Loopback upstream with scripted history and Yellowstone's real subscription filters.
+/// Loopback upstream with scripted history and filter replacement.
 pub(crate) struct Server {
     pub(crate) endpoint: Url,
     feed: Feed,
@@ -70,24 +70,32 @@ impl Server {
 
     /// Publishes a confirmed slot and retains it for later subscribers.
     pub(crate) async fn seed(&self, slot: u64, accounts: &[Account]) {
-        let mut messages: Vec<_> = accounts.iter().map(|account| account.geyser(slot)).collect();
-        messages.push(Message::BlockMeta(Arc::new(MessageBlockMeta {
-            block_meta: SubscribeUpdateBlockMeta { slot, ..Default::default() },
-            created_at: Default::default(),
-        })));
+        let mut messages: Vec<_> = accounts
+            .iter()
+            .map(|account| UpdateOneof::Account(account.geyser(slot)))
+            .collect();
+        messages.push(UpdateOneof::BlockMeta(SubscribeUpdateBlockMeta {
+            slot,
+            ..Default::default()
+        }));
         let messages = Arc::new(messages);
         let mut history = self.feed.history.lock().unwrap();
         history.insert(slot, messages.clone());
         let _ = self.feed.live.send(messages);
     }
 
-    fn broadcast(&self, messages: Vec<Message>) {
+    fn broadcast(&self, messages: Vec<UpdateOneof>) {
         let _ = self.feed.live.send(Arc::new(messages));
     }
 
     /// Controlled confirmed delivery, deliberately bypassing reconstruction and replay storage.
     pub(crate) fn confirmed(&self, slot: u64, accounts: &[Account]) {
-        self.broadcast(accounts.iter().map(|account| account.geyser(slot)).collect());
+        self.broadcast(
+            accounts
+                .iter()
+                .map(|account| UpdateOneof::Account(account.geyser(slot)))
+                .collect(),
+        );
     }
 
     /// A terminal protocol violation ends ChainSync's outer stream attempt rather than reconnecting internally.
@@ -155,27 +163,20 @@ impl Server {
         self.broadcast(vec![Self::transaction(slot, transaction, meta)]);
     }
 
-    /// Supplies upstream filter keys as well as the wire transaction, including malformed scenarios.
-    fn transaction(slot: u64, transaction: Transaction, meta: TransactionStatusMeta) -> Message {
-        let mut transaction = MessageTransactionInfo {
-            signature: Default::default(),
-            is_vote: false,
-            transaction,
-            meta,
-            index: 0,
-            account_keys: Default::default(),
-            pre_encoded: Default::default(),
-            token_owners_all: Default::default(),
-            token_owners_changed: Default::default(),
-        };
-        transaction.fill_account_keys().unwrap();
-        transaction.account_keys.insert(delegation_program_api::id());
-        Message::Transaction(Arc::new(MessageTransaction {
-            transaction,
+    fn transaction(
+        slot: u64,
+        transaction: Transaction,
+        meta: TransactionStatusMeta,
+    ) -> UpdateOneof {
+        UpdateOneof::Transaction(SubscribeUpdateTransaction {
+            transaction: Some(SubscribeUpdateTransactionInfo {
+                transaction: Some(transaction),
+                meta: Some(meta),
+                ..Default::default()
+            }),
             slot,
-            created_at: Default::default(),
             bank_id: slot,
-        }))
+        })
     }
 
     /// On a ready stream, this materialization follows earlier lifecycle events through the serialized worker.
@@ -206,41 +207,46 @@ impl Geyser for Feed {
         request: Request<Streaming<SubscribeRequest>>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let mut requests = request.into_inner();
-        let first = requests.message().await?.ok_or_else(|| Status::invalid_argument("missing subscription"))?;
+        let first = requests
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("missing subscription"))?;
         let (mut live, replay) = {
             let history = self.history.lock().unwrap();
-            let replay: Vec<_> = first.from_slot.into_iter()
+            let replay: Vec<_> = first
+                .from_slot
+                .into_iter()
                 .flat_map(|slot| history.range(slot..).map(|(_, batch)| batch.clone()))
                 .collect();
             (self.live.subscribe(), replay)
         };
-        let mut names = FilterNames::new(256, 16, Duration::from_secs(1));
-        let limits = FilterLimits::default();
-        let mut filter = Filter::new(&first, &limits, &mut names)
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let mut filters = Filters::new(first);
         let stream = async_stream::try_stream! {
             for batch in replay {
-                for update in updates(&filter, &batch) {
+                for update in batch.iter().filter_map(|item| filters.update(item)) {
                     yield update;
                 }
             }
             loop {
-                tokio::select! {
-                    request = requests.message() => {
+                let event = tokio::select! {
+                    request = requests.message() => Either::Left(request),
+                    batch = live.recv() => Either::Right(batch),
+                };
+                match event {
+                    Either::Left(request) => {
                         let Some(request) = request? else { break };
                         if let Some(ping) = request.ping {
                             yield SubscribeUpdate {
-                                update_oneof: Some(subscribe_update::UpdateOneof::Pong(SubscribeUpdatePong { id: ping.id })),
+                                update_oneof: Some(UpdateOneof::Pong(SubscribeUpdatePong { id: ping.id })),
                                 ..Default::default()
                             };
                             continue;
                         }
-                        filter = Filter::new(&request, &limits, &mut names)
-                            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                        filters = Filters::new(request);
                     }
-                    batch = live.recv() => {
+                    Either::Right(batch) => {
                         let batch = batch.map_err(|error| Status::unavailable(error.to_string()))?;
-                        for update in updates(&filter, &batch) {
+                        for update in batch.iter().filter_map(|item| filters.update(item)) {
                             yield update;
                         }
                     }
@@ -251,19 +257,22 @@ impl Geyser for Feed {
     }
 
     async fn subscribe_deshred(
-        &self, _: Request<Streaming<SubscribeDeshredRequest>>,
+        &self,
+        _: Request<Streaming<SubscribeDeshredRequest>>,
     ) -> Result<Response<Self::SubscribeDeshredStream>, Status> {
         Err(Status::unimplemented("fixture only serves subscriptions"))
     }
 
     async fn subscribe_gossip(
-        &self, _: Request<SubscribeGossipRequest>,
+        &self,
+        _: Request<SubscribeGossipRequest>,
     ) -> Result<Response<Self::SubscribeGossipStream>, Status> {
         Err(Status::unimplemented("fixture only serves subscriptions"))
     }
 
     async fn subscribe_replay_info(
-        &self, _: Request<SubscribeReplayInfoRequest>,
+        &self,
+        _: Request<SubscribeReplayInfoRequest>,
     ) -> Result<Response<SubscribeReplayInfoResponse>, Status> {
         Err(Status::unimplemented("fixture only serves subscriptions"))
     }
@@ -273,40 +282,105 @@ impl Geyser for Feed {
     }
 
     async fn get_latest_blockhash(
-        &self, _: Request<GetLatestBlockhashRequest>,
+        &self,
+        _: Request<GetLatestBlockhashRequest>,
     ) -> Result<Response<GetLatestBlockhashResponse>, Status> {
         Err(Status::unimplemented("fixture only serves subscriptions"))
     }
 
     async fn get_block_height(
-        &self, _: Request<GetBlockHeightRequest>,
+        &self,
+        _: Request<GetBlockHeightRequest>,
     ) -> Result<Response<GetBlockHeightResponse>, Status> {
         Err(Status::unimplemented("fixture only serves subscriptions"))
     }
 
-    async fn get_slot(&self, _: Request<GetSlotRequest>) -> Result<Response<GetSlotResponse>, Status> {
+    async fn get_slot(
+        &self,
+        _: Request<GetSlotRequest>,
+    ) -> Result<Response<GetSlotResponse>, Status> {
         Err(Status::unimplemented("fixture only serves subscriptions"))
     }
 
     async fn is_blockhash_valid(
-        &self, _: Request<IsBlockhashValidRequest>,
+        &self,
+        _: Request<IsBlockhashValidRequest>,
     ) -> Result<Response<IsBlockhashValidResponse>, Status> {
         Err(Status::unimplemented("fixture only serves subscriptions"))
     }
 
     async fn get_version(
-        &self, _: Request<GetVersionRequest>,
+        &self,
+        _: Request<GetVersionRequest>,
     ) -> Result<Response<GetVersionResponse>, Status> {
         Err(Status::unimplemented("fixture only serves subscriptions"))
     }
 }
 
-fn updates<'a>(filter: &'a Filter, batch: &'a [Message]) -> impl Iterator<Item = SubscribeUpdate> + 'a {
-    batch.iter().flat_map(|message| {
-        filter.get_updates(message, Some(CommitmentLevel::Confirmed))
-            .into_iter()
-            .map(|update| SubscribeUpdate::decode(update.encode_to_vec().as_slice()).unwrap())
-    })
+/// Evaluates the filter fields used by ChainSync against the scripted wire updates.
+struct Filters {
+    request: SubscribeRequest,
+    cuckoo: HashMap<String, CuckooFilter<[u8; 32]>>,
+}
+
+impl Filters {
+    fn new(request: SubscribeRequest) -> Self {
+        let cuckoo = request
+            .accounts
+            .iter()
+            .filter_map(|(name, filter)| {
+                filter
+                    .cuckoo_accounts_filter
+                    .as_ref()
+                    .map(|filter| (name.clone(), CuckooFilter::from(filter)))
+            })
+            .collect();
+        Self { request, cuckoo }
+    }
+
+    fn update(&self, item: &UpdateOneof) -> Option<SubscribeUpdate> {
+        let filters: Vec<_> = match item {
+            UpdateOneof::Account(update) => {
+                let account = update.account.as_ref().unwrap();
+                let key: [u8; 32] = account.pubkey.as_slice().try_into().unwrap();
+                let key_str = Pubkey::new_from_array(key).to_string();
+                let owner = Pubkey::try_from(account.owner.as_slice()).unwrap().to_string();
+                self.request
+                    .accounts
+                    .iter()
+                    .filter(|(name, filter)| {
+                        (filter.account.is_empty() || filter.account.contains(&key_str))
+                            && (filter.owner.is_empty() || filter.owner.contains(&owner))
+                            && filter
+                                .nonempty_txn_signature
+                                .is_none_or(|required| required == account.txn_signature.is_some())
+                            && self.cuckoo.get(*name).is_none_or(|filter| filter.contains(&key))
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            }
+            UpdateOneof::BlockMeta(_) => self.request.blocks_meta.keys().cloned().collect(),
+            UpdateOneof::Transaction(_) => {
+                // Every scripted transaction (including the malformed one) represents a DLP notification.
+                let dlp = delegation_program_api::id().to_string();
+                self.request
+                    .transactions
+                    .iter()
+                    .filter(|(_, filter)| filter.account_include.contains(&dlp))
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            }
+            _ => return None,
+        };
+        if filters.is_empty() {
+            return None;
+        }
+        Some(SubscribeUpdate {
+            filters,
+            update_oneof: Some(item.clone()),
+            ..Default::default()
+        })
+    }
 }
 
 /// Observed materialization and the last broadcast slot, which may still have an update in flight.

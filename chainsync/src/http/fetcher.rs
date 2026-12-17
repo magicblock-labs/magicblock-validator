@@ -109,7 +109,8 @@ impl Fetcher {
         let mut failures = 0;
         while let Some((index, provider)) = self.available(deadline).await {
             let end = (Instant::now() + ATTEMPT).min(deadline);
-            let result = self.attempt(provider, body.clone(), end, keys.len(), min_context_slot).await;
+            let result =
+                self.attempt(provider, body.clone(), end, keys.len(), min_context_slot).await;
             let outcome = result.as_ref().err().map_or(Outcome::Success, Error::outcome);
             metrics::http_attempt(outcome);
             let hostname = provider.url.host_str();
@@ -202,7 +203,10 @@ impl Fetcher {
         }
         let context_slot = result.context.slot;
         if context_slot < min_context_slot {
-            return Err(Error::StaleContext { slot: context_slot, min_context_slot });
+            return Err(Error::StaleContext {
+                slot: context_slot,
+                min_context_slot,
+            });
         }
         let mut accounts = Vec::with_capacity(expected);
         for account in result.value {

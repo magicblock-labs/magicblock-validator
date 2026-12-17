@@ -2,7 +2,7 @@
 
 use engine::{AccountAccessor, Engine, EngineError};
 use solana_account::{AccountBuilder, AccountMode};
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_loader_v3_interface::get_program_data_address;
 use solana_pubkey::Pubkey;
 use solana_transaction_error::TransactionError;

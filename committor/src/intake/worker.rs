@@ -1,5 +1,8 @@
+use crate::metrics::{
+    self,
+    settlement::{self, Placement},
+};
 use crate::{execution::queue::IntentQueue, shared::outbox::outbox_client::InternalOutboxClient};
-use crate::metrics::{self, settlement::{self, Placement}};
 use mbv_core::intent::outbox::outbox_intent_pda_with_bump;
 use mbv_core::intent::{BaseAction, CommitType, MagicIntentBundle, UndelegateType};
 use program::outbox_intent_bundles::OutboxIntentBundle;

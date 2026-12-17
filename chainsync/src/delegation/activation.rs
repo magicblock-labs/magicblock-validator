@@ -2,12 +2,18 @@
 
 use std::collections::BTreeMap;
 
-use delegation_program_api::{Decrypt, args::PostDelegationActions};
+use delegation_program_api::{
+    Decrypt,
+    args::PostDelegationActions,
+    decrypt::DecryptError,
+    encryption::{ed25519_pubkey_to_x25519, ed25519_secret_to_x25519},
+};
 use engine::{AccountAccessor, PostFinalize};
 use mbv_core::token_programs::EATA_PROGRAM_ID;
 use solana_account::{AccountBuilder, AccountMode};
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
+use solana_signer::Signer;
 use tracing::{error, warn};
 
 use super::{Delegation, activation_superseded, appended, undelegation_action};
@@ -60,7 +66,11 @@ impl ChainSync {
             return Ok(None);
         }
         let actions = borsh::from_slice::<PostDelegationActions>(payload)?;
-        Ok(Some(actions.decrypt_with_keypair(self.engine.signer())?))
+        let signer = self.engine.signer();
+        let secret = ed25519_secret_to_x25519(&signer.to_bytes()).map_err(DecryptError::from)?;
+        let public =
+            ed25519_pubkey_to_x25519(signer.pubkey().as_array()).map_err(DecryptError::from)?;
+        Ok(Some(actions.decrypt(&public, &secret)?))
     }
 
     /// Completes a prepared delegation after its dependencies are acquired. This is shared by

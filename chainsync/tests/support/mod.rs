@@ -24,7 +24,7 @@ use super::chainsync::{
 };
 
 /// Owns fixture tasks and cancels their entire I/O flow, including held replies.
-/// Cleanup joins all tasks, so none outlive the scenario or its plugin guard.
+/// Cleanup joins all tasks, so none outlive the scenario.
 #[derive(Clone, Default)]
 struct Tasks {
     cancel: CancellationToken,
@@ -62,9 +62,9 @@ pub(crate) const LOOPBACK: &str = "127.0.0.1:0";
 pub(crate) const UNAVAILABLE: &str = "http://127.0.0.1:1";
 pub(crate) const RPC_VERSION: &str = "2.0";
 pub(crate) const SERVICE_ERROR: &str = "unavailable";
-/// Short real-time rebuild interval for plugin-backed coverage scenarios.
+/// Short real-time rebuild interval for gRPC coverage scenarios.
 pub(crate) const DUPLICATION_DELAY: Duration = Duration::from_millis(5);
-/// Initial plugin history and opening checkpoint ensure the two-slot replay lookback is available.
+/// Initial history and opening checkpoint ensure the two-slot replay lookback is available.
 pub(crate) const REPLAY_SLOT: u64 = 1;
 pub(crate) const START_SLOT: u64 = REPLAY_SLOT + 2;
 pub(crate) const READY_SLOT: u64 = START_SLOT + 1;

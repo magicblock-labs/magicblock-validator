@@ -59,7 +59,7 @@ fn account_info(data: u8) -> SubscribeUpdateAccountInfo {
     }
 }
 
-/// Policy-only session with a ten-second delay; transport tests use the real plugin separately.
+/// Policy-only session with a ten-second delay; transport tests open a loopback stream.
 fn session(engine: Engine, events: mpsc::Sender<Event>) -> Session {
     Session::new(
         0,
@@ -292,9 +292,9 @@ async fn only_clock_advances_watermark_and_only_canonical_requests_emit_events()
     engine.close().await;
 }
 
-/// The plugin replays Clock, retained accounts, DLP-owned accounts, and the block checkpoint.
+/// The opening request selects Clock, retained and DLP accounts, and the block checkpoint during replay.
 #[tokio::test]
-async fn plugin_applies_account_and_dlp_filters_and_preserves_clock_after_rebuild() {
+async fn replay_filters_accounts_and_preserves_clock_after_rebuild() {
     let engine = TestEngine::new().await;
     let server = Server::new().await;
     let (events, _rx) = mpsc::channel(EVENT_CAPACITY);

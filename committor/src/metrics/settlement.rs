@@ -11,7 +11,7 @@ macro_rules! labels {
         impl $name {
             const ALL: &[Self] = &[$(Self::$variant),+];
 
-            const fn value(self) -> &'static str {
+            pub(crate) const fn value(self) -> &'static str {
                 match self { $(Self::$variant => $label),+ }
             }
         }
@@ -32,7 +32,10 @@ labels!(Resolution {
 
 const PATHS: [&str; 2] = ["native", "alt"];
 const SEND_RETRY_REASONS: [SendRetry; 4] = [
-    SendRetry::Transport, SendRetry::ServerError, SendRetry::RateLimited, SendRetry::UnhealthyRpc,
+    SendRetry::Transport,
+    SendRetry::ServerError,
+    SendRetry::RateLimited,
+    SendRetry::UnhealthyRpc,
 ];
 
 fn retry_label(reason: SendRetry) -> &'static str {
@@ -59,30 +62,62 @@ fn metrics() -> &'static Metrics {
     static METRICS: OnceLock<Metrics> = OnceLock::new();
     METRICS.get_or_init(|| {
         let metrics = Metrics {
-            mix: counter_vec(Opts::new(
-                "mbv_committor_intent_mix_total", "Newly accepted intent bundles by requested work",
-            ), &["actions", "callbacks"]),
-            actions: counter_vec(Opts::new(
-                "mbv_committor_base_actions_requested_total", "Base actions in newly accepted intent bundles",
-            ), &["placement"]),
-            send_retries: counter_vec(Opts::new(
-                "mbv_committor_settlement_send_retries_total", "Base settlement sends retried with the same signature after an RPC failure",
-            ), &["reason"]),
-            repairs: counter_vec(Opts::new(
-                "mbv_committor_settlement_repairs_total", "Settlement repairs selected after rejection, not transaction dispatches",
-            ), &["reason"]),
-            intent_retries: counter(Opts::new(
-                "mbv_committor_settlement_intent_retries_total", "Transient intent failures admitted for retry",
-            ), 0),
-            resolutions: counter_vec(Opts::new(
-                "mbv_committor_settlement_signature_resolutions_total", "Completed pending-signature resolutions",
-            ), &["outcome"]),
-            receipts: counter_vec(Opts::new(
-                "mbv_committor_settlement_receipt_write_failures_total", "Failed ER settlement receipt writes",
-            ), &["base_confirmed"]),
-            preparation: counter_vec(Opts::new(
-                "mbv_committor_settlement_preparation_attempts_total", "Settlement transaction preparation attempts started by path",
-            ), &["path"]),
+            mix: counter_vec(
+                Opts::new(
+                    "mbv_committor_intent_mix_total",
+                    "Newly accepted intent bundles by requested work",
+                ),
+                &["actions", "callbacks"],
+            ),
+            actions: counter_vec(
+                Opts::new(
+                    "mbv_committor_base_actions_requested_total",
+                    "Base actions in newly accepted intent bundles",
+                ),
+                &["placement"],
+            ),
+            send_retries: counter_vec(
+                Opts::new(
+                    "mbv_committor_settlement_send_retries_total",
+                    "Base settlement sends retried with the same signature after an RPC failure",
+                ),
+                &["reason"],
+            ),
+            repairs: counter_vec(
+                Opts::new(
+                    "mbv_committor_settlement_repairs_total",
+                    "Settlement repairs selected after rejection, not transaction dispatches",
+                ),
+                &["reason"],
+            ),
+            intent_retries: counter(
+                Opts::new(
+                    "mbv_committor_settlement_intent_retries_total",
+                    "Transient intent failures admitted for retry",
+                ),
+                0,
+            ),
+            resolutions: counter_vec(
+                Opts::new(
+                    "mbv_committor_settlement_signature_resolutions_total",
+                    "Completed pending-signature resolutions",
+                ),
+                &["outcome"],
+            ),
+            receipts: counter_vec(
+                Opts::new(
+                    "mbv_committor_settlement_receipt_write_failures_total",
+                    "Failed ER settlement receipt writes",
+                ),
+                &["base_confirmed"],
+            ),
+            preparation: counter_vec(
+                Opts::new(
+                    "mbv_committor_settlement_preparation_attempts_total",
+                    "Settlement transaction preparation attempts started by path",
+                ),
+                &["path"],
+            ),
         };
         for labels in [["none", "none"], ["present", "none"], ["present", "present"]] {
             metrics.mix.with_label_values(&labels);
@@ -143,7 +178,8 @@ pub(crate) fn resolution(outcome: Resolution) {
 }
 
 pub(crate) fn receipt_write_failed(base_confirmed: bool) {
-    metrics().receipts
+    metrics()
+        .receipts
         .with_label_values(&[if base_confirmed { "true" } else { "false" }])
         .inc();
 }

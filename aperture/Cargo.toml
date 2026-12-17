@@ -66,7 +66,7 @@ tracing = { workspace = true }
 wincode = { workspace = true }
 
 [dev-dependencies]
-# Exercise Geyser delivery with real Engine execution and a fake plugin.
+# Exercise native Yellowstone delivery with real Engine execution.
 engine = { workspace = true, features = ["testkit"] }
 keeper = { workspace = true, features = ["testkit"] }
 v42-calculator-interface = { workspace = true }

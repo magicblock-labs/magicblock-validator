@@ -5,12 +5,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use crate::metrics;
 use async_stream::try_stream;
 use futures::{
     Stream, StreamExt,
     stream::{Fuse, FusedStream},
 };
-use crate::metrics;
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{Instant, MissedTickBehavior, interval_at},
