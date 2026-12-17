@@ -271,6 +271,9 @@ async fn intent_execution_preserves_recovery_and_completion() {
                     (0, 0, 0),
                     |(commits, undelegations, actions), task| match task {
                         Task::Commit(_) => (commits + 1, undelegations, actions),
+                        Task::CommitMany(task) => {
+                            (commits + task.commits.len(), undelegations, actions)
+                        }
                         Task::ResizeDelegatedAccount(_) => (commits, undelegations, actions),
                         Task::Undelegate(_) => (commits, undelegations + 1, actions),
                         Task::BaseAction(_) => (commits, undelegations, actions + 1),

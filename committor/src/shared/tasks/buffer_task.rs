@@ -15,7 +15,10 @@ use wheels::DataLayoutError;
 
 use crate::shared::{
     account_state::DelegationVersion,
-    tasks::{checked_v2_commit_seq, commit_delivery::CommitDelivery, commit_task::CommitTask},
+    tasks::{
+        checked_v2_commit_seq, commit_delivery::CommitDelivery, commit_many_task::CommitManyTask,
+        commit_task::CommitTask,
+    },
     transaction::MAX_WRITE_CHUNK_SIZE,
 };
 
@@ -47,6 +50,24 @@ impl BufferPreparation {
             buffer_data,
             chunks,
         })
+    }
+
+    pub(crate) fn from_commit_many(
+        task: &CommitManyTask,
+        authority: &Pubkey,
+    ) -> Result<Option<Self>, DataLayoutError> {
+        if !task.is_buffer() {
+            return Ok(None);
+        }
+        let buffer_data = task.staged_payload(authority)?;
+        let chunks = Chunks::from_data_length(buffer_data.len(), MAX_WRITE_CHUNK_SIZE);
+        Ok(Some(Self {
+            version: DelegationVersion::V2 { cluster: task.cluster },
+            commit_id: task.payload_generation()?,
+            pubkey: Pubkey::new_from_array(task.buffer_id()),
+            chunks,
+            buffer_data,
+        }))
     }
 
     /// Returns initialization [`Instruction`]
