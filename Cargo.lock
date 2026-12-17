@@ -3406,6 +3406,7 @@ dependencies = [
  "magicblock-metrics",
  "parking_lot",
  "scc",
+ "serde_json",
  "solana-account",
  "solana-account-decoder",
  "solana-account-decoder-client-types",

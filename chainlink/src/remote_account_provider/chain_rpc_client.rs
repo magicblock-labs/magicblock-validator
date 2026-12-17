@@ -1,6 +1,7 @@
 use std::{str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
+use json::json;
 use solana_account::Account;
 use solana_account_decoder_client_types::UiAccount;
 use solana_commitment_config::CommitmentConfig;
@@ -9,6 +10,7 @@ use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use solana_rpc_client_api::{
     client_error,
     config::{RpcAccountInfoConfig, RpcProgramAccountsConfig},
+    request::RpcRequest,
     response::{Response, RpcResult},
 };
 
@@ -69,6 +71,14 @@ fn decode_account(account: Option<UiAccount>) -> client_error::Result<Option<Acc
         .transpose()
 }
 
+fn strip_rpc_url(mut error: client_error::Error) -> client_error::Error {
+    // Provider URLs may contain credentials; keep the error kind and status without the URL.
+    if let client_error::ErrorKind::Reqwest(source) = *error.kind {
+        *error.kind = source.without_url().into();
+    }
+    error
+}
+
 #[async_trait]
 impl ChainRpcClient for ChainRpcClientImpl {
     fn commitment(&self) -> CommitmentConfig {
@@ -84,7 +94,15 @@ impl ChainRpcClient for ChainRpcClientImpl {
         pubkey: &Pubkey,
         config: RpcAccountInfoConfig,
     ) -> RpcResult<Option<Account>> {
-        let resp = self.rpc_client.get_ui_account_with_config(pubkey, config).await?;
+        // The SDK helper wraps upstream errors as AccountNotFound and loses their type.
+        let resp: Response<Option<UiAccount>> = self
+            .rpc_client
+            .send(
+                RpcRequest::GetAccountInfo,
+                json!([pubkey.to_string(), config]),
+            )
+            .await
+            .map_err(strip_rpc_url)?;
         Ok(Response {
             context: resp.context,
             value: decode_account(resp.value)?,
@@ -95,7 +113,11 @@ impl ChainRpcClient for ChainRpcClientImpl {
         pubkeys: &[Pubkey],
         config: RpcAccountInfoConfig,
     ) -> RpcResult<Vec<Option<Account>>> {
-        let resp = self.rpc_client.get_multiple_ui_accounts_with_config(pubkeys, config).await?;
+        let resp = self
+            .rpc_client
+            .get_multiple_ui_accounts_with_config(pubkeys, config)
+            .await
+            .map_err(strip_rpc_url)?;
         Ok(Response {
             context: resp.context,
             value: resp

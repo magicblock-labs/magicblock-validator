@@ -11,6 +11,7 @@ borsh = { workspace = true }
 engine = { workspace = true }
 futures-util = { workspace = true }
 helius-laserstream = { workspace = true }
+json = { workspace = true }
 keeper = { workspace = true }
 lru = { workspace = true }
 aml = { workspace = true }
