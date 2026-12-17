@@ -3,97 +3,19 @@ description: Cache the portable CLI separately from Agave-specific SBF fixtures
 
 inputs:
   dlp-v2:
-    description: Build the DLP scenarios with the validator's locked interface and program
+    description: Build the DLP scenarios with the validator's pinned DLP checkout
     default: "false"
 
 runs:
   using: composite
   steps:
-    - name: Resolve the DLP program revision for compatibility checks
-      id: dlp
-      shell: bash
-      working-directory: redsuite
-      run: |
-        python3 - <<'PYTHON'
-        import os
-        import tomllib
-
-        with open("../magicblock-validator/Cargo.lock", "rb") as f:
-            packages = {p["name"]: p for p in tomllib.load(f)["package"]}
-
-        dlp_source = packages["magicblock-delegation-program-interface"]["source"]
-        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            print(f"revision={dlp_source.rsplit('#', 1)[1]}", file=output)
-        PYTHON
+    - uses: ./magicblock-validator/.github/actions/checkout-dlp
 
     - name: Configure matching DLP program
       if: inputs.dlp-v2 == 'true'
       shell: bash
       run: |
         echo "REDSUITE_DLP_SO=$GITHUB_WORKSPACE/runroot/target/deploy/delegation_program.so" >> "$GITHUB_ENV"
-
-    # Every RedSuite family compiles the workspace, and newer layers use this
-    # checkout as a local dependency. Keep the interface and deployed program on
-    # the exact DLP revision locked by this validator layer.
-    - name: Checkout matching DLP source
-      uses: actions/checkout@v5
-      with:
-        repository: magicblock-labs/delegation-program
-        ref: ${{ steps.dlp.outputs.revision }}
-        path: delegation-program
-        persist-credentials: false
-
-    - name: Use published Wheels release
-      shell: bash
-      working-directory: delegation-program
-      run: |
-        python3 - <<'PYTHON'
-        import re
-        from pathlib import Path
-
-        dependency = 'wheels = "0.1.0-alpha.2"'
-        for manifest in (Path("interface/Cargo.toml"), Path("program/Cargo.toml")):
-            contents = manifest.read_text()
-            contents, replacements = re.subn(
-                r"^wheels = .*$",
-                dependency,
-                contents,
-                count=1,
-                flags=re.MULTILINE,
-            )
-            if replacements != 1:
-                raise SystemExit(f"Wheels dependency was not found in {manifest}")
-            manifest.write_text(contents)
-        PYTHON
-        cargo metadata --format-version 1 >/dev/null
-
-    - name: Use matching DLP interface
-      shell: bash
-      working-directory: redsuite
-      run: |
-        python3 - <<'PYTHON'
-        import re
-        from pathlib import Path
-
-        manifest = Path("Cargo.toml")
-        contents = manifest.read_text()
-        dependency = (
-            'magicblock-delegation-program-interface = '
-            '{ path = "../delegation-program/interface", default-features = false, '
-            'features = ["instruction"] }'
-        )
-        contents, replacements = re.subn(
-            r"^magicblock-delegation-program-interface = \{.*\}$",
-            dependency,
-            contents,
-            count=1,
-            flags=re.MULTILINE,
-        )
-        if replacements != 1:
-            raise SystemExit("RedSuite DLP interface dependency was not found")
-        manifest.write_text(contents)
-        PYTHON
-        cargo metadata --format-version 1 >/dev/null
 
     - name: Resolve RedSuite build inputs
       id: source
@@ -111,6 +33,8 @@ runs:
         )
         {
           echo "sha=$(git rev-parse HEAD)"
+          echo "dlp=$(git -C ../delegation-program rev-parse HEAD)"
+          echo "sdk=$(git -C ../ephemeral-rollups-sdk rev-parse HEAD)"
           echo "fixtures=$fixtures"
         } >> "$GITHUB_OUTPUT"
 
@@ -120,14 +44,14 @@ runs:
       uses: actions/cache/restore@v6
       with:
         path: redsuite-dist/redsuite
-        key: redsuite-cli-v5-${{ runner.os }}-${{ runner.arch }}-release-portable-${{ steps.source.outputs.sha }}-${{ steps.dlp.outputs.revision }}
+        key: redsuite-cli-v5-${{ runner.os }}-${{ runner.arch }}-release-portable-${{ steps.source.outputs.sha }}-${{ steps.source.outputs.dlp }}-${{ steps.source.outputs.sdk }}
 
     - name: Restore RedSuite fixtures
       id: fixtures
       uses: actions/cache/restore@v6
       with:
         path: redsuite-dist/deploy
-        key: redsuite-fixtures-v6-${{ steps.source.outputs.fixtures }}-${{ steps.dlp.outputs.revision }}-${{ inputs.dlp-v2 }}
+        key: redsuite-fixtures-v6-${{ steps.source.outputs.fixtures }}-${{ steps.source.outputs.dlp }}-${{ steps.source.outputs.sdk }}-${{ inputs.dlp-v2 }}
 
     - uses: ./magicblock-validator/.github/actions/setup-build-env
       id: build-env
