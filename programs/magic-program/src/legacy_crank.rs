@@ -1,9 +1,8 @@
 //! Legacy top-level instruction context for allowlisted scheduled targets.
 use hydra_api::instruction::ephemeral;
 use magic_program_api::CRANK_PROGRAM_ID;
-use solana_instruction::{
-    AccountMeta, Instruction, TRANSACTION_LEVEL_STACK_HEIGHT, error::InstructionError,
-};
+use solana_instruction::{AccountMeta, Instruction, TRANSACTION_LEVEL_STACK_HEIGHT};
+use solana_instruction_error::InstructionError;
 use solana_program_runtime::declare_process_instruction;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;

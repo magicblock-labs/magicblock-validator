@@ -1,7 +1,7 @@
 use mbv_core::traits::ActionError;
 use metrics::metrics;
 use rpc_client::{MagicBlockRpcClientError, utils::TransactionErrorMapper};
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_signature::Signature;
 use solana_transaction_error::TransactionError;
 use tracing::error;

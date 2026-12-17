@@ -1136,7 +1136,7 @@ mod tests {
                 },
                 MockFailureMode::Transient(remaining) => {
                     let should_fail = remaining
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                             value.checked_sub(1)
                         })
                         .is_ok();

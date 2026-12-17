@@ -31,15 +31,15 @@ impl IntentQueue {
         let backlog = self.backlog.lock();
         let schedule_result = if backlog.is_empty() {
             let mut iter = intent_bundles.into_iter();
-            // Treated as regular value not propagated lower
-            #[allow(clippy::result_large_err)]
-            let send_result = iter.try_for_each(|bundle| self.intent_sender.try_send(bundle));
-            match send_result {
-                Ok(_) => Ok(()),
-                Err(TrySendError::Closed(_)) => Err(IntentScheduleError::ChannelClosed),
-                Err(TrySendError::Full(bundle)) => {
-                    let leftovers = std::iter::once(bundle).chain(iter).collect();
-                    backlog.store_intent_bundles(leftovers).map_err(IntentScheduleError::from)
+            loop {
+                let Some(bundle) = iter.next() else { break Ok(()) };
+                match self.intent_sender.try_reserve() {
+                    Ok(permit) => permit.send(bundle),
+                    Err(TrySendError::Closed(())) => break Err(IntentScheduleError::ChannelClosed),
+                    Err(TrySendError::Full(())) => {
+                        let leftovers = std::iter::once(bundle).chain(iter).collect();
+                        break backlog.store_intent_bundles(leftovers).map_err(Into::into);
+                    }
                 }
             }
         } else {
@@ -48,9 +48,7 @@ impl IntentQueue {
 
         schedule_result.inspect_err(|err| {
             error!(error = ?err, "Failed to schedule intent");
-        })?;
-
-        Ok(())
+        })
     }
     pub(crate) async fn schedule(
         &self,

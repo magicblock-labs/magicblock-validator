@@ -1,6 +1,6 @@
 //! Randomized v42 arithmetic that exercises CPI without intentional arithmetic faults.
 
-use rand::Rng;
+use rand::RngExt;
 use v42_calculator_interface::builder::Expr;
 
 /// Keeps intermediate values bounded even for the longest multiplication chain.
@@ -34,7 +34,7 @@ enum Op {
 }
 
 impl Op {
-    fn random(rng: &mut impl Rng) -> Self {
+    fn random(rng: &mut impl RngExt) -> Self {
         match (rng.random(), rng.random()) {
             (false, false) => Self::Add,
             (false, true) => Self::Subtract,
@@ -44,7 +44,7 @@ impl Op {
     }
 
     /// Restricts divisor literals without excluding zero from other operations.
-    fn term(self, rng: &mut impl Rng) -> i64 {
+    fn term(self, rng: &mut impl RngExt) -> i64 {
         match self {
             Self::Divide => {
                 let value = rng.random_range(1..=MAX_TERM);
@@ -64,6 +64,6 @@ impl Op {
     }
 }
 
-fn term(rng: &mut impl Rng) -> i64 {
+fn term(rng: &mut impl RngExt) -> i64 {
     rng.random_range(-MAX_TERM..=MAX_TERM)
 }

@@ -1,6 +1,6 @@
 use magic_program_api::args::{ActionArgs, ShortAccountMeta};
 use serde::{Deserialize, Serialize};
-use solana_program::instruction::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_pubkey::Pubkey;
 pub use types::CommittedAccount;
 use wincode::{SchemaRead, SchemaWrite};
@@ -536,7 +536,7 @@ fn calculate_actions_fee(actions: &[BaseAction]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use solana_program::instruction::InstructionError;
+    use solana_instruction_error::InstructionError;
     use solana_pubkey::Pubkey;
 
     use crate::intent::{

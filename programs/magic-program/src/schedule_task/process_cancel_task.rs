@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use magic_program_api::args::{CancelTaskRequest, TaskRequest};
 use nucleus::tls::TlsManager;
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_log_collector::ic_msg;
 use solana_program_runtime::invoke_context::InvokeContext;
 use solana_pubkey::Pubkey;
@@ -53,7 +53,8 @@ pub(crate) fn process_cancel_task(
 mod test {
     use magic_program_api::instruction::MagicBlockInstruction;
     use solana_account::AccountSharedData;
-    use solana_instruction::{AccountMeta, Instruction, error::InstructionError};
+    use solana_instruction::{AccountMeta, Instruction};
+    use solana_instruction_error::InstructionError;
     use solana_keypair::Keypair;
     use solana_sdk_ids::system_program;
     use solana_signer::Signer;

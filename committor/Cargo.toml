@@ -15,7 +15,6 @@ accountsdb = { workspace = true }
 async-trait = { workspace = true }
 engine = { workspace = true }
 futures-util = { workspace = true }
-lru = { workspace = true }
 chainlink = { workspace = true }
 committor-interface = { workspace = true }
 mbv-core = { workspace = true }
@@ -34,10 +33,10 @@ solana-compute-budget = { workspace = true }
 solana-compute-budget-interface = { workspace = true }
 solana-hash = { workspace = true, features = ["atomic"] }
 solana-instruction = { workspace = true, features = ["wincode"] }
+solana-instruction-error = { workspace = true }
 solana-keypair = { workspace = true }
 solana-message = { workspace = true }
 solana-packet = { workspace = true }
-solana-program = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-rpc-client = { workspace = true }
 solana-rpc-client-api = { workspace = true }

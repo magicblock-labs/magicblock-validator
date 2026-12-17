@@ -30,7 +30,10 @@ pub(crate) async fn acquire_subs<T: ChainRpcClient, U: ChainPubsubClient>(
                     .map(|pubkey| SubscriptionRelease::Pubkey { pubkey, reason }),
             )
             .await;
-            return Err(ChainlinkError::FailedToSubscribeToAccount(pubkey, err));
+            return Err(ChainlinkError::FailedToSubscribeToAccount(
+                pubkey,
+                Box::new(err),
+            ));
         }
         acquired.push(pubkey);
     }

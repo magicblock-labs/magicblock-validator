@@ -81,7 +81,7 @@ pub enum MagicBlockProgramError {
 
 #[cfg(test)]
 mod tests {
-    use solana_instruction::error::InstructionError;
+    use solana_instruction_error::InstructionError;
 
     use super::MagicBlockProgramError;
 

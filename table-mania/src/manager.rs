@@ -952,7 +952,7 @@ impl TableMania {
 #[cfg(test)]
 mod tests {
     use rpc_client::MagicBlockRpcClientError;
-    use solana_instruction::error::InstructionError;
+    use solana_instruction_error::InstructionError;
     use solana_signature::Signature;
     use solana_transaction_error::TransactionError;
 

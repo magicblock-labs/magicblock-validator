@@ -1,48 +1,96 @@
 name: Setup Agave
-description: Install the pinned Agave CLI and optionally restore SBF platform-tools
+description: Install the pinned Agave CLI and standalone SBF tools as needed
 
 inputs:
-  sbf_tools:
-    description: Restore SBF tools when building programs
+  agave_cli:
+    description: Install the Agave CLI
     default: "true"
+  sbf_tools:
+    description: Set up cargo-build-sbf and its platform tools
+    default: "true"
+  sbf_workspace:
+    description: Checkout whose Rust toolchain installs cargo-build-sbf
+    default: magicblock-validator
 
 runs:
   using: composite
   steps:
-    - name: Read Agave pin
+    - name: Resolve Agave and SBF tool versions
       id: version
       shell: bash
+      env:
+        SBF_TOOLS: ${{ inputs.sbf_tools }}
       run: |
         version=$(tr -d '[:space:]' < "$GITHUB_ACTION_PATH/agave-version")
-        echo "version=$version" >> "$GITHUB_OUTPUT"
+        sbf_version=${version#v}
+        {
+          echo "version=$version"
+          echo "sbf-version=$sbf_version"
+          echo "cargo-home=${CARGO_HOME:-$HOME/.cargo}"
+          if [[ "$SBF_TOOLS" == true && "${CI_MBV_SBF_TOOLS_VERSION:-}" != "$sbf_version" ]]; then
+            echo 'setup-sbf=true'
+          fi
+        } >> "$GITHUB_OUTPUT"
 
     - name: Restore Agave CLI
-      id: cli
+      if: inputs.agave_cli == 'true'
       uses: actions/cache@v6
       with:
         path: ~/.local/share/solana
         key: solana-cli-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.version }}
 
-    # cargo-build-sbf downloads its separate compiler into this directory.
+    - name: Ensure Agave CLI is installed
+      if: inputs.agave_cli == 'true'
+      shell: bash
+      env:
+        AGAVE_VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        bin="$HOME/.local/share/solana/install/active_release/bin"
+        cli_version() { "$bin/solana" --version | awk 'NR == 1 {print $2}'; }
+        if [[ "$(cli_version 2>/dev/null || true)" != "${AGAVE_VERSION#v}" ]]; then
+          installer=$(curl -fsSL "https://release.anza.xyz/$AGAVE_VERSION/install")
+          sh -c "$installer"
+        fi
+        if [[ "$(cli_version)" != "${AGAVE_VERSION#v}" ]]; then
+          echo "::error::Expected Agave $AGAVE_VERSION at $bin."
+          exit 1
+        fi
+        echo "$bin" >> "$GITHUB_PATH"
+
+    # Keep the standalone tools separate from the compiler they download.
+    - name: Restore SBF build tools
+      if: steps.version.outputs.setup-sbf == 'true'
+      uses: actions/cache@v6
+      with:
+        path: |
+          ${{ steps.version.outputs.cargo-home }}/bin/cargo-build-sbf
+          ${{ steps.version.outputs.cargo-home }}/bin/cargo-test-sbf
+        key: cargo-build-sbf-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.sbf-version }}
+
     - name: Restore SBF platform-tools
-      if: inputs.sbf_tools == 'true'
+      if: steps.version.outputs.setup-sbf == 'true'
       uses: actions/cache@v6
       with:
         path: ~/.cache/solana
         key: solana-platform-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.version }}
 
-    - name: Add Agave to PATH
+    - name: Ensure SBF build tools are installed
+      if: steps.version.outputs.setup-sbf == 'true'
       shell: bash
-      run: echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
-
-    - name: Ensure Agave CLI is installed
-      shell: bash
+      working-directory: ${{ github.workspace }}/${{ inputs.sbf_workspace }}
       env:
-        CACHE_HIT: ${{ steps.cli.outputs.cache-hit }}
-        AGAVE_VERSION: ${{ steps.version.outputs.version }}
+        SBF_VERSION: ${{ steps.version.outputs.sbf-version }}
+        SBF_INSTALL_ROOT: ${{ steps.version.outputs.cargo-home }}
       run: |
-        if [ "$CACHE_HIT" != true ] || ! command -v cargo-build-sbf >/dev/null 2>&1; then
-          installer=$(curl -fsSL "https://release.anza.xyz/$AGAVE_VERSION/install")
-          sh -c "$installer"
+        # Cargo finds subcommands in CARGO_HOME/bin before searching PATH.
+        bin="$SBF_INSTALL_ROOT/bin"
+        build_version=$("$bin/cargo-build-sbf" --version 2>/dev/null | sed -n '1p') || true
+        test_version=$("$bin/cargo-test-sbf" --version 2>/dev/null | sed -n '1p') || true
+        if [[ "$build_version" != "cargo-build-sbf $SBF_VERSION" || "$test_version" != "cargo-build-sbf $SBF_VERSION" ]]; then
+          # Tool-only cache misses shouldn't require the ER linker's setup.
+          env -u CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS \
+            cargo install cargo-build-sbf --locked --force --version "=$SBF_VERSION" --root "$SBF_INSTALL_ROOT"
         fi
-        cargo-build-sbf --version
+        "$bin/cargo-build-sbf" --version
+        echo "$bin" >> "$GITHUB_PATH"
+        echo "CI_MBV_SBF_TOOLS_VERSION=$SBF_VERSION" >> "$GITHUB_ENV"

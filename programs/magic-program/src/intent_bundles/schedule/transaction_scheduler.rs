@@ -2,8 +2,8 @@ use std::{cell::RefCell, mem, sync::Arc};
 
 use lazy_static::lazy_static;
 use parking_lot::RwLock;
-use solana_account::{AccountSharedData, ReadableAccount, state_traits::StateMut};
-use solana_instruction::error::InstructionError;
+use solana_account::{AccountSharedData, ReadableAccount, WritableAccount};
+use solana_instruction_error::InstructionError;
 use solana_log_collector::ic_msg;
 use solana_program_runtime::invoke_context::InvokeContext;
 use solana_pubkey::Pubkey;
@@ -46,8 +46,7 @@ impl TransactionScheduler {
             InstructionError::GenericError
         })?;
         context.add_scheduled_action(action);
-        context_data.set_state(&context)?;
-        Ok(())
+        context.write_to(context_data.data_as_mut_slice())
     }
 
     pub fn accept_scheduled_base_intent(&self, base_intents: Vec<ScheduledIntentBundle>) {

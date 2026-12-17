@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use magic_program_api::{CALLBACK_PROGRAM_ID, pda::CALLBACK_SIGNER};
-use solana_instruction::{Instruction, error::InstructionError};
+use solana_instruction::Instruction;
+use solana_instruction_error::InstructionError;
 use solana_log_collector::ic_msg;
 use solana_program_runtime::invoke_context::InvokeContext;
 
@@ -91,7 +92,8 @@ mod tests {
     };
     use serial_test::serial;
     use solana_account::AccountSharedData;
-    use solana_instruction::{AccountMeta, error::InstructionError};
+    use solana_instruction::AccountMeta;
+    use solana_instruction_error::InstructionError;
     use solana_program_runtime::{
         invoke_context::mock_process_instruction, solana_sbpf::program::BuiltinFunctionDefinition,
     };

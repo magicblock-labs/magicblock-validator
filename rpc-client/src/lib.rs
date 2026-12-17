@@ -23,7 +23,7 @@ use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTab
 use solana_clock::Slot;
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
 use solana_hash::Hash;
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::{nonblocking::rpc_client::RpcClient, rpc_client::SerializableTransaction};
 use solana_rpc_client_api::{

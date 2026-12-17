@@ -59,3 +59,4 @@ runs:
       run: |
         echo "$INSTALL_DIR/bin" >> "$GITHUB_PATH"
         echo "PROTOC=$INSTALL_DIR/bin/protoc" >> "$GITHUB_ENV"
+        echo 'CI_MBV_PROTOC_READY=true' >> "$GITHUB_ENV"

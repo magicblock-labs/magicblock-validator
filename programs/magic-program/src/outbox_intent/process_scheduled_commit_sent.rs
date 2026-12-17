@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use magic_program_api::{OUTBOX_INTENT_PROGRAM_ID, outbox::SentCommit};
 use mbv_core::intent::outbox::verify_outbox_intent_pda;
 use solana_account::{AccountMode, ReadableAccount, WritableAccount};
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_log_collector::ic_msg;
 use solana_program_runtime::invoke_context::InvokeContext;
 use solana_pubkey::Pubkey;

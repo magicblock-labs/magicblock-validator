@@ -1,0 +1,79 @@
+name: Build or restore v42 calculator
+description: Build the calculator from the locked Engine revision for tests or release
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve locked Engine revision
+      id: engine
+      working-directory: magicblock-validator
+      shell: bash
+      run: |
+        revision=$(python3 - <<'PY'
+        import tomllib
+
+        with open("Cargo.lock", "rb") as lockfile:
+            packages = tomllib.load(lockfile)["package"]
+        source = next(p["source"] for p in packages if p["name"] == "v42-calculator-interface")
+        print(source.rsplit("#", 1)[1])
+        PY
+        )
+        echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+    # Bump the cache version when the SBF build recipe or artifact format changes.
+    - name: Restore v42 calculator
+      id: calculator
+      uses: actions/cache/restore@v6
+      with:
+        path: calculator-dist/v42_calculator_program.so
+        key: >-
+          calculator-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.engine.outputs.revision }}-${{
+            hashFiles('magicblock-validator/.github/actions/setup-solana/agave-version')
+          }}
+
+    - name: Check restored calculator
+      if: steps.calculator.outputs.cache-hit == 'true'
+      id: artifact
+      shell: bash
+      run: |
+        if [[ -s calculator-dist/v42_calculator_program.so ]]; then
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Checkout Engine
+      if: steps.artifact.outputs.ready != 'true'
+      uses: actions/checkout@v5
+      with:
+        repository: magicblock-labs/magicblock-engine
+        ref: ${{ steps.engine.outputs.revision }}
+        path: magicblock-engine
+        persist-credentials: false
+
+    - name: Install Engine Rust toolchain
+      if: steps.artifact.outputs.ready != 'true'
+      working-directory: magicblock-engine
+      shell: bash
+      run: rustup toolchain install
+
+    - uses: ./magicblock-validator/.github/actions/setup-solana
+      if: steps.artifact.outputs.ready != 'true'
+      with:
+        agave_cli: "false"
+        sbf_workspace: magicblock-engine
+
+    - name: Build v42 calculator
+      if: steps.artifact.outputs.ready != 'true'
+      working-directory: magicblock-engine
+      shell: bash
+      run: |
+        env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo build-sbf \
+          --manifest-path programs/v42-calculator-program/Cargo.toml \
+          --arch v3 --sbf-out-dir "$GITHUB_WORKSPACE/calculator-dist" -- --locked
+        test -s "$GITHUB_WORKSPACE/calculator-dist/v42_calculator_program.so"
+
+    - name: Cache v42 calculator
+      if: steps.calculator.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: calculator-dist/v42_calculator_program.so
+        key: ${{ steps.calculator.outputs.cache-primary-key }}

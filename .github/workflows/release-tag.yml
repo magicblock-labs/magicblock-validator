@@ -99,85 +99,12 @@ jobs:
           path: magicblock-validator
           persist-credentials: false
 
-      - name: Resolve locked Engine revision
-        id: engine
-        working-directory: magicblock-validator
-        shell: bash
-        run: |
-          set -euo pipefail
-          revision=$(python3 - <<'PY'
-          import tomllib
-
-          with open("Cargo.lock", "rb") as lockfile:
-              packages = tomllib.load(lockfile)["package"]
-          source = next(p["source"] for p in packages if p["name"] == "v42-calculator-interface")
-          print(source.rsplit("#", 1)[1])
-          PY
-          )
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
-
-      # Bump the format when the SBF build recipe changes.
-      - name: Restore release calculator
-        id: calculator
-        uses: actions/cache/restore@v6
-        with:
-          path: release-sbf/v42_calculator_program.so
-          key: >-
-            release-v42-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.engine.outputs.revision }}-${{
-              hashFiles('magicblock-validator/.github/actions/setup-solana/agave-version')
-            }}
-
-      - name: Check calculator
-        if: steps.calculator.outputs.cache-hit == 'true'
-        id: sbf
-        shell: bash
-        run: |
-          if [[ -s release-sbf/v42_calculator_program.so ]]; then
-            echo 'ready=true' >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Checkout Engine
-        if: steps.sbf.outputs.ready != 'true'
-        uses: actions/checkout@v5
-        with:
-          repository: magicblock-labs/magicblock-engine
-          ref: ${{ steps.engine.outputs.revision }}
-          path: magicblock-engine
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        if: steps.sbf.outputs.ready != 'true'
-        working-directory: magicblock-engine
-        shell: bash
-        run: rustup toolchain install
-
-      - uses: ./magicblock-validator/.github/actions/setup-solana
-        if: steps.sbf.outputs.ready != 'true'
-
-      - name: Build v42 calculator
-        if: steps.sbf.outputs.ready != 'true'
-        working-directory: magicblock-engine
-        shell: bash
-        run: |
-          set -euo pipefail
-          output="$GITHUB_WORKSPACE/release-sbf"
-          mkdir -p "$output"
-          env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo build-sbf \
-            --manifest-path programs/v42-calculator-program/Cargo.toml \
-            --arch v3 --sbf-out-dir "$output" -- --locked
-          test -s "$output/v42_calculator_program.so"
-
-      - name: Save release calculator
-        if: steps.sbf.outputs.ready != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: release-sbf/v42_calculator_program.so
-          key: ${{ steps.calculator.outputs.cache-primary-key }}
+      - uses: ./magicblock-validator/.github/actions/build-v42
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-binaries-v42
-          path: release-sbf/v42_calculator_program.so
+          path: calculator-dist/v42_calculator_program.so
           if-no-files-found: error
           overwrite: true
 
@@ -271,66 +198,4 @@ jobs:
           TAG: ${{ inputs.tag }}
           WRAPPER_RESULT: ${{ needs.wrapper.result }}
           CANDIDATE_ID: ${{ steps.candidate.outputs.artifact-id }}
-        run: |
-          set -euo pipefail
-          source .github/scripts/release-line.sh
-          release_branch_matches "$GITHUB_REF_NAME" "$TAG"
-          [[ "v$(.github/scripts/workspace-version.sh)" == "$TAG" ]]
-
-          if tagged=$(git rev-parse --verify --quiet "refs/tags/${TAG}^{commit}"); then
-            if [[ "$tagged" != "$GITHUB_SHA" ]]; then
-              echo "::error::$TAG already points to $tagged, not $GITHUB_SHA."
-              exit 1
-            fi
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag --annotate "$TAG" --message "$TAG" "$GITHUB_SHA"
-            git push origin "refs/tags/$TAG"
-          fi
-
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            options=(--draft --verify-tag --generate-notes)
-            if [[ "$TAG" == *-rc.* ]]; then
-              options+=(--prerelease)
-            fi
-            gh release create "$TAG" "${options[@]}" \
-              --target "$GITHUB_REF_NAME" --latest=false --title "$TAG"
-          fi
-          if [[ "$TAG" == *-rc.* ]]; then
-            exit 0
-          fi
-
-          release=$(gh release view "$TAG" --json body,isDraft)
-          notes=$(jq -r .body <<< "$release")
-          if [[ "$notes" == *'<!-- release-ci: '* ]]; then
-            echo "$TAG already has a staged release candidate."
-            exit 0
-          fi
-          if [[ $(jq -r .isDraft <<< "$release") != true ]]; then
-            echo "::error::$TAG has already been published."
-            exit 1
-          fi
-
-          shopt -s nullglob
-          assets=(release-stage/release-binaries/*)
-          packages=(release-stage/release-npm/*.tgz)
-          if (( ${#assets[@]} != 17 || ${#packages[@]} != 4 )); then
-            echo "::error::Expected 17 GitHub assets and four platform npm packages."
-            exit 1
-          fi
-
-          gh release upload "$TAG" "${assets[@]}" --clobber
-          if [[ "$WRAPPER_RESULT" != success ]]; then
-            echo "::warning::Native assets are staged. Retry Pack npm wrapper before publishing."
-            exit 0
-          fi
-          wrapper=(release-stage/release-npm/wrapper/*.tgz)
-          if (( ${#wrapper[@]} != 1 )); then
-            echo "::error::Expected one staged wrapper package."
-            exit 1
-          fi
-
-          # Only a complete npm bundle is ready to publish.
-          printf '%s\n\n<!-- release-ci: %s %s -->\n' "$notes" "$GITHUB_RUN_ID" "${CANDIDATE_ID:?missing candidate}" |
-            gh release edit "$TAG" --notes-file -
+        run: bash .github/scripts/stage-release.sh

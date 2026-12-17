@@ -136,7 +136,6 @@ impl RpcHandlers {
             tpu_quic: None,
             tpu_forwards: None,
             tpu_forwards_quic: None,
-            tpu_vote: None,
             serve_repair: None,
             rpc: None,
             pubsub: None,

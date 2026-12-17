@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
-use solana_program::{
-    account_info::AccountInfo,
-    instruction::{AccountMeta, Instruction},
-};
+use solana_account_info::AccountInfo;
+use solana_instruction::{AccountMeta, Instruction};
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::Pubkey;

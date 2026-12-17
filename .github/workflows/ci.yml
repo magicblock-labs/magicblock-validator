@@ -18,9 +18,12 @@ on:
       - 'config.*.example.toml'
       - 'programs/**/*.so'
       - '.github/actions/**'
+      - .github/scripts/ci-run.sh
+      - .github/scripts/release-artifacts.sh
       - .github/scripts/release-line.sh
       - .github/scripts/native-crashes.sh
       - .github/scripts/run-redsuite.sh
+      - .github/scripts/stage-release.sh
       - .github/scripts/workspace-version.sh
       - .github/version-align.sh
       - .github/workflows/ci.yml
@@ -81,22 +84,28 @@ jobs:
     if: github.event_name != 'release'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - name: Checkout this magicblock-validator
+      - &checkout
+        name: Checkout this magicblock-validator
         uses: actions/checkout@v5
         with:
           path: magicblock-validator
           persist-credentials: false
 
-      - uses: ./magicblock-validator/.github/actions/setup-build-env
+      - &rust-check-env
+        uses: ./magicblock-validator/.github/actions/setup-build-env
         id: build-env
         with:
-          cache-key: lint
+          cache-key: ${{ github.job }}
 
-      - uses: ./magicblock-validator/.github/actions/setup-solana
+      - &sbf-check-env
+        uses: ./magicblock-validator/.github/actions/setup-solana
+        with:
+          agave_cli: "false"
 
       - run: cargo clippy --locked --all-targets -- -D warnings
 
-      - uses: ./magicblock-validator/.github/actions/save-build-cache
+      - &save-check-cache
+        uses: ./magicblock-validator/.github/actions/save-build-cache
         with:
           key: ${{ steps.build-env.outputs.save-key }}
           path: ${{ steps.build-env.outputs.cache-paths }}
@@ -106,18 +115,9 @@ jobs:
     if: github.event_name != 'release'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - name: Checkout this magicblock-validator
-        uses: actions/checkout@v5
-        with:
-          path: magicblock-validator
-          persist-credentials: false
-
-      - uses: ./magicblock-validator/.github/actions/setup-build-env
-        id: build-env
-        with:
-          cache-key: unit-tests
-
-      - uses: ./magicblock-validator/.github/actions/setup-solana
+      - *checkout
+      - *rust-check-env
+      - *sbf-check-env
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -126,46 +126,67 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
           RUST_LIB_BACKTRACE: "0"
-        run: |
-          sudo prlimit --pid $$ --nofile=1048576:1048576
-          sudo sysctl fs.inotify.max_user_instances=1280
-          sudo sysctl fs.inotify.max_user_watches=655360
-          cargo nextest run --locked
+        run: bash .github/scripts/ci-run.sh cargo nextest run --locked
 
-      - uses: ./magicblock-validator/.github/actions/save-build-cache
-        with:
-          key: ${{ steps.build-env.outputs.save-key }}
-          path: ${{ steps.build-env.outputs.cache-paths }}
+      - *save-check-cache
 
-  correctness:
-    name: RedSuite correctness
+  redsuite-inputs:
+    name: Build RedSuite inputs
     if: github.event_name != 'release'
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v5
+      - *checkout
+
+      - uses: ./magicblock-validator/.github/actions/prepare-redsuite
         with:
-          path: magicblock-validator
-          persist-credentials: false
+          calculator: "true"
+
+      - name: Pack RedSuite inputs
+        working-directory: .
+        run: |
+          tar -cf redsuite-inputs.tar redsuite-dist/redsuite redsuite-dist/fixtures \
+            redsuite-dist/runtime er-dist/native/{magicblock,magicblock-validator,magicblock-verifier} \
+            er-dist/deploy/{magicblock_committor_program,v42_calculator_program}.so
+
+      - uses: actions/upload-artifact@v7
+        id: bundle
+        with:
+          name: redsuite-inputs-${{ github.run_attempt }}
+          path: redsuite-inputs.tar
+          compression-level: 1
+          retention-days: 30
+          if-no-files-found: error
+
+  correctness:
+    name: RedSuite correctness
+    needs: redsuite-inputs
+    if: ${{ !cancelled() && github.event_name != 'release' }}
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 45
+    steps:
+      - *checkout
 
       - uses: ./magicblock-validator/.github/actions/run-redsuite
         with:
+          artifact-id: ${{ needs.redsuite-inputs.outputs.artifact }}
           family: redshift
           clone-url: ${{ secrets.REDSUITE_CLONE_URL }}
 
   security:
     name: RedSuite security
-    if: github.event_name != 'release'
+    needs: redsuite-inputs
+    if: ${{ !cancelled() && github.event_name != 'release' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-        with:
-          path: magicblock-validator
-          persist-credentials: false
+      - *checkout
 
       - uses: ./magicblock-validator/.github/actions/run-redsuite
         with:
+          artifact-id: ${{ needs.redsuite-inputs.outputs.artifact }}
           family: redhat
           clone-url: ${{ secrets.REDSUITE_CLONE_URL }}
 
@@ -186,10 +207,9 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-        with:
-          path: magicblock-validator
-          persist-credentials: false
+      - *checkout
+
+      - uses: ./magicblock-validator/.github/actions/prepare-redsuite
 
       - uses: ./magicblock-validator/.github/actions/run-redsuite
         with:

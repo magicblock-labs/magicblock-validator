@@ -21,7 +21,7 @@ solana-address-lookup-table-interface = { workspace = true, features = ["bytemuc
 solana-clock = { workspace = true }
 solana-commitment-config = { workspace = true }
 solana-hash = { workspace = true }
-solana-instruction = { workspace = true }
+solana-instruction-error = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-pubsub-client = { workspace = true }
 solana-rpc-client = { workspace = true }

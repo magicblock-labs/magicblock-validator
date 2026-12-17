@@ -20,11 +20,11 @@ impl IntentIntake {
         let mut interval = tokio::time::interval(self.slot_interval);
         loop {
             interval.tick().await;
-            let accept_result = self.outbox_client.accept_scheduled_intents().await;
-            let intent_bundles = accept_result.unwrap_or_else(|(accepted_intents, err)| {
+            let (intent_bundles, accept_error) =
+                self.outbox_client.accept_scheduled_intents().await;
+            if let Some(err) = accept_error {
                 error!("Failed to accept intents: {}", err);
-                accepted_intents
-            });
+            }
 
             let intent_bundles = intent_bundles
                 .into_iter()

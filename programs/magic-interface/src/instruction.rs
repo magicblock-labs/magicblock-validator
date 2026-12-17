@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use solana_program::instruction::Instruction;
+use solana_instruction::Instruction;
 use wincode::{SchemaRead, SchemaWrite};
 
 use crate::{

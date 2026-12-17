@@ -174,7 +174,7 @@ mod tests {
                 Box::new(MagicBlockRpcClientError::SentTransactionError(
                     solana_transaction_error::TransactionError::InstructionError(
                         2,
-                        solana_instruction::error::InstructionError::Custom(1),
+                        solana_instruction_error::InstructionError::Custom(1),
                     ),
                     solana_signature::Signature::default(),
                 )),

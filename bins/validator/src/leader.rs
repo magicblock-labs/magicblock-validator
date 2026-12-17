@@ -21,7 +21,8 @@ use services::{
     undelegation_request_service::UndelegationRequestService,
 };
 use solana_commitment_config::CommitmentConfig;
-use solana_program::{rent::Rent, sysvar};
+use solana_program::sysvar;
+use solana_rent::Rent;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
 use task_scheduler::TaskSchedulerService;
 use tracing::*;
@@ -206,7 +207,7 @@ impl Leader {
                 .get_account(&sysvar::rent::ID)
                 .await
                 .map_err(|err| ApiError::FailedToSyncBaseChainRent(err.to_string()))?;
-        let rent = bincode::deserialize(&account.data)
+        let rent = wincode::deserialize(&account.data)
             .map_err(|err| ApiError::FailedToSyncBaseChainRent(err.to_string()))?;
         info!(?rent, "Fetched rent parameters from base chain");
         Ok(rent)

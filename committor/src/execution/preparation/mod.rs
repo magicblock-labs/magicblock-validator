@@ -50,48 +50,42 @@ impl TransactionPreparator for Preparator {
         let uses_alts = tx_strategy.uses_alts();
         metrics::inc_committor_settlement_preparation_attempts(uses_alts);
 
-        if !uses_alts {
-            // Validate the final representation before preparing buffers.
-            let message = TransactionUtils::assemble_tasks_v1_tx_with_uniqueness_nonce(
-                authority,
-                &tx_strategy.tasks,
-                self.compute_budget_config.compute_unit_price,
-                tx_strategy.uniqueness_nonce,
-            )?
-            .message;
-            self.prepare_for_delivery(authority, tx_strategy, cleanup).await?;
-            metrics::observe_committor_intent_alt_count(0);
-            return Ok(message);
-        }
-
-        // If message won't fit, there's no reason to prepare anything
-        // Fail early
-        {
+        // Check that the transaction fits before creating buffers or reserving tables.
+        let native_message = if uses_alts {
             let dummy_lookup_tables =
                 TransactionUtils::dummy_lookup_table(&tx_strategy.lookup_tables_keys);
-            let _ = TransactionUtils::assemble_tasks_tx_with_uniqueness_nonce(
+            TransactionUtils::assemble_tasks_tx_with_uniqueness_nonce(
                 authority,
                 &tx_strategy.tasks,
                 self.compute_budget_config.compute_unit_price,
                 &dummy_lookup_tables,
                 tx_strategy.uniqueness_nonce,
             )?;
-        }
+            None
+        } else {
+            let transaction = TransactionUtils::assemble_tasks_v1_tx_with_uniqueness_nonce(
+                authority,
+                &tx_strategy.tasks,
+                self.compute_budget_config.compute_unit_price,
+                tx_strategy.uniqueness_nonce,
+            )?;
+            Some(transaction.message)
+        };
 
-        // Pre tx preparations. Create buffer accs + lookup tables
         let lookup_tables = self.prepare_for_delivery(authority, tx_strategy, cleanup).await?;
         metrics::observe_committor_intent_alt_count(lookup_tables.len());
+        if let Some(message) = native_message {
+            return Ok(message);
+        }
 
-        let message = TransactionUtils::assemble_tasks_tx_with_uniqueness_nonce(
+        let transaction = TransactionUtils::assemble_tasks_tx_with_uniqueness_nonce(
             authority,
             &tx_strategy.tasks,
             self.compute_budget_config.compute_unit_price,
             &lookup_tables,
             tx_strategy.uniqueness_nonce,
-        )?
-        .message;
-
-        Ok(message)
+        )?;
+        Ok(transaction.message)
     }
 
     async fn cleanup_resources(

@@ -410,7 +410,6 @@ pub mod mock {
     use solana_account::Account;
     use solana_program::clock::Slot;
     use tokio::sync::Notify;
-    use tracing::*;
 
     use super::*;
     use crate::remote_account_provider::{
