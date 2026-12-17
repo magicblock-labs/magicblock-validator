@@ -1,14 +1,6 @@
 name: Prepare RedSuite inputs
 description: Build one validator and runner bundle for the RedSuite jobs
 
-inputs:
-  redsuite-ref:
-    description: RedSuite revision to build
-    default: refs/tags/3.10.0
-  calculator:
-    description: Include the calculator needed by Redshift snapshot bootstrap
-    default: "false"
-
 runs:
   using: composite
   steps:
@@ -17,7 +9,7 @@ runs:
       uses: actions/checkout@v5
       with:
         repository: magicblock-labs/redsuite
-        ref: ${{ inputs.redsuite-ref }}
+        ref: 88a5292fae37ff7cfdf61eeb672f79924d3b4341
         path: redsuite
         persist-credentials: false
 
@@ -135,9 +127,7 @@ runs:
     - uses: ./magicblock-validator/.github/actions/build-er
 
     - uses: ./magicblock-validator/.github/actions/build-v42
-      if: inputs.calculator == 'true'
 
     - name: Stage calculator beside the committor program
-      if: inputs.calculator == 'true'
       shell: bash
       run: cp calculator-dist/v42_calculator_program.so er-dist/deploy/

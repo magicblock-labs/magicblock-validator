@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  release:
-    types: [published]
   workflow_dispatch:
   push:
     branches: [master, 'V[0-9]*']
@@ -22,7 +20,6 @@ on:
       - .github/scripts/release-artifacts.sh
       - .github/scripts/release-line.sh
       - .github/scripts/native-crashes.sh
-      - .github/scripts/run-redsuite.sh
       - .github/scripts/stage-release.sh
       - .github/scripts/workspace-version.sh
       - .github/version-align.sh
@@ -46,7 +43,6 @@ concurrency:
 jobs:
   format:
     name: Formatting
-    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     outputs:
       release-tag: ${{ steps.release.outputs.tag }}
@@ -81,7 +77,6 @@ jobs:
 
   lint:
     name: Lint
-    if: github.event_name != 'release'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - &checkout
@@ -112,7 +107,6 @@ jobs:
 
   unit-tests:
     name: Unit tests
-    if: github.event_name != 'release'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - *checkout
@@ -132,7 +126,6 @@ jobs:
 
   redsuite-inputs:
     name: Build RedSuite inputs
-    if: github.event_name != 'release'
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     outputs:
@@ -141,9 +134,6 @@ jobs:
       - *checkout
 
       - uses: ./magicblock-validator/.github/actions/prepare-redsuite
-        with:
-          redsuite-ref: 88a5292fae37ff7cfdf61eeb672f79924d3b4341
-          calculator: "true"
 
       - name: Pack RedSuite inputs
         working-directory: .
@@ -164,7 +154,6 @@ jobs:
   correctness:
     name: RedSuite correctness
     needs: redsuite-inputs
-    if: ${{ !cancelled() && github.event_name != 'release' }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
@@ -179,7 +168,6 @@ jobs:
   security:
     name: RedSuite security
     needs: redsuite-inputs
-    if: ${{ !cancelled() && github.event_name != 'release' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
@@ -201,19 +189,3 @@ jobs:
     with:
       tag: ${{ needs.format.outputs.release-tag }}
     secrets: inherit
-
-  benchmarks:
-    name: RedSuite benchmarks
-    if: github.event_name == 'release'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 45
-    steps:
-      - *checkout
-
-      - uses: ./magicblock-validator/.github/actions/prepare-redsuite
-
-      - uses: ./magicblock-validator/.github/actions/run-redsuite
-        with:
-          family: redline
-          clone-url: ${{ secrets.REDSUITE_CLONE_URL }}
-          bencher-token: ${{ secrets.BENCHER_API_TOKEN }}

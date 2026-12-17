@@ -3,28 +3,23 @@ description: Run one family from the prepared bundle and collect logs
 
 inputs:
   artifact-id:
-    description: Download inputs from this artifact instead of using the local build
-    required: false
+    description: Artifact containing the prepared RedSuite bundle
+    required: true
   family:
-    description: Redshift correctness, Redhat security, or Redline benchmarks
+    description: Redshift correctness or Redhat security
     required: true
   clone-url:
     description: Base-chain RPC override
-    required: false
-  bencher-token:
-    description: Bencher API token for release benchmarks
     required: false
 
 runs:
   using: composite
   steps:
     - uses: actions/download-artifact@v8
-      if: inputs.artifact-id != ''
       with:
         artifact-ids: ${{ inputs.artifact-id }}
 
     - name: Unpack RedSuite inputs
-      if: inputs.artifact-id != ''
       shell: bash
       run: tar -xf redsuite-inputs.tar
 
@@ -52,12 +47,18 @@ runs:
     - name: Run RedSuite
       shell: bash
       run: |
+        case "$REDSUITE_FAMILY" in
+          redshift) args=(redshift run --fresh-concurrency 1) ;;
+          redhat) args=(redhat run) ;;
+          *) echo "::error::Unsupported RedSuite family: $REDSUITE_FAMILY"; exit 1 ;;
+        esac
+        [ -n "${REDSUITE_CLONE_URL:-}" ] || unset REDSUITE_CLONE_URL
         bash magicblock-validator/.github/scripts/native-crashes.sh run \
-          bash magicblock-validator/.github/scripts/run-redsuite.sh "$REDSUITE_FAMILY"
+          bash magicblock-validator/.github/scripts/ci-run.sh ./redsuite-dist/redsuite "${args[@]}"
       env:
         REDSUITE_FAMILY: ${{ inputs.family }}
         REDSUITE_CLONE_URL: ${{ inputs.clone-url }}
-        RUST_LOG: ${{ inputs.family == 'redline' && 'info' || 'info,redsuite::suite=debug' }}
+        RUST_LOG: info,redsuite::suite=debug
 
     - name: Upload stack logs
       if: always()
@@ -67,22 +68,6 @@ runs:
         path: runroot/target/redsuite-stack/*.log*
         retention-days: 3
         if-no-files-found: ignore
-
-    - name: Upload benchmark reports
-      if: always() && inputs.family == 'redline'
-      uses: actions/upload-artifact@v7
-      with:
-        name: redsuite-reports-${{ inputs.family }}-${{ github.run_attempt }}
-        path: runroot/target/redsuite-reports/
-        retention-days: 90
-        if-no-files-found: ignore
-
-    - name: Track benchmark results
-      if: inputs.family == 'redline'
-      uses: ./magicblock-validator/.github/actions/track-benchmarks
-      with:
-        token: ${{ inputs.bencher-token }}
-        branch: ${{ github.event.release.target_commitish || github.ref_name }}
 
     - name: Stack down
       if: always()
