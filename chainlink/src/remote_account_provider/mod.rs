@@ -22,12 +22,7 @@ use solana_account::{Account, AccountBuilder, AccountMode};
 use solana_account_decoder_client_types::{UiAccountEncoding, UiDataSliceConfig};
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
-use solana_rpc_client_api::{
-    client_error::ErrorKind,
-    config::{RpcAccountInfoConfig, RpcProgramAccountsConfig},
-    custom_error::JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
-    request::RpcError,
-};
+use solana_rpc_client_api::config::{RpcAccountInfoConfig, RpcProgramAccountsConfig};
 use solana_sdk_ids::sysvar::clock;
 pub use subscribed_accounts::SubscribedAccounts;
 use tokio::{
@@ -36,6 +31,7 @@ use tokio::{
 };
 use tracing::*;
 
+mod account_fetch;
 pub mod chain_slot;
 use chain_slot::ChainSlot;
 pub(crate) mod chain_laser_actor;
@@ -58,27 +54,19 @@ pub(crate) mod subscription_reconciler;
 #[cfg(test)]
 mod tests;
 
-use ::metrics::{
-    metrics,
-    metrics::{
-        AccountFetchContext, AccountFetchReason, ChainlinkCompanionFetchKind,
-        ChainlinkCompanionFetchOutcome, ChainlinkEmptyPlaceholderStage, ChainlinkPendingFetchLayer,
-        ChainlinkPendingFetchOutcome, Outcome, SubscriptionCleanupOutcome,
-        SubscriptionCleanupSource, SubscriptionReasonLabel, SubscriptionRegistrationOrigin,
-        SubscriptionRegistrationOutcome, SubscriptionReleaseOutcome,
-        dec_chainlink_pending_fetch_waiters_gauge, inc_account_fetches_failed,
-        inc_account_fetches_found_with_context, inc_account_fetches_not_found_with_context,
-        inc_account_fetches_success, inc_chainlink_empty_placeholder_accounts_total_with_context,
-        inc_chainlink_pending_fetch_accounts_with_context,
-        inc_chainlink_pending_fetch_waiters_gauge,
-        inc_chainlink_pending_fetch_waiters_with_context,
-        inc_chainlink_subscription_cleanup_accounts,
-        inc_chainlink_subscription_registration_accounts,
-        inc_chainlink_subscription_release_accounts, observe_chainlink_companion_fetch_attempts,
-        observe_chainlink_companion_fetch_duration_seconds,
-        observe_chainlink_pending_fetch_owner_duration_seconds_with_context,
-        set_monitored_accounts_count,
-    },
+use ::metrics::metrics::{
+    AccountFetchContext, AccountFetchReason, ChainlinkCompanionFetchKind,
+    ChainlinkCompanionFetchOutcome, ChainlinkEmptyPlaceholderStage, ChainlinkPendingFetchLayer,
+    ChainlinkPendingFetchOutcome, Outcome, SubscriptionCleanupOutcome, SubscriptionCleanupSource,
+    SubscriptionReasonLabel, SubscriptionRegistrationOrigin, SubscriptionRegistrationOutcome,
+    SubscriptionReleaseOutcome, dec_chainlink_pending_fetch_waiters_gauge,
+    inc_chainlink_empty_placeholder_accounts_total_with_context,
+    inc_chainlink_pending_fetch_accounts_with_context, inc_chainlink_pending_fetch_waiters_gauge,
+    inc_chainlink_pending_fetch_waiters_with_context, inc_chainlink_subscription_cleanup_accounts,
+    inc_chainlink_subscription_registration_accounts, inc_chainlink_subscription_release_accounts,
+    observe_chainlink_companion_fetch_attempts, observe_chainlink_companion_fetch_duration_seconds,
+    observe_chainlink_pending_fetch_owner_duration_seconds_with_context,
+    set_monitored_accounts_count,
 };
 pub use endpoint::{Endpoint, Endpoints};
 
@@ -348,9 +336,14 @@ fn spawn_deferred_pubsub_clients(
     }
 }
 
-// Maps pubkey -> (fetch_start_slot, requests_waiting)
 type FetchResult = Result<RemoteAccount, RemoteAccountProviderError>;
 type FetchingAccountGeneration = u64;
+
+#[derive(Clone, Copy)]
+struct FetchClaim {
+    pubkey: Pubkey,
+    generation: FetchingAccountGeneration,
+}
 
 struct FetchingAccountState {
     generation: FetchingAccountGeneration,
@@ -358,6 +351,18 @@ struct FetchingAccountState {
     fetch_context: AccountFetchContext,
     owner_started_at: Instant,
     waiters: Vec<oneshot::Sender<FetchResult>>,
+}
+
+impl FetchingAccountState {
+    fn finish(self, outcome: ChainlinkPendingFetchOutcome) -> Vec<oneshot::Sender<FetchResult>> {
+        observe_chainlink_pending_fetch_owner_duration_seconds_with_context(
+            self.fetch_context,
+            ChainlinkPendingFetchLayer::RemoteAccountProvider,
+            outcome,
+            self.owner_started_at.elapsed().as_secs_f64(),
+        );
+        self.waiters
+    }
 }
 
 type FetchingAccounts = Mutex<HashMap<Pubkey, FetchingAccountState>>;
@@ -390,69 +395,48 @@ impl Drop for PendingFetchWaiterGaugeGuard {
     }
 }
 
-struct ClaimedSubscriptionSetupGuard {
-    fetching_accounts: Arc<FetchingAccounts>,
-    claimed_pubkeys: Vec<Pubkey>,
-    claimed_generations: HashMap<Pubkey, FetchingAccountGeneration>,
-    cancellation_error_text: Option<String>,
+struct ClaimedSubscriptionSetupGuard<'a> {
+    fetching_accounts: &'a FetchingAccounts,
+    claims: &'a [FetchClaim],
+    armed: bool,
 }
 
-impl ClaimedSubscriptionSetupGuard {
-    fn new(
-        fetching_accounts: Arc<FetchingAccounts>,
-        claimed_pubkeys: Vec<Pubkey>,
-        claimed_generations: HashMap<Pubkey, FetchingAccountGeneration>,
-    ) -> Self {
+impl<'a> ClaimedSubscriptionSetupGuard<'a> {
+    fn new(fetching_accounts: &'a FetchingAccounts, claims: &'a [FetchClaim]) -> Self {
         Self {
             fetching_accounts,
-            claimed_pubkeys,
-            claimed_generations,
-            cancellation_error_text: Some("account subscription setup cancelled".to_string()),
+            claims,
+            armed: true,
         }
     }
 
-    fn cleanup_with_error(&mut self, waiter_error_text: String) {
-        {
-            let mut fetching = self.fetching_accounts.lock();
-            for pubkey in &self.claimed_pubkeys {
-                let Some(generation) = self.claimed_generations.get(pubkey).copied() else {
-                    continue;
-                };
-                if let Some(state) =
-                    remove_fetching_account_if_generation_matches(&mut fetching, pubkey, generation)
-                {
-                    observe_chainlink_pending_fetch_owner_duration_seconds_with_context(
-                        state.fetch_context,
-                        ChainlinkPendingFetchLayer::RemoteAccountProvider,
-                        ChainlinkPendingFetchOutcome::OwnerFailed,
-                        state.owner_started_at.elapsed().as_secs_f64(),
-                    );
-                    for sender in state.waiters {
-                        let _ = sender.send(Err(
-                            RemoteAccountProviderError::AccountSubscriptionsTaskFailed(
-                                waiter_error_text.clone(),
-                            ),
-                        ));
-                    }
-                }
+    fn cleanup(&mut self, error: &str) {
+        self.armed = false;
+        let mut fetching = self.fetching_accounts.lock();
+        for FetchClaim { pubkey, generation } in self.claims {
+            let Some(state) =
+                remove_fetching_account_if_generation_matches(&mut fetching, pubkey, *generation)
+            else {
+                continue;
+            };
+            for sender in state.finish(ChainlinkPendingFetchOutcome::OwnerFailed) {
+                let _ = sender.send(Err(
+                    RemoteAccountProviderError::AccountSubscriptionsTaskFailed(error.to_owned()),
+                ));
             }
         }
-        self.disarm();
     }
 
-    fn disarm(&mut self) {
-        self.claimed_pubkeys.clear();
-        self.claimed_generations.clear();
-        self.cancellation_error_text = None;
+    fn disarm(mut self) {
+        self.armed = false;
     }
 }
 
-impl Drop for ClaimedSubscriptionSetupGuard {
+impl Drop for ClaimedSubscriptionSetupGuard<'_> {
     fn drop(&mut self) {
-        let Some(waiter_error_text) = self.cancellation_error_text.take() else {
-            return;
-        };
-        self.cleanup_with_error(waiter_error_text);
+        if self.armed {
+            self.cleanup("account subscription setup cancelled");
+        }
     }
 }
 
@@ -560,11 +544,6 @@ pub struct ForwardedSubscriptionUpdate {
 unsafe impl Send for ForwardedSubscriptionUpdate {}
 unsafe impl Sync for ForwardedSubscriptionUpdate {}
 
-// Not sure why helius uses a different code for this error
-const HELIUS_CONTEXT_SLOT_NOT_REACHED: i64 = -32603;
-// Retries must ride out the RPC lagging the pubsub tip by several seconds (15 = ~5.6s),
-// otherwise one-shot subscription updates (e.g. program upgrades) could be dropped
-const RPC_FETCH_MAX_RETRIES: u64 = 15;
 const RPC_FETCH_RETRY_DELAY: Duration = Duration::from_millis(400);
 /// Attempts for a `dataSlice` fetch to reach the required context slot
 /// before giving up; callers fall back to a full fetch.
@@ -1228,11 +1207,6 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
                     chain_slot.update(slot);
                     // NOTE: we do not forward clock updates
                 } else {
-                    trace!(
-                        pubkey = %update.pubkey,
-                        slot,
-                        "Received account update"
-                    );
                     let remote_account = RemoteAccount::from_fresh_account(
                         update.account,
                         slot,
@@ -1253,17 +1227,14 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
                                 // If subscription update is newer than when we started fetching,
                                 // resolve with the subscription data instead
                                 if slot >= state.fetch_start_slot {
-                                    trace!(pubkey = %update.pubkey, slot = slot, fetch_start_slot = state.fetch_start_slot, generation, "Using subscription update instead of fetch");
-                                    observe_chainlink_pending_fetch_owner_duration_seconds_with_context(
-                                        state.fetch_context.clone(),
-                                        ChainlinkPendingFetchLayer::RemoteAccountProvider,
-                                        ChainlinkPendingFetchOutcome::ResolvedBySubscriptionUpdate,
-                                        state.owner_started_at.elapsed().as_secs_f64(),
-                                    );
+                                    let outcome =
+                                        ChainlinkPendingFetchOutcome::ResolvedBySubscriptionUpdate;
+                                    let context = state.fetch_context.clone();
+                                    let waiters = state.finish(outcome);
                                     inc_chainlink_pending_fetch_accounts_with_context(
-                                        state.fetch_context,
+                                        context,
                                         ChainlinkPendingFetchLayer::RemoteAccountProvider,
-                                        ChainlinkPendingFetchOutcome::ResolvedBySubscriptionUpdate,
+                                        outcome,
                                         1,
                                     );
 
@@ -1271,7 +1242,7 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
                                     // subscription data and also forward it:
                                     // callers such as status reads may not
                                     // clone the result themselves.
-                                    for sender in state.waiters {
+                                    for sender in waiters {
                                         let _ = sender.send(Ok(remote_account.clone()));
                                     }
                                     Some(ForwardedSubscriptionUpdate {
@@ -1393,20 +1364,6 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         let start = Instant::now();
         let mut retries = 0;
         loop {
-            if tracing::enabled!(Level::TRACE) {
-                let slots = account_slots(&remote_accounts);
-                let pubkey_slots = pubkeys
-                    .iter()
-                    .zip(slots)
-                    .map(|(pk, slot)| format!("{pk}:{slot}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                trace!(
-                    "Retry({}) account fetch to sync non-matching slots [{}]",
-                    retries + 1,
-                    pubkey_slots
-                );
-            }
             companion_fetch_attempts += 1;
             remote_accounts = match self
                 .fetch_multi_rpc_only(pubkeys, fetch_start_slot, fetch_context.clone())
@@ -1635,7 +1592,6 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
             };
 
             for ((pubkey, watch), account) in watches.into_iter().zip(accounts) {
-                let slot = account.slot();
                 if subscription_forwarder
                     .send(ForwardedSubscriptionUpdate {
                         pubkey,
@@ -1651,11 +1607,6 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
                     );
                     return false;
                 }
-                trace!(
-                    pubkey = %pubkey,
-                    slot,
-                    "Forwarded refreshed undelegation-tracked account"
-                );
             }
         }
 
@@ -1678,10 +1629,6 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         }
         let fetch_context = fetch_context.into();
 
-        if tracing::enabled!(Level::TRACE) {
-            trace!("Fetching accounts");
-        }
-
         let min_context_slot = fetch_start_slot.unwrap_or_else(|| self.chain_slot.load());
 
         // Receivers awaited by this call. One entry per input pubkey, in
@@ -1699,8 +1646,7 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         // Only these pubkeys cause side effects (subscription setup, fetch)
         // by this call. Waiter-only pubkeys already have a subscription owned
         // by the original claimer and are being fetched by them.
-        let mut claimed_pubkeys: Vec<Pubkey> = Vec::new();
-        let mut claimed_generations: HashMap<Pubkey, FetchingAccountGeneration> = HashMap::new();
+        let mut claims = Vec::new();
 
         {
             let mut fetching = self.fetching_accounts.lock();
@@ -1740,16 +1686,16 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
                             ChainlinkPendingFetchOutcome::Owned,
                             1,
                         );
-                        claimed_generations.insert(pubkey, generation);
-                        claimed_pubkeys.push(pubkey);
+                        claims.push(FetchClaim { pubkey, generation });
                     }
                 }
                 await_receivers.push((pubkey, receiver, waiter_guard));
             }
         }
 
-        if fetch_context.should_count_remote_account_claims() && !claimed_pubkeys.is_empty() {
-            fetch_context.add_remote_account_claims(claimed_pubkeys.len());
+        let claimed_pubkeys: Vec<_> = claims.iter().map(|claim| claim.pubkey).collect();
+        if fetch_context.should_count_remote_account_claims() && !claims.is_empty() {
+            fetch_context.add_remote_account_claims(claims.len());
         }
 
         // Setup subscriptions and trigger the fetch only for pubkeys this
@@ -1758,28 +1704,20 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         // claimer; doing it again here would duplicate work and (for
         // setup_subscriptions) double-count subscription side effects.
         if !claimed_pubkeys.is_empty() {
-            let mut subscription_setup_guard = ClaimedSubscriptionSetupGuard::new(
-                self.fetching_accounts.clone(),
-                claimed_pubkeys.clone(),
-                claimed_generations.clone(),
-            );
+            let mut subscription_setup_guard =
+                ClaimedSubscriptionSetupGuard::new(&self.fetching_accounts, &claims);
             if let Err(err) =
                 self.setup_subscriptions(&claimed_pubkeys, fetch_context.clone()).await
             {
-                subscription_setup_guard.cleanup_with_error(err.to_string());
+                subscription_setup_guard.cleanup(&err.to_string());
                 return Err(err);
             }
             subscription_setup_guard.disarm();
 
             // Start the fetch for the claimed pubkeys only. Claim sets
             // above the RPC limit are split into evenly sized chunks
-            for chunk in balanced_chunks(claimed_pubkeys) {
-                self.fetch(
-                    chunk,
-                    claimed_generations.clone(),
-                    min_context_slot,
-                    fetch_context.clone(),
-                );
+            for chunk in balanced_chunks(claims) {
+                self.fetch(chunk, min_context_slot, fetch_context.clone());
             }
         }
 
@@ -1841,7 +1779,7 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
                     Err(error) => {
                         // Nothing from this batch will be handed to the caller.
                         // Joined keys belong to the original fetch and are left alone.
-                        for pubkey in claimed_generations.keys() {
+                        for pubkey in &claimed_pubkeys {
                             let _ = self
                                 .release_single_subscription(
                                     pubkey,
@@ -1922,121 +1860,11 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         }
     }
 
-    pub(crate) async fn fetch_multi_rpc_only(
-        &self,
-        pubkeys: &[Pubkey],
-        min_context_slot: u64,
-        fetch_context: AccountFetchContext,
-    ) -> RemoteAccountProviderResult<Vec<RemoteAccount>> {
-        Self::fetch_multi_rpc_only_with_client(
-            &self.rpc_client,
-            pubkeys,
-            min_context_slot,
-            fetch_context,
-        )
-        .await
-    }
-
-    async fn fetch_multi_rpc_only_with_client(
-        rpc_client: &T,
-        pubkeys: &[Pubkey],
-        min_context_slot: u64,
-        fetch_context: AccountFetchContext,
-    ) -> RemoteAccountProviderResult<Vec<RemoteAccount>> {
-        // This must stay a single wire call so all results share one
-        // response slot (the slot-match contract callers verify);
-        // slot-consistent sets must fit within the RPC limit.
-        debug_assert!(
-            pubkeys.len() <= MAX_MULTIPLE_ACCOUNTS_PER_REQUEST,
-            "fetch_multi_rpc_only cannot chunk {} keys (limit {})",
-            pubkeys.len(),
-            MAX_MULTIPLE_ACCOUNTS_PER_REQUEST
-        );
-        let config = RpcAccountInfoConfig {
-            commitment: Some(rpc_client.commitment()),
-            min_context_slot: Some(min_context_slot),
-            encoding: Some(UiAccountEncoding::Base64Zstd),
-            data_slice: None,
-        };
-
-        metrics::inc_remote_account_provider_a_count();
-        let response = time::timeout(RPC_FETCH_TIMEOUT, async {
-            rpc_client.get_multiple_accounts_with_config(pubkeys, config).await
-        })
-        .await
-        .map_err(|_| {
-            RemoteAccountProviderError::AccountResolutionsFailed(format!(
-                "RPC call timeout fetching accounts {} after {}ms",
-                pubkeys_str(pubkeys),
-                RPC_FETCH_TIMEOUT.as_millis()
-            ))
-        })?
-        .map_err(|err| {
-            RemoteAccountProviderError::AccountResolutionsFailed(format!(
-                "RpcError fetching accounts {}: {err:?}",
-                pubkeys_str(pubkeys)
-            ))
-        })?;
-
-        let response_slot = response.context.slot;
-        if response_slot < min_context_slot {
-            return Err(RemoteAccountProviderError::AccountResolutionsFailed(
-                format!(
-                    "Response slot {response_slot} < {min_context_slot} fetching accounts {}",
-                    pubkeys_str(pubkeys)
-                ),
-            ));
-        }
-
-        let response_value_len = response.value.len();
-        if response_value_len != pubkeys.len() {
-            return Err(RemoteAccountProviderError::AccountResolutionsFailed(
-                format!(
-                    "RPC returned {response_value_len} account results for {} requested accounts: {}",
-                    pubkeys.len(),
-                    pubkeys_str(pubkeys)
-                ),
-            ));
-        }
-
-        let mut found_count = 0u64;
-        let mut not_found_count = 0u64;
-        let remote_accounts = response
-            .value
-            .into_iter()
-            .map(|account| match account {
-                Some(account) => {
-                    found_count += 1;
-                    RemoteAccount::from_fresh_account(
-                        account,
-                        response_slot,
-                        RemoteAccountUpdateSource::Fetch,
-                    )
-                }
-                None => {
-                    not_found_count += 1;
-                    RemoteAccount::NotFound(response_slot)
-                }
-            })
-            .collect();
-
-        inc_account_fetches_success(pubkeys.len() as u64);
-        inc_account_fetches_found_with_context(fetch_context.clone(), found_count);
-        inc_account_fetches_not_found_with_context(fetch_context, not_found_count);
-
-        Ok(remote_accounts)
-    }
-
     async fn setup_subscriptions(
         &self,
         pubkeys: &[Pubkey],
         fetch_context: AccountFetchContext,
     ) -> RemoteAccountProviderResult<()> {
-        if tracing::enabled!(Level::TRACE) {
-            let pubkeys_str =
-                pubkeys.iter().map(|pk| pk.to_string()).collect::<Vec<_>>().join(", ");
-            trace!(pubkeys = pubkeys_str, "Subscribing to accounts");
-        }
         // Send all subscription requests in parallel (non-fail-fast).
         // We use join_all instead of try_join_all to ensure ALL acquire
         // attempts complete, even if some fail.
@@ -2397,7 +2225,6 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
         }
 
         if !self.subscribed_accounts.contains(pubkey) {
-            trace!(pubkey = %pubkey, "Already unsubscribed from pubsub tracking");
             inc_chainlink_subscription_cleanup_accounts(
                 SubscriptionCleanupSource::ManualUnsubscribe,
                 SubscriptionCleanupOutcome::AlreadyAbsent,
@@ -2535,277 +2362,6 @@ impl<T: ChainRpcClient, U: ChainPubsubClient> RemoteAccountProvider<T, U> {
             min_context_slot,
             last_err,
         ))
-    }
-
-    /// Tries to fetch the given accounts from RPC.
-    /// NOTE: if we get an RPC error we just log it and give up since there is no
-    ///       obvious way how to handle this even if we were to bubble the error up.
-    /// Any action that depends on those accounts to be there will fail.
-    /// NOTE: this is not used during subscription updates since we receive the data
-    ///       as part of that update, thus we won't have stale data issues.
-    fn fetch(
-        &self,
-        pubkeys: Vec<Pubkey>,
-        generations: HashMap<Pubkey, FetchingAccountGeneration>,
-        min_context_slot: u64,
-        fetch_context: AccountFetchContext,
-    ) {
-        let rpc_client = self.rpc_client.clone();
-        let fetching_accounts = self.fetching_accounts.clone();
-        let commitment = self.rpc_client.commitment();
-        tokio::spawn(async move {
-            use RemoteAccount::*;
-
-            let mut pubkeys = pubkeys;
-            let fetch_started_at = Instant::now();
-            // Helper to notify all pending requests of fetch failure
-            let notify_error = |pubkeys: &[Pubkey], error_msg: &str| {
-                let mut fetching = fetching_accounts.lock();
-                warn!(
-                    pubkey_count = pubkeys.len(),
-                    pubkeys = %pubkeys_str(pubkeys),
-                    min_context_slot = min_context_slot,
-                    commitment = ?commitment,
-                    fetch_entrypoint = %fetch_context.entrypoint(),
-                    fetch_reason = %fetch_context.reason(),
-                    elapsed_ms = fetch_started_at.elapsed().as_millis() as u64,
-                    error = %error_msg,
-                    "{error_msg}"
-                );
-                inc_account_fetches_failed(pubkeys.len() as u64);
-
-                for pubkey in pubkeys {
-                    // Update metrics
-                    // Remove pending requests and send error
-                    if let Some(generation) = generations.get(pubkey).copied()
-                        && let Some(state) = remove_fetching_account_if_generation_matches(
-                            &mut fetching,
-                            pubkey,
-                            generation,
-                        )
-                    {
-                        observe_chainlink_pending_fetch_owner_duration_seconds_with_context(
-                            state.fetch_context,
-                            ChainlinkPendingFetchLayer::RemoteAccountProvider,
-                            ChainlinkPendingFetchOutcome::OwnerFailed,
-                            state.owner_started_at.elapsed().as_secs_f64(),
-                        );
-                        for sender in state.waiters {
-                            let error = RemoteAccountProviderError::AccountResolutionsFailed(
-                                format!("{}: {}", pubkey, error_msg),
-                            );
-                            let _ = sender.send(Err(error));
-                        }
-                    }
-                }
-            };
-
-            let mut remaining_retries: u64 = RPC_FETCH_MAX_RETRIES;
-
-            if tracing::enabled!(Level::TRACE) {
-                trace!(pubkeys = pubkeys_str(&pubkeys), "Fetching accounts");
-            }
-
-            let (response_slot, response_value) = loop {
-                {
-                    let fetching = fetching_accounts.lock();
-                    pubkeys.retain(|pubkey| {
-                        fetching
-                            .get(pubkey)
-                            .is_some_and(|state| generations.get(pubkey) == Some(&state.generation))
-                    });
-                }
-                if pubkeys.is_empty() {
-                    return;
-                }
-                if remaining_retries == 0 {
-                    let err_msg = format!(
-                        "Max retries {RPC_FETCH_MAX_RETRIES} reached, giving up on fetching accounts: {pubkeys:?}"
-                    );
-                    notify_error(&pubkeys, &err_msg);
-                    return;
-                }
-                // We provide the min_context slot in order to _force_ the RPC to update
-                // its account cache. Otherwise we could just keep fetching the accounts
-                // until the context slot is high enough.
-                metrics::inc_remote_account_provider_a_count();
-                match time::timeout(RPC_FETCH_TIMEOUT, async {
-                    let config = RpcAccountInfoConfig {
-                        commitment: Some(commitment),
-                        min_context_slot: Some(min_context_slot),
-                        encoding: Some(UiAccountEncoding::Base64Zstd),
-                        data_slice: None,
-                    };
-
-                    if pubkeys.len() == 1 {
-                        rpc_client
-                            .get_account_with_config(&pubkeys[0], config)
-                            .await
-                            .map(|res| (res.context.slot, vec![res.value]))
-                    } else {
-                        rpc_client
-                            .get_multiple_accounts_with_config(&pubkeys, config)
-                            .await
-                            .map(|res| (res.context.slot, res.value))
-                    }
-                })
-                .await
-                {
-                    Ok(Ok((slot, value))) if slot >= min_context_slot => break (slot, value),
-                    Ok(Ok((slot, _))) => {
-                        trace!("Response slot {slot} < {min_context_slot}. Retrying...");
-                    }
-                    Ok(Err(err)) => match err.kind.as_ref() {
-                        // Providers also report a lagging context as a ForUser error.
-                        ErrorKind::RpcError(RpcError::ForUser(message)) => {
-                            trace!("Fetching accounts failed: {message:?}");
-                        }
-                        ErrorKind::RpcError(RpcError::RpcResponseError { code, message, data })
-                            if *code == JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED
-                                || *code == HELIUS_CONTEXT_SLOT_NOT_REACHED =>
-                        {
-                            trace!(
-                                "Minimum context slot {min_context_slot} not reached for {commitment:?}. code={code}, message={message}, data={data:?}"
-                            );
-                        }
-                        ErrorKind::Custom(message)
-                            if message.to_ascii_lowercase().contains("minimum context slot") =>
-                        {
-                            trace!(
-                                "Minimum context slot {min_context_slot} not reached for {commitment:?}: {message}"
-                            );
-                        }
-                        _ => {
-                            let err_msg = match err.kind.as_ref() {
-                                ErrorKind::RpcError(error) => format!(
-                                    "RpcError fetching accounts {}: {error:?}",
-                                    pubkeys_str(&pubkeys)
-                                ),
-                                _ => format!(
-                                    "RpcError fetching accounts {}: {err:?}",
-                                    pubkeys_str(&pubkeys)
-                                ),
-                            };
-                            notify_error(&pubkeys, &err_msg);
-                            return;
-                        }
-                    },
-                    Err(_) => {
-                        let attempt = RPC_FETCH_MAX_RETRIES - remaining_retries + 1;
-                        warn!(
-                            pubkey_count = pubkeys.len(),
-                            pubkeys = %pubkeys_str(&pubkeys),
-                            attempt,
-                            max_retries = RPC_FETCH_MAX_RETRIES,
-                            remaining_retries = remaining_retries.saturating_sub(1),
-                            timeout_ms = RPC_FETCH_TIMEOUT.as_millis() as u64,
-                            elapsed_ms = fetch_started_at.elapsed().as_millis() as u64,
-                            min_context_slot,
-                            ?commitment,
-                            fetch_entrypoint = %fetch_context.entrypoint(),
-                            fetch_reason = %fetch_context.reason(),
-                            "RPC call timeout. Retrying..."
-                        );
-                        trace!("RPC call timed out");
-                    }
-                };
-                remaining_retries -= 1;
-                if remaining_retries > 0 {
-                    time::sleep(RPC_FETCH_RETRY_DELAY).await;
-                }
-            };
-
-            if response_value.len() != pubkeys.len() {
-                let err_msg = format!(
-                    "RPC returned {} account results for {} requested accounts: {}",
-                    response_value.len(),
-                    pubkeys.len(),
-                    pubkeys_str(&pubkeys)
-                );
-                notify_error(&pubkeys, &err_msg);
-                return;
-            }
-
-            let mut found_count = 0u64;
-            let mut not_found_count = 0u64;
-
-            // Share the RPC result as observed, without the owner's placeholder policy.
-            let remote_accounts: Vec<RemoteAccount> = response_value
-                .into_iter()
-                .map(|acc| match acc {
-                    Some(value) => {
-                        found_count += 1;
-                        RemoteAccount::from_fresh_account(
-                            value,
-                            response_slot,
-                            RemoteAccountUpdateSource::Fetch,
-                        )
-                    }
-                    None => {
-                        not_found_count += 1;
-                        NotFound(response_slot)
-                    }
-                })
-                .collect();
-
-            // Update metrics for successful RPC fetch
-            inc_account_fetches_success(pubkeys.len() as u64);
-            inc_account_fetches_found_with_context(fetch_context.clone(), found_count);
-            inc_account_fetches_not_found_with_context(fetch_context.clone(), not_found_count);
-
-            if tracing::enabled!(Level::TRACE) {
-                let pubkeys =
-                    pubkeys.iter().map(|pk| pk.to_string()).collect::<Vec<_>>().join(", ");
-                trace!(
-                    pubkeys = %pubkeys, remote_accounts = ?remote_accounts, "Fetched, notifying pending requests"
-                );
-            }
-
-            // Notify all pending requests with fetch results (unless subscription override occurred)
-            for (pubkey, remote_account) in pubkeys.iter().zip(remote_accounts.iter()) {
-                let waiters = {
-                    let mut fetching = fetching_accounts.lock();
-                    // Remove from fetching and get pending requests
-                    // Note: the account might have been resolved by a
-                    // subscription update already or replaced by a newer owner.
-                    let Some(generation) = generations.get(pubkey).copied() else {
-                        continue;
-                    };
-                    if let Some(state) = remove_fetching_account_if_generation_matches(
-                        &mut fetching,
-                        pubkey,
-                        generation,
-                    ) {
-                        observe_chainlink_pending_fetch_owner_duration_seconds_with_context(
-                            state.fetch_context,
-                            ChainlinkPendingFetchLayer::RemoteAccountProvider,
-                            ChainlinkPendingFetchOutcome::OwnerSucceeded,
-                            state.owner_started_at.elapsed().as_secs_f64(),
-                        );
-                        state.waiters
-                    } else {
-                        inc_chainlink_pending_fetch_accounts_with_context(
-                            fetch_context.clone(),
-                            ChainlinkPendingFetchLayer::RemoteAccountProvider,
-                            ChainlinkPendingFetchOutcome::RpcFetchCompletedAfterUpdate,
-                            1,
-                        );
-                        // Account was already resolved or replaced, skip.
-                        if tracing::enabled!(Level::TRACE) {
-                            trace!(
-                                "Account {pubkey} generation {generation} was already resolved or replaced"
-                            );
-                        }
-                        continue;
-                    }
-                };
-
-                // Send the fetch result to all waiting requests
-                for request in waiters {
-                    let _ = request.send(Ok(remote_account.clone()));
-                }
-            }
-        });
     }
 }
 
