@@ -70,7 +70,7 @@ committor = { package = "magicblock-committor-service", path = "committor" }
 committor-interface = { package = "magicblock-committor-interface", path = "programs/committor-interface" }
 config = { package = "magicblock-config", path = "config" }
 magicblock-delegation-program-interface = { path = "../delegation-program/interface" }
-wheels = "0.1.0-alpha.2"
+wheels = "0.1.0-alpha.3"
 ledger-deprecated = { package = "magicblock-ledger-deprecated", path = "ledger" }
 magic-program-api = { package = "magicblock-magic-program-api", path = "programs/magic-interface" }
 mbv-core = { package = "magicblock-core", path = "core" }
@@ -250,7 +250,6 @@ spl-token-2022 = { package = "spl-token-2022-interface", version = "2.1" }
 
 [patch.crates-io]
 libsodium-rs = { git = "https://github.com/jedisct1/libsodium-rs.git", rev = "0397a6c5785233f9f2ac91f3eedc3cceb74e0060" }
-wheels = { git = "https://github.com/magicblock-labs/magicblock-wheels", branch = "feat/fixed-layout-vector-header-widths" }
 
 agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.26.3" }
 solana-account = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.26.3" }
