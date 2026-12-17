@@ -2,6 +2,9 @@ name: Prepare RedSuite inputs
 description: Build one validator and runner bundle for the RedSuite jobs
 
 inputs:
+  redsuite-ref:
+    description: RedSuite revision to build
+    default: refs/tags/3.10.0
   calculator:
     description: Include the calculator needed by Redshift snapshot bootstrap
     default: "false"
@@ -14,7 +17,7 @@ runs:
       uses: actions/checkout@v5
       with:
         repository: magicblock-labs/redsuite
-        ref: refs/tags/3.10.0
+        ref: ${{ inputs.redsuite-ref }}
         path: redsuite
         persist-credentials: false
 

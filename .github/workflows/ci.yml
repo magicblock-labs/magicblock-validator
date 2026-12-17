@@ -142,6 +142,7 @@ jobs:
 
       - uses: ./magicblock-validator/.github/actions/prepare-redsuite
         with:
+          redsuite-ref: 88a5292fae37ff7cfdf61eeb672f79924d3b4341
           calculator: "true"
 
       - name: Pack RedSuite inputs
