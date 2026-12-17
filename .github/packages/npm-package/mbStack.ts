@@ -44,8 +44,21 @@ const ER_LISTEN = `${HOST}:${ER_PORT}`;
 const EXTERNAL_REMOTES = process.env.MB_STACK_ER_REMOTES;
 const EXTERNAL_BASE = Boolean(EXTERNAL_REMOTES || process.env.MBV_CHAINSYNC__HTTP);
 
+type Provider = Record<string, string | number | boolean | null>;
+
+// Figment expects inline table assignments, not JSON objects, in environment values.
+function providerEnv(providers: Provider[]): string {
+  const tables = providers.map((provider) => {
+    const fields = Object.entries(provider)
+      .filter(([, value]) => value !== null)
+      .map(([key, value]) => `${JSON.stringify(key)}=${JSON.stringify(value)}`);
+    return `{${fields.join(",")}}`;
+  });
+  return `[${tables.join(",")}]`;
+}
+
 // Explicit transport settings override the local base endpoints.
-function chainSyncEnv() {
+function chainSyncSettings() {
   const remotes = (EXTERNAL_REMOTES ?? "")
     .split(",").map((value) => value.trim()).filter(Boolean).map((value) => new URL(value));
   const http = remotes.filter((url) => ["http:", "https:"].includes(url.protocol));
@@ -55,14 +68,25 @@ function chainSyncEnv() {
        (!websocket.length && !process.env.MBV_CHAINSYNC__WEBSOCKET) || !process.env.MBV_CHAINSYNC__GRPC)) {
     throw new Error("External base requires HTTP/WS URLs in MB_STACK_ER_REMOTES and MBV_CHAINSYNC__GRPC");
   }
+  const httpUrls: string[] = process.env.MBV_CHAINSYNC__HTTP
+    ? JSON.parse(process.env.MBV_CHAINSYNC__HTTP)
+    : http.length ? http.map(String) : [`http://${HOST}:${BASE_PORT}`];
+  const websocketProviders: (Provider & { url: string })[] = process.env.MBV_CHAINSYNC__WEBSOCKET
+    ? JSON.parse(process.env.MBV_CHAINSYNC__WEBSOCKET)
+    : (websocket.length ? websocket.map(String) : [`ws://${HOST}:${BASE_PORT + 1}`])
+        .map((url) => ({ url, "max-connections": 4, "subs-per-connection": 1024 }));
+  const grpcProviders: Provider[] = process.env.MBV_CHAINSYNC__GRPC
+    ? JSON.parse(process.env.MBV_CHAINSYNC__GRPC)
+    : [{ endpoint: `http://${HOST}:${BASE_PORT + 2}`, "duplication-delay": "1s" }];
   return {
-    MBV_CHAINSYNC__HTTP: process.env.MBV_CHAINSYNC__HTTP ?? JSON.stringify(
-      http.length ? http.map(String) : [`http://${HOST}:${BASE_PORT}`]),
-    MBV_CHAINSYNC__WEBSOCKET: process.env.MBV_CHAINSYNC__WEBSOCKET ?? JSON.stringify(
-      (websocket.length ? websocket.map(String) : [`ws://${HOST}:${BASE_PORT + 1}`])
-        .map((url) => ({ url, "max-connections": 4, "subs-per-connection": 1024 }))),
-    MBV_CHAINSYNC__GRPC: process.env.MBV_CHAINSYNC__GRPC ?? JSON.stringify([
-      { endpoint: `http://${HOST}:${BASE_PORT + 2}`, "duplication-delay": "1s" }]),
+    env: {
+      MBV_CHAINSYNC__HTTP: JSON.stringify(httpUrls),
+      MBV_CHAINSYNC__WEBSOCKET: providerEnv(websocketProviders),
+      MBV_CHAINSYNC__GRPC: providerEnv(grpcProviders),
+    },
+    baseRemotes: EXTERNAL_BASE
+      ? [...httpUrls, ...websocketProviders.map(({ url }) => url)].join(",")
+      : undefined,
   };
 }
 
@@ -487,15 +511,7 @@ async function main(): Promise<void> {
   process.on("SIGINT", () => shutdown(0));
   process.on("SIGTERM", () => shutdown(0));
 
-  const chainsync = chainSyncEnv();
-  const baseRemotes = EXTERNAL_BASE
-    ? [
-        ...JSON.parse(chainsync.MBV_CHAINSYNC__HTTP),
-        ...JSON.parse(chainsync.MBV_CHAINSYNC__WEBSOCKET).map(
-          (provider: { url: string }) => provider.url,
-        ),
-      ].join(",")
-    : undefined;
+  const { env: chainsync, baseRemotes } = chainSyncSettings();
   const vrfServices: Service[] = vrfServiceConfigs(
     enableVrf,
     enableErVrf,
@@ -524,7 +540,7 @@ async function main(): Promise<void> {
   if (base) {
     const libpath = process.env.MB_STACK_GEYSER_PLUGIN;
     if (!libpath || !fs.existsSync(libpath)) {
-      throw new Error("Local base requires MB_STACK_GEYSER_PLUGIN pointing to an Agave 4.2.2 Yellowstone plugin");
+      throw new Error("Set MB_STACK_GEYSER_PLUGIN to a Yellowstone plugin that matches the installed solana-test-validator");
     }
     pluginDir = fs.mkdtempSync(path.join(tmpdir(), "mb-stack-"));
     const config = path.join(pluginDir, "geyser.json");

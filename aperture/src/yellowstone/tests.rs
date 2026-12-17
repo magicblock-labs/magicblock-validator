@@ -2,15 +2,12 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use chainsync::{ChainSync, ChainSyncConfig, GrpcStreamConfig, WebSocketConfig};
-use config::config::aperture::ApertureConfig;
 use engine::testkit::TestEngine;
 use futures::{SinkExt, StreamExt};
 use keeper::testkit::{signed_view, store_v42};
-use magicblock_aperture::Aperture;
-use nucleus::shutdown::{Service, ShutdownManager, ShutdownReason};
 use solana_account::{AccountMode, ReadableAccount};
 use solana_transaction_error::TransactionError;
+use tokio_util::sync::CancellationToken;
 use v42_calculator_interface::builder::Expr;
 use yellowstone_grpc_client::{GeyserGrpcClient, GeyserStream, SubscribeRequestSink};
 use yellowstone_grpc_proto::geyser::{
@@ -19,38 +16,18 @@ use yellowstone_grpc_proto::geyser::{
     SubscribeRequestFilterTransactions, SubscribeRequestPing, subscribe_update::UpdateOneof,
 };
 
+use super::Listener;
+
 /// Proves the official client filters outcomes, receives native updates, and can replace its filters.
 #[tokio::test]
 async fn official_client_receives_native_yellowstone_updates() {
     let mut engine = TestEngine::new().await;
     let account = store_v42(&engine, 0, AccountMode::Magic);
-    let mut shutdown = ShutdownManager::default();
-    let unavailable = "http://127.0.0.1:1";
-    let sync_config = ChainSyncConfig {
-        aml: None,
-        http: vec![unavailable.parse().unwrap()],
-        websocket: WebSocketConfig(Vec::new()),
-        grpc: vec![GrpcStreamConfig {
-            endpoint: unavailable.parse().unwrap(),
-            token: None,
-            duplication_delay: Duration::from_secs(1),
-        }],
-    };
-    let chainsync = ChainSync::new((*engine).clone(), sync_config, &mut shutdown).unwrap();
-    let config = ApertureConfig {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        yellowstone_listen: Some("127.0.0.1:0".parse().unwrap()),
-    };
-    let aperture = Aperture::bind(
-        &config,
-        (*engine).clone(),
-        chainsync,
-        Duration::from_millis(100),
-    )
-    .await
-    .unwrap();
-    let endpoint = format!("http://{}", aperture.yellowstone_addr().unwrap());
-    shutdown.spawn_async(Service::Rpc, |stop| aperture.run(stop));
+    let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), (*engine).clone()).await.unwrap();
+    let endpoint = format!("http://{}", listener.addr());
+    let cancel = CancellationToken::new();
+    let shutdown = cancel.clone().drop_guard();
+    let server = tokio::spawn(listener.run(cancel));
 
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut client =
@@ -195,10 +172,8 @@ async fn official_client_receives_native_yellowstone_updates() {
     .await
     .expect("Yellowstone updates within the deadline");
 
-    assert!(matches!(
-        shutdown.terminate().await,
-        ShutdownReason::Signalled
-    ));
+    drop(shutdown);
+    server.await.unwrap();
     engine.close().await;
 }
 

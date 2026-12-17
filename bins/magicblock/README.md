@@ -145,23 +145,24 @@ configured block time changes.
 Watch live transaction failures without submitting a probe:
 
 ```bash
-magicblock monitor --url http://127.0.0.1:7799
+magicblock monitor --url http://127.0.0.1:10001
 ```
 
-The command accepts HTTP or WebSocket URLs and logs each failure at warn level,
+Use the configured Yellowstone gRPC listener (`aperture.yellowstone-listen`),
+not the JSON-RPC port. The command accepts `http://` or `https://` endpoints
+and logs each failure at warn level,
 with its signature, execution slot, and error. Debug logs include account/program
 addresses, instructions (with Base64 data), and available execution logs.
 Connecting and subscribing must complete within 10 seconds; monitoring itself
 has no deadline. Ctrl-C stops monitoring successfully.
 
 Events report Engine loading/execution failures with their execution slot.
-Chainlink failures, simulation, replay, and admission rejections are not included.
-Instruction account indices address `resolvedAccountKeys` when available,
-otherwise `staticAccountKeys`; lookup-table addresses may be unresolved for
-loading failures.
+ChainSync failures, simulation, replay, and admission rejections are not included.
+Instruction account indices refer to static keys followed by loaded lookup-table
+keys when available; lookup-table addresses may be unresolved for loading failures.
 
 Delivery is best-effort, bounded, and live-only, with no replay or loss reporting.
-Slow subscriptions can stop receiving notifications. WebSocket disconnection
+Slow subscriptions can stop receiving notifications. A gRPC disconnection
 exits nonzero. Successful transactions do not produce events, so an idle monitor
 is not proof that the validator is healthy. Use `healthcheck` for an active probe.
 

@@ -420,22 +420,22 @@ impl Session {
         }
         // Yellowstone can borrow an unaligned protobuf field; DLP's zero-copy decoders
         // expect account data in an owned buffer, as provided by HTTP.
-        account.data = Vec::from(mem::take(&mut account.data)).into();
-        let request = UndelegationRequest::try_from_bytes_with_discriminator(&account.data)
+        let data = Vec::from(account.data);
+        let request = UndelegationRequest::try_from_bytes_with_discriminator(&data)
             .ok()
             .map(|request| request.delegated_account)
             .filter(|pubkey| key == undelegation_request_pda_from_delegated_account(pubkey));
         if let Some(pubkey) = request {
             self.send(Event::UndelegationRequested { pubkey, slot }).await;
         }
-        let delegation = delegation::record(&account.data)
-            .and_then(|record| self.matcher.record(key, &account, record));
+        let delegation =
+            delegation::record(&data).and_then(|record| self.matcher.record(key, &data, record));
         if let Some(delegation) = delegation {
             self.send(Event::Delegated(delegation)).await;
         }
         // Account data may parse as a record by coincidence. Consider both roles;
         // a match is valid only at the application's derived delegation-record address.
-        if let Some(delegation) = self.matcher.account(key, account) {
+        if let Some(delegation) = self.matcher.account(key, account.lamports, data) {
             self.send(Event::Delegated(delegation)).await;
         }
         Ok(())

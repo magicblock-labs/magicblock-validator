@@ -50,15 +50,6 @@ fn delegation_record(authority: Pubkey, slot: u64) -> DelegationRecord {
     }
 }
 
-/// Distinct application contents make latest-observation selection observable.
-fn account_info(data: u8) -> SubscribeUpdateAccountInfo {
-    SubscribeUpdateAccountInfo {
-        lamports: DELEGATION_LAMPORTS,
-        data: vec![data].into(),
-        ..Default::default()
-    }
-}
-
 /// Policy-only session with a ten-second delay; transport tests open a loopback stream.
 fn session(engine: Engine, events: mpsc::Sender<Event>) -> Session {
     Session::new(
@@ -90,17 +81,17 @@ fn delegation_matches_latest_observations_in_both_orders_and_restores_ownership(
             matcher.set_slot(DELEGATION_SLOT);
             let result = if account_first {
                 // Repeated observations replace only their own side of the pair.
-                matcher.account(key, account_info(0));
-                assert!(matcher.account(key, account_info(1)).is_none());
-                matcher.record(pda, &account_info(2), &metadata)
+                matcher.account(key, DELEGATION_LAMPORTS, vec![0]);
+                assert!(matcher.account(key, DELEGATION_LAMPORTS, vec![1]).is_none());
+                matcher.record(pda, &[2], &metadata)
             } else {
                 matcher.record(
                     pda,
-                    &account_info(0),
+                    &[0],
                     &delegation_record(metadata.authority, DELEGATION_SLOT),
                 );
-                assert!(matcher.record(pda, &account_info(2), &metadata).is_none());
-                matcher.account(key, account_info(1))
+                assert!(matcher.record(pda, &[2], &metadata).is_none());
+                matcher.account(key, DELEGATION_LAMPORTS, vec![1])
             }
             .unwrap();
             assert_eq!(result.pubkey, key);
@@ -135,21 +126,21 @@ fn delegation_matching_discards_cross_slot_pairs_including_backward_replay() {
             let mut matcher = Matcher::new(authority);
             matcher.set_slot(from);
             if account_first {
-                matcher.account(key, account_info(1));
+                matcher.account(key, DELEGATION_LAMPORTS, vec![1]);
             } else {
-                matcher.record(pda, &account_info(2), &delegation_record(authority, from));
+                matcher.record(pda, &[2], &delegation_record(authority, from));
             }
             matcher.set_slot(to);
             let result = if account_first {
-                matcher.record(pda, &account_info(2), &delegation_record(authority, to))
+                matcher.record(pda, &[2], &delegation_record(authority, to))
             } else {
-                matcher.account(key, account_info(1))
+                matcher.account(key, DELEGATION_LAMPORTS, vec![1])
             };
             assert!(result.is_none());
             let recovered = if account_first {
-                matcher.account(key, account_info(3))
+                matcher.account(key, DELEGATION_LAMPORTS, vec![3])
             } else {
-                matcher.record(pda, &account_info(2), &delegation_record(authority, to))
+                matcher.record(pda, &[2], &delegation_record(authority, to))
             }
             .unwrap();
             assert_eq!(recovered.account.read().slot(), to);
@@ -172,16 +163,16 @@ fn invalid_delegation_authority_or_slot_blocks_matching_until_slot_changes() {
             let mut matcher = Matcher::new(authority);
             matcher.set_slot(DELEGATION_SLOT);
             if account_first {
-                matcher.account(key, account_info(1));
+                matcher.account(key, DELEGATION_LAMPORTS, vec![1]);
             }
-            assert!(matcher.record(pda, &account_info(2), &rejected).is_none());
-            assert!(matcher.account(key, account_info(1)).is_none());
+            assert!(matcher.record(pda, &[2], &rejected).is_none());
+            assert!(matcher.account(key, DELEGATION_LAMPORTS, vec![1]).is_none());
             // A valid record in the same slot must not undo the rejection.
-            assert!(matcher.record(pda, &account_info(2), &valid_record).is_none());
+            assert!(matcher.record(pda, &[2], &valid_record).is_none());
             matcher.set_slot(DELEGATION_SLOT + 1);
             let next_record = delegation_record(authority, DELEGATION_SLOT + 1);
-            assert!(matcher.record(pda, &account_info(2), &next_record).is_none());
-            assert!(matcher.account(key, account_info(1)).is_some());
+            assert!(matcher.record(pda, &[2], &next_record).is_none());
+            assert!(matcher.account(key, DELEGATION_LAMPORTS, vec![1]).is_some());
         }
     }
 }

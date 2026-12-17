@@ -4,9 +4,10 @@ Run a local MagicBlock stack or its individual services using packaged binaries.
 
 ## Start a local stack
 
-Install `solana-test-validator` and make sure it is on your `PATH`. Set
-`MB_STACK_GEYSER_PLUGIN` to the path of an Agave 4.2.2-compatible Yellowstone
-plugin library; the base validator uses it to supply ChainSync lifecycle events.
+Install Agave 4.5's `solana-test-validator` and make sure it is on your `PATH`.
+Set `MB_STACK_GEYSER_PLUGIN` to the path of a Yellowstone plugin library that
+matches that validator build. The base validator uses it to supply ChainSync
+lifecycle events.
 Then run:
 
 ```bash
@@ -40,7 +41,7 @@ services too.
 | --- | --- | --- |
 | `MB_STACK_PUBLIC_PORT` | Application RPC port | `6699` |
 | `MB_STACK_ER_PORT` | Ephemeral validator RPC port | `7799` |
-| `MB_STACK_GEYSER_PLUGIN` | Agave 4.2.2 Yellowstone plugin library for the local base | required for local base |
+| `MB_STACK_GEYSER_PLUGIN` | Yellowstone plugin library matching the local base validator | required for local base |
 | `MB_STACK_BASE_PORT` | Base-chain test validator RPC port | `8899` |
 | `MBV_CHAINSYNC__HTTP` | External base-chain HTTP URLs as an array, e.g. `'["https://api.devnet.solana.com"]'` | Local test validator |
 | `MB_STACK_CRANKER_PORT` | hydra-cranker Prometheus/health port (`--cranker`) | `9797` |
@@ -49,7 +50,8 @@ services too.
 Each WebSocket port is its RPC port plus one. Setting `MBV_CHAINSYNC__HTTP`
 skips the local base-chain validator; the external chain must have the required
 MagicBlock programs and accounts. Configure explicit WebSocket providers and gRPC
-streams through `MBV_CHAINSYNC__WEBSOCKET` and `MBV_CHAINSYNC__GRPC`. Use
+streams through `MBV_CHAINSYNC__WEBSOCKET` and `MBV_CHAINSYNC__GRPC` as JSON
+arrays of provider objects. Use
 [`magicblock setup-validator`](../../../bins/magicblock/README.md#set-up-a-validator)
 with the matching leader identity and base-chain RPC before pointing the stack
 at an external base chain. The stack never provisions external remotes.

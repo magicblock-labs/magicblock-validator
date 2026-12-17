@@ -16,8 +16,9 @@ async fn failover_preserves_freshness_and_null_alignment_but_malformed_responses
     engine.accounts().advance_chain_slot(80);
     let mut first = Server::new().await;
     let mut second = Server::new().await;
+    let mut third = Server::new().await;
     let fetcher = Fetcher::new(
-        vec![first.endpoint.clone(), second.endpoint.clone()],
+        vec![first.endpoint.clone(), second.endpoint.clone(), third.endpoint.clone()],
         engine.clone(),
     )
     .unwrap();
@@ -30,6 +31,10 @@ async fn failover_preserves_freshness_and_null_alignment_but_malformed_responses
         engine.accounts().advance_chain_slot(CLOCK_SLOT);
         call.respond(StatusCode::SERVICE_UNAVAILABLE, SERVICE_ERROR);
         let call = second.next().await;
+        assert_eq!(call.min_context_slot(), Some(FRESHNESS_FLOOR));
+        // A protocol-successful reply below the requested floor must also fail over.
+        call.respond_accounts(FRESHNESS_FLOOR - 1, &[None, None, None]);
+        let call = third.next().await;
         assert_eq!(call.min_context_slot(), Some(FRESHNESS_FLOOR));
         assert_eq!(call.keys().nth(1), Some(keys[1]));
         call.respond_accounts(
@@ -72,5 +77,6 @@ async fn failover_preserves_freshness_and_null_alignment_but_malformed_responses
     }
     first.close().await;
     second.close().await;
+    third.close().await;
     engine.close().await;
 }

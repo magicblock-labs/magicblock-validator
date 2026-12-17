@@ -4,7 +4,6 @@ use delegation_program_api::{
 };
 use solana_account::AccountBuilder;
 use solana_pubkey::Pubkey;
-use yellowstone_grpc_proto::prelude::SubscribeUpdateAccountInfo;
 
 use crate::delegation::{self, Delegation};
 
@@ -22,16 +21,14 @@ pub(super) struct Matcher {
 struct PendingAccount {
     /// Application account, not the record PDA.
     pubkey: Pubkey,
-    /// Raw streamed account state awaiting restoration of its original owner.
-    update: SubscribeUpdateAccountInfo,
+    lamports: u64,
+    data: Vec<u8>,
 }
 
 impl PendingAccount {
     /// Builds Engine account state from the application update and its matching record.
     fn resolve(self, record: PendingRecord) -> Delegation {
-        let account = AccountBuilder::default()
-            .lamports(self.update.lamports)
-            .data(Vec::from(self.update.data));
+        let account = AccountBuilder::default().lamports(self.lamports).data(self.data);
         Delegation {
             pubkey: self.pubkey,
             account: delegation::account(account, &record.metadata),
@@ -87,7 +84,7 @@ impl Matcher {
     pub(super) fn record(
         &mut self,
         key: Pubkey,
-        account: &SubscribeUpdateAccountInfo,
+        data: &[u8],
         metadata: &DelegationRecord,
     ) -> Option<Delegation> {
         // Keep an ignored marker so a later application update cannot form a match.
@@ -98,7 +95,7 @@ impl Matcher {
         }
         let record = PendingRecord {
             metadata: *metadata,
-            data: account.data.to_vec(),
+            data: data.to_vec(),
         };
         self.observe(key, PendingDelegation::Record(record))
     }
@@ -107,11 +104,12 @@ impl Matcher {
     pub(super) fn account(
         &mut self,
         pubkey: Pubkey,
-        update: SubscribeUpdateAccountInfo,
+        lamports: u64,
+        data: Vec<u8>,
     ) -> Option<Delegation> {
         // Record updates are keyed by this account's derived delegation-record PDA.
         let record = delegation_record_pda_from_delegated_account(&pubkey);
-        let pending = PendingAccount { pubkey, update };
+        let pending = PendingAccount { pubkey, lamports, data };
         self.observe(record, PendingDelegation::Account(pending))
     }
 

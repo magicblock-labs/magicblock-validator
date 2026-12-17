@@ -20,36 +20,18 @@ pub(crate) fn create_ata_account(owner: &Pubkey, mint: &Pubkey) -> Account {
 }
 
 pub(crate) fn create_token_2022_ata_account(owner: &Pubkey, mint: &Pubkey) -> Account {
-    // Default Token-2022 ATAs carry ImmutableOwner; mint-specific extensions can require more.
-    create_token_2022_ata_account_with_extensions(owner, mint, &[ExtensionType::ImmutableOwner])
-}
-
-pub(crate) fn create_token_2022_ata_account_with_extensions(
-    owner: &Pubkey,
-    mint: &Pubkey,
-    account_extensions: &[ExtensionType],
-) -> Account {
-    // Token-2022 account length depends on account extensions required by the mint.
-    let data_len = ExtensionType::try_calculate_account_len::<Token2022Account>(account_extensions)
+    let extension = ExtensionType::ImmutableOwner;
+    let data_len = ExtensionType::try_calculate_account_len::<Token2022Account>(&[extension])
         .expect("calculate Token-2022 account length");
     let mut account =
         create_ata_account_with_token_program(owner, mint, TOKEN_2022_PROGRAM_ID, data_len);
-    initialize_token_2022_account_extensions(&mut account.data, account_extensions);
-    account
-}
-
-fn initialize_token_2022_account_extensions(data: &mut [u8], account_extensions: &[ExtensionType]) {
-    if account_extensions.is_empty() {
-        return;
-    }
-    set_account_type::<Token2022Account>(data).expect("set Token-2022 account type");
-    let mut state = StateWithExtensionsMut::<Token2022Account>::unpack(data)
+    set_account_type::<Token2022Account>(&mut account.data).expect("set Token-2022 account type");
+    let mut state = StateWithExtensionsMut::<Token2022Account>::unpack(&mut account.data)
         .expect("unpack Token-2022 account");
-    for extension_type in account_extensions {
-        state
-            .init_account_extension_from_type(*extension_type)
-            .expect("initialize Token-2022 account extension");
-    }
+    state
+        .init_account_extension_from_type(extension)
+        .expect("initialize Token-2022 account extension");
+    account
 }
 
 fn create_ata_account_with_token_program(
@@ -69,10 +51,8 @@ fn create_ata_account_with_token_program(
         close_authority: COption::None,
     };
 
-    let mut packed = vec![0u8; SplAccount::LEN];
-    SplAccount::pack(token_account, &mut packed).expect("pack spl token account");
-    let mut data = vec![0u8; data_len.max(SplAccount::LEN)];
-    data[..SplAccount::LEN].copy_from_slice(&packed);
+    let mut data = vec![0u8; data_len];
+    SplAccount::pack(token_account, &mut data[..SplAccount::LEN]).expect("pack SPL token account");
     let lamports = Rent::default().minimum_balance(data.len());
 
     Account {

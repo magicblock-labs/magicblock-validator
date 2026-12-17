@@ -23,6 +23,8 @@ mod broker;
 mod filter;
 mod projection;
 mod service;
+#[cfg(test)]
+mod tests;
 
 const MAX_STREAMS: usize = 32;
 
