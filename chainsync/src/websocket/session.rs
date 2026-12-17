@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     AccountSubscription,
-    metrics::{ActiveSession, Transport},
+    metrics::{self, ActiveSession, Transport},
     rpc::{AccountConfig, ContextValue, Error as RpcError, Request, WireAccount},
 };
 use ahash::AHashMap;
@@ -289,6 +289,7 @@ impl Session {
             return Err(Error::Protocol("invalid notification method"));
         }
         let notification = message.params.ok_or(Error::Protocol("missing notification params"))?;
+        metrics::account_update_received(Transport::WebSocket);
         // Logical removal can precede delivery of notifications buffered by the provider.
         // An inactive ID has no authorized local target; ignore it without dropping other coverage.
         let Some(&sub) = self.active.get(&notification.subscription) else {

@@ -94,7 +94,7 @@ struct Metrics {
     /// Completed HTTP attempts grouped by result category.
     http_attempts: IntCounterVec,
     active_sessions: [IntGauge; Transport::ALL.len()],
-    /// WS attempt and gRPC outer-session failures grouped by transport.
+    account_updates_received: [IntCounter; Transport::ALL.len()],
     transport_failures: IntCounterVec,
     ws_subscription_rejections: IntCounterVec,
     grpc_clock_slot: IntGaugeVec,
@@ -118,7 +118,14 @@ pub(crate) fn init() {
         let sessions = gauge_vec(
             Opts::new(
                 "mbv_chainsync_active_sessions",
-                "Open upstream WebSocket connections and outer gRPC subscriptions. A gRPC subscription can remain open during an internal reconnect.",
+                "Open upstream WebSocket connections and gRPC subscriptions.",
+            ),
+            &["transport"],
+        );
+        let account_updates = counter_vec(
+            Opts::new(
+                "mbv_chainsync_account_updates_received_total",
+                "Upstream account notifications received before local filtering, including replay and duplicates.",
             ),
             &["transport"],
         );
@@ -178,10 +185,12 @@ pub(crate) fn init() {
             ),
             active_sessions: Transport::ALL
                 .map(|transport| sessions.with_label_values(&[transport.label()])),
+            account_updates_received: Transport::ALL
+                .map(|transport| account_updates.with_label_values(&[transport.label()])),
             transport_failures: counter_vec(
                 Opts::new(
                     "mbv_chainsync_transport_failures_total",
-                    "Upstream WebSocket connection or session failures and gRPC outer-session failures. Excludes internal gRPC reconnects.",
+                    "Failed upstream WebSocket and gRPC connection attempts or sessions.",
                 ),
                 &["transport"],
             ),
@@ -306,8 +315,12 @@ impl Drop for ActiveSession {
     }
 }
 
-/// Counts one failed WS attempt or gRPC outer session by transport.
-/// Yellowstone's internal reconnects do not enter this boundary.
+pub(crate) fn account_update_received(transport: Transport) {
+    with_metrics(&METRICS, |metrics| {
+        metrics.account_updates_received[transport as usize].inc();
+    });
+}
+
 pub(crate) fn transport_failed(transport: Transport) {
     with_metrics(&METRICS, |metrics| {
         metrics.transport_failures.with_label_values(&[transport.label()]).inc();

@@ -255,7 +255,10 @@ impl Session {
     ) -> Result<()> {
         match update.update_oneof {
             Some(UpdateOneof::Ping(_)) => self.ping(sink).await,
-            Some(UpdateOneof::Account(account)) => self.account(account).await,
+            Some(UpdateOneof::Account(account)) => {
+                metrics::account_update_received(Transport::Grpc);
+                self.account(account).await
+            }
             Some(UpdateOneof::Transaction(transaction)) => self.transaction(transaction).await,
             Some(UpdateOneof::BlockMeta(block)) => {
                 self.replay_slot = self.replay_slot.max(block.slot);
