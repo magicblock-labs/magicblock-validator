@@ -7,6 +7,6 @@ runs:
     - uses: actions/checkout@v5
       with:
         repository: magicblock-labs/delegation-program
-        ref: cdf49fd21656cae0ccaa5e3378c101e46ff78f24
+        ref: a974fd750c74d232a9bc0cc26ccf3d33d786225c
         path: delegation-program
         persist-credentials: false

@@ -39,12 +39,13 @@ fn commit() -> Task {
 
 fn undelegate() -> Task {
     Task::Undelegate(UndelegateTask {
+        final_commit_id: 0,
         version: Default::default(),
         delegated_account: ACCOUNT,
         owner_program: Pubkey::new_unique(),
         rent_reimbursement: Pubkey::new_unique(),
         settlement_lamports: 0,
-        state_buffer_commit_seq: None,
+        payload_generation: None,
         include_undelegation_request: false,
     })
 }

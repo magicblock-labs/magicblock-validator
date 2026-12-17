@@ -1,7 +1,7 @@
 use std::{collections::HashSet, ops::ControlFlow, time::Duration};
 
 use committor_interface::{Chunks, instruction_chunks::chunk_realloc_ixs};
-use delegation_program_interface::{self as dpi, StateBuffer};
+use delegation_program_interface::{self as dpi, PayloadBuffer};
 use futures_util::future::{join, join_all, try_join_all};
 use metrics::metrics;
 use rpc_client::{
@@ -12,17 +12,19 @@ use rpc_client::{
         map_magicblock_client_error, send_transaction_with_retries,
     },
 };
+use solana_account_decoder::{UiAccountEncoding, UiDataSliceConfig};
 use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::{Instruction, error::InstructionError};
 use solana_keypair::Keypair;
 use solana_message::{AddressLookupTableAccount, CompileError, VersionedMessage, v0::Message};
 use solana_pubkey::Pubkey;
+use solana_rpc_client_api::config::RpcAccountInfoConfig;
 use solana_signature::Signature;
 use solana_signer::{Signer, SignerError};
 use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction_error::TransactionError;
 use table_mania::{TableMania, error::TableManiaError};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use wheels::{DataLayoutError, layout::Decodable};
 
 use crate::{
@@ -31,7 +33,7 @@ use crate::{
     shared::{
         account_state::DelegationVersion,
         tasks::{
-            Task,
+            Task, UndelegateTask,
             buffer_task::{BufferCleanup, BufferPreparation},
             checked_v2_commit_seq,
             task_strategist::TransactionStrategy,
@@ -71,14 +73,21 @@ impl Preparator {
         cleanup.uniqueness_nonce = strategy.uniqueness_nonce;
         // Record identities before preparation can be cancelled. Only successful
         // intent execution may close these buffers, including partial writes.
-        cleanup.buffers = strategy
-            .tasks
-            .iter()
-            .filter_map(|task| match task {
-                Task::Commit(task) => BufferCleanup::from_commit(task),
-                _ => None,
-            })
-            .collect();
+        let mut inline_undelegations = Vec::new();
+        cleanup.buffers.clear();
+        for task in &strategy.tasks {
+            match task {
+                Task::Commit(task) => cleanup.buffers.extend(BufferCleanup::from_commit(task)),
+                Task::Undelegate(task) if matches!(task.version, DelegationVersion::V2 { .. }) => {
+                    if let Some(generation) = task.payload_generation {
+                        cleanup.buffers.push(BufferCleanup::from_undelegate(task, generation));
+                    } else {
+                        inline_undelegations.push(task);
+                    }
+                }
+                _ => {}
+            }
+        }
         let uniqueness_nonce = strategy.uniqueness_nonce;
         let preparation_futures = strategy.tasks.iter().map(|task| async move {
             let _timer = metrics::observe_committor_intent_task_preparation_time(task);
@@ -102,7 +111,60 @@ impl Preparator {
             .map_err(DeliveryPreparatorError::FailedToPrepareBufferAccounts)?;
         let lookup_tables = res2.map_err(DeliveryPreparatorError::FailedToCreateALTError)?;
 
+        // An inline undelegation can retire a buffer left by an earlier staged commit.
+        // Capture its generation after uploads and before submitting the settlement.
+        if !inline_undelegations.is_empty()
+            && let Err(error) = self
+                .capture_retained_buffers(
+                    &authority.pubkey(),
+                    &inline_undelegations,
+                    &mut cleanup.buffers,
+                )
+                .await
+        {
+            warn!(%error, "Skipping retained buffer cleanup after generation lookup failed");
+        }
         Ok(lookup_tables)
+    }
+
+    async fn capture_retained_buffers(
+        &self,
+        authority: &Pubkey,
+        tasks: &[&UndelegateTask],
+        cleanup: &mut Vec<BufferCleanup>,
+    ) -> Result<(), MagicBlockRpcClientError> {
+        let pdas: Vec<_> = tasks
+            .iter()
+            .map(|task| dpi::payload_buffer_pda(authority, &task.delegated_account.to_bytes()))
+            .collect();
+        let accounts = self
+            .rpc_client
+            .get_multiple_accounts_with_config(
+                &pdas,
+                RpcAccountInfoConfig {
+                    encoding: Some(UiAccountEncoding::Base64),
+                    data_slice: Some(UiDataSliceConfig {
+                        offset: PayloadBuffer::OFFSET_GENERATION,
+                        length: size_of::<u64>(),
+                    }),
+                    commitment: Some(self.rpc_client.commitment()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+        for (task, account) in tasks.iter().zip(accounts) {
+            if let Some(account) = account
+                && account.owner == dpi::id()
+                && let Ok(bytes) = account.data.try_into()
+            {
+                let generation = u64::from_le_bytes(bytes);
+                if generation <= task.final_commit_id {
+                    cleanup.push(BufferCleanup::from_undelegate(task, generation));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Prepares necessary parts for TX if needed, otherwise returns immediately
@@ -121,7 +183,9 @@ impl Preparator {
         };
 
         if matches!(preparation_task.version, DelegationVersion::V2 { .. }) {
-            return self.prepare_state_buffer(authority, &preparation_task, uniqueness_nonce).await;
+            return self
+                .prepare_payload_buffer(authority, &preparation_task, uniqueness_nonce)
+                .await;
         }
 
         // Initialize buffer account. Init + reallocs
@@ -137,48 +201,55 @@ impl Preparator {
 
     /// Resume a v2 upload from its validated prefix. DLP creates and grows the
     /// buffer while writing; each write must confirm before the next offset.
-    async fn prepare_state_buffer(
+    async fn prepare_payload_buffer(
         &self,
         authority: &Keypair,
         task: &BufferPreparation,
         uniqueness_nonce: Option<u64>,
     ) -> Result<(), InternalError> {
-        if task.buffer_data.len() > StateBuffer::MAX_TOTAL_PAYLOAD_LEN as usize {
-            return Err(InternalError::StateBufferTooLarge(task.buffer_data.len()));
+        if task.buffer_data.len() > PayloadBuffer::MAX_TOTAL_PAYLOAD_LEN as usize {
+            return Err(InternalError::PayloadBufferTooLarge(task.buffer_data.len()));
         }
         let authority_pubkey = authority.pubkey();
         let commit_seq =
             checked_v2_commit_seq(task.commit_id).map_err(BufferExecutionError::from)?;
-        let (buffer_pda, bump) =
-            dpi::state_buffer_pda_with_bump(&task.pubkey, commit_seq, &authority_pubkey);
+        let generation = u64::from(commit_seq);
+        let buffer_id = task.pubkey.to_bytes();
+        let (buffer_pda, bump) = dpi::payload_buffer_pda_with_bump(&authority_pubkey, &buffer_id);
         let mut offset = 0;
         if let Some(account) = self.rpc_client.get_account(&buffer_pda).await?
             && !(account.owner == Pubkey::default()
                 && account.data.is_empty()
                 && !account.executable)
         {
-            let invalid = || InternalError::InvalidStateBuffer(buffer_pda);
+            let invalid = || InternalError::InvalidPayloadBuffer(buffer_pda);
             if account.owner != dpi::id() || account.executable {
                 return Err(invalid());
             }
-            let buffer = StateBuffer::decode(&account.data).map_err(|_| invalid())?;
+            let buffer = PayloadBuffer::decode(&account.data).map_err(|_| invalid())?;
             let payload = buffer.payload();
-            if buffer.discriminator() != StateBuffer::DISCRIMINATOR
+            if buffer.discriminator() != PayloadBuffer::DISCRIMINATOR
                 || buffer.bump() != bump
                 || *buffer.authority() != authority_pubkey
                 || *buffer.rent_payer() != authority_pubkey
-                || *buffer.account_pubkey() != task.pubkey
-                || buffer.commit_seq() != commit_seq
-                || buffer.total_len() as usize != task.buffer_data.len()
-                || !task.buffer_data.starts_with(payload.as_slice())
-                || buffer.finalized() != (payload.len() == task.buffer_data.len())
+                || *buffer.buffer_id() != buffer_id
+                || buffer.generation() > generation
+                || buffer.locked_by().is_some()
             {
                 return Err(invalid());
             }
-            if buffer.finalized() {
-                return Ok(());
+            if buffer.generation() == generation {
+                if buffer.total_len() as usize != task.buffer_data.len()
+                    || !task.buffer_data.starts_with(payload.as_slice())
+                    || buffer.finalized() != (payload.len() == task.buffer_data.len())
+                {
+                    return Err(invalid());
+                }
+                if buffer.finalized() {
+                    return Ok(());
+                }
+                offset = payload.len();
             }
-            offset = payload.len();
         }
         let write_instructions = task
             .write_instructions(&authority_pubkey, offset)
@@ -594,10 +665,10 @@ impl From<MagicBlockRpcClientError> for BufferExecutionError {
 
 #[derive(thiserror::Error, Debug)]
 pub enum InternalError {
-    #[error("V2 StateBuffer payload is too large: {0} bytes")]
-    StateBufferTooLarge(usize),
-    #[error("V2 StateBuffer does not match the upload: {0}")]
-    InvalidStateBuffer(Pubkey),
+    #[error("V2 PayloadBuffer payload is too large: {0} bytes")]
+    PayloadBufferTooLarge(usize),
+    #[error("V2 PayloadBuffer does not match the upload: {0}")]
+    InvalidPayloadBuffer(Pubkey),
     #[error("0 retries was requested")]
     ZeroRetriesRequested,
     #[error("Chunks PDA does not exist for writing. pda: {0}")]
@@ -617,8 +688,8 @@ impl InternalError {
     /// count as transient alongside RPC and table-sync failures.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::StateBufferTooLarge(_)
-            | Self::InvalidStateBuffer(_)
+            Self::PayloadBufferTooLarge(_)
+            | Self::InvalidPayloadBuffer(_)
             | Self::ZeroRetriesRequested
             | Self::Borsh(_) => false,
             Self::ChunksPDAMissing(_) => true,
@@ -683,7 +754,7 @@ mod tests {
     use solana_account::Account;
     use solana_account_decoder::{UiAccountEncoding, encode_ui_account};
     use solana_rpc_client::{
-        mock_sender::MockSender,
+        mock_sender::{MockSender, MocksMap},
         nonblocking::rpc_client::RpcClient,
         rpc_sender::{RpcSender, RpcTransportStats},
     };
@@ -697,8 +768,73 @@ mod tests {
         transaction::{MAX_TRANSACTION_WIRE_SIZE, serialized_transaction_size},
     };
 
+    #[tokio::test]
+    async fn v2_cleanup_captures_the_buffer_generation_before_undelegation() {
+        let authority = Keypair::new();
+        let cluster = Pubkey::new_unique();
+        let staged = Pubkey::new_unique();
+        let retained = Pubkey::new_unique();
+        let undelegate = |delegated_account, payload_generation| {
+            Task::Undelegate(UndelegateTask {
+                version: DelegationVersion::V2 { cluster },
+                delegated_account,
+                final_commit_id: 9,
+                owner_program: Pubkey::new_unique(),
+                rent_reimbursement: authority.pubkey(),
+                settlement_lamports: 0,
+                payload_generation,
+                include_undelegation_request: false,
+            })
+        };
+        let strategy = TransactionStrategy {
+            tasks: vec![
+                undelegate(staged, Some(9)),
+                undelegate(retained, None),
+                undelegate(Pubkey::new_unique(), None),
+                undelegate(Pubkey::new_unique(), None),
+            ],
+            ..Default::default()
+        };
+        let header = |generation: u64| {
+            encode_ui_account(
+                &Pubkey::default(),
+                &Account {
+                    owner: dpi::id(),
+                    data: generation.to_le_bytes().to_vec(),
+                    ..Account::default()
+                },
+                UiAccountEncoding::Base64,
+                None,
+                None,
+            )
+        };
+        let mut mocks = MocksMap::default();
+        mocks.insert(
+            RpcRequest::GetMultipleAccounts,
+            json!({"context":{"slot":1},"value":[header(7), null, header(10)]}),
+        );
+        let rpc = MagicblockRpcClient::from(RpcClient::new_mock_with_mocks_map("succeeds", mocks));
+        let tables = TableMania::new(rpc.clone(), authority.pubkey());
+        let preparator = Preparator::new(rpc, tables, ComputeBudgetConfig::new(0));
+        let mut cleanup = CleanupResources::default();
+        preparator
+            .prepare_for_delivery(&authority, &strategy, &mut cleanup)
+            .await
+            .unwrap();
+
+        assert_eq!(cleanup.buffers.len(), 2);
+        for (close, (account, generation)) in
+            cleanup.buffers.iter().zip([(staged, 9), (retained, 7)])
+        {
+            let ix = close.instruction(&authority.pubkey()).unwrap();
+            let args = dpi::CloseBufferArgs::decode(&ix.data[1..]).unwrap();
+            assert_eq!(args.buffer_id(), &account.to_bytes());
+            assert_eq!(args.expected_generation(), generation);
+        }
+    }
+
     struct Upload {
-        buffer: StateBuffer,
+        buffer: PayloadBuffer,
         present: bool,
         awaiting_confirmation: bool,
         offsets: Vec<u32>,
@@ -750,9 +886,15 @@ mod tests {
                     );
                     upload.awaiting_confirmation = true;
                     match instruction.data[0] {
-                        tag if tag == dpi::Instruction::WriteStateBuffer as u8 => {
+                        tag if tag == dpi::Instruction::WriteBuffer as u8 => {
                             let args =
-                                dpi::WriteStateBufferArgs::decode(&instruction.data[1..]).unwrap();
+                                dpi::WriteBufferArgs::decode(&instruction.data[1..]).unwrap();
+                            if args.generation() > upload.buffer.generation {
+                                upload.buffer.generation = args.generation();
+                                upload.buffer.total_len = args.total_len();
+                                upload.buffer.payload.clear();
+                                upload.buffer.finalized = false;
+                            }
                             assert_eq!(args.offset() as usize, upload.buffer.payload.len());
                             assert_eq!(args.total_len(), upload.buffer.total_len);
                             upload.offsets.push(args.offset());
@@ -761,17 +903,13 @@ mod tests {
                                 upload.buffer.payload.len() == args.total_len() as usize;
                             upload.present = true;
                         }
-                        tag if tag == dpi::Instruction::CloseStateBuffer as u8 => {
+                        tag if tag == dpi::Instruction::CloseBuffer as u8 => {
                             let buffer = &upload.buffer;
                             assert_eq!(
                                 keys[instruction.accounts[1] as usize],
-                                dpi::state_buffer_pda(
-                                    &buffer.account_pubkey,
-                                    buffer.commit_seq,
-                                    &buffer.authority
-                                )
+                                dpi::payload_buffer_pda(&buffer.authority, &buffer.buffer_id,)
                             );
-                            assert_eq!(keys[instruction.accounts[3] as usize], buffer.rent_payer);
+                            assert_eq!(keys[instruction.accounts[2] as usize], buffer.rent_payer);
                             upload.closes += 1;
                             upload.present = false;
                         }
@@ -795,7 +933,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_buffers_resume_in_order_and_close_after_success() {
+    async fn v2_buffers_resume_in_order_and_remain_reusable() {
         for use_diff in [false, true] {
             let authority = Keypair::new();
             let pubkey = Pubkey::new_unique();
@@ -828,17 +966,22 @@ mod tests {
             // Resume a partial diff, including a prefix that is not chunk-aligned.
             let prefix_len = if use_diff { 37 } else { 0 };
             let upload = Arc::new(Mutex::new(Upload {
-                buffer: StateBuffer {
-                    discriminator: StateBuffer::DISCRIMINATOR,
-                    bump: dpi::state_buffer_pda_with_bump(&pubkey, 1, &authority.pubkey()).1,
+                buffer: PayloadBuffer {
+                    discriminator: PayloadBuffer::DISCRIMINATOR,
+                    bump: dpi::payload_buffer_pda_with_bump(
+                        &authority.pubkey(),
+                        &pubkey.to_bytes(),
+                    )
+                    .1,
                     authority: authority.pubkey(),
                     rent_payer: authority.pubkey(),
-                    account_pubkey: pubkey,
-                    commit_seq: 1,
+                    buffer_id: pubkey.to_bytes(),
+                    generation: 1,
+                    locked_by: None,
                     data_hash: [0; 32],
                     total_len: data.len() as u32,
                     finalized: false,
-                    payload_alignment_padding: [0; 2],
+                    payload_alignment_padding: [0],
                     payload: data[..prefix_len].to_vec(),
                 },
                 present: use_diff,
@@ -884,7 +1027,7 @@ mod tests {
             upload.lock().unwrap().buffer.payload[0] ^= 1;
             assert!(matches!(
                 preparator.prepare_task(&authority, &strategy.tasks[0], None).await,
-                Err(InternalError::InvalidStateBuffer(_))
+                Err(InternalError::InvalidPayloadBuffer(_))
             ));
             upload.lock().unwrap().buffer.payload[0] ^= 1;
             preparator.cleanup(&authority, &cleanup, false).await.unwrap();
@@ -895,8 +1038,8 @@ mod tests {
             for _ in 0..2 {
                 preparator.cleanup(&authority, &cleanup, true).await.unwrap();
             }
-            assert!(!upload.lock().unwrap().present);
-            assert_eq!(upload.lock().unwrap().closes, 2);
+            assert!(upload.lock().unwrap().present);
+            assert_eq!(upload.lock().unwrap().closes, 0);
         }
     }
 }

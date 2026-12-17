@@ -93,17 +93,20 @@ impl BufferPreparation {
                     data_chunk: chunk.to_vec(),
                     commit_id: self.commit_id,
                 })),
-                DelegationVersion::V2 { .. } => Ok(dpi::instruction::write_state_buffer(
-                    *authority,
-                    *authority,
-                    self.pubkey,
-                    dpi::WriteStateBufferArgs {
-                        commit_seq: checked_v2_commit_seq(self.commit_id)?,
-                        total_len: self.buffer_data.len() as u32,
-                        offset: offset as u32,
-                        chunk: chunk.to_vec(),
-                    },
-                )),
+                DelegationVersion::V2 { .. } => {
+                    let commit_seq = checked_v2_commit_seq(self.commit_id)?;
+                    Ok(dpi::instruction::write_buffer(
+                        *authority,
+                        *authority,
+                        dpi::WriteBufferArgs {
+                            buffer_id: self.pubkey.to_bytes(),
+                            generation: u64::from(commit_seq),
+                            total_len: self.buffer_data.len() as u32,
+                            offset: offset as u32,
+                            chunk: chunk.to_vec(),
+                        },
+                    ))
+                }
             }
         };
         if self.buffer_data.is_empty() && matches!(self.version, DelegationVersion::V2 { .. }) {
@@ -131,11 +134,15 @@ impl BufferPreparation {
 pub(crate) struct BufferCleanup {
     pub version: DelegationVersion,
     pub pubkey: Pubkey,
+    /// Legacy buffer PDA seed or the v2 buffer generation to close.
     pub commit_id: u64,
 }
 
 impl BufferCleanup {
     pub(crate) fn from_commit(task: &CommitTask) -> Option<Self> {
+        if matches!(task.version, DelegationVersion::V2 { .. }) {
+            return None;
+        }
         match &task.delivery {
             CommitDelivery::StateInBuffer | CommitDelivery::DiffInBuffer { .. } => Some(Self {
                 version: task.version,
@@ -146,14 +153,25 @@ impl BufferCleanup {
         }
     }
 
+    pub(crate) fn from_undelegate(
+        task: &crate::shared::tasks::UndelegateTask,
+        generation: u64,
+    ) -> Self {
+        Self {
+            version: task.version,
+            pubkey: task.delegated_account,
+            commit_id: generation,
+        }
+    }
+
     pub(crate) fn instruction(&self, authority: &Pubkey) -> Result<Instruction, DataLayoutError> {
         if matches!(self.version, DelegationVersion::V2 { .. }) {
             // The committor funds its own buffers, so it is also the stored rent payer.
-            return dpi::instruction::close_state_buffer(
+            return dpi::instruction::close_buffer(
                 *authority,
-                self.pubkey,
-                checked_v2_commit_seq(self.commit_id)?,
+                self.pubkey.to_bytes(),
                 *authority,
+                self.commit_id,
             );
         }
         Ok(create_close_ix(CreateCloseIxArgs {
@@ -171,11 +189,7 @@ impl BufferCleanup {
 
     pub(crate) fn buffer_pda(&self, authority: &Pubkey) -> Result<Pubkey, DataLayoutError> {
         if matches!(self.version, DelegationVersion::V2 { .. }) {
-            return Ok(dpi::state_buffer_pda(
-                &self.pubkey,
-                checked_v2_commit_seq(self.commit_id)?,
-                authority,
-            ));
+            return Ok(dpi::payload_buffer_pda(authority, &self.pubkey.to_bytes()));
         }
         Ok(pdas::buffer_pda(
             authority,
