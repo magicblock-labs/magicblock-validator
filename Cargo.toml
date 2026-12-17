@@ -87,20 +87,14 @@ nucleus = { package = "magicblock-engine-nucleus", git = "https://github.com/mag
 replicator = { package = "magicblock-replicator", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.1" }
 v42-calculator-interface = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.1" }
 
-agave-precompiles = { version = "=4.5.0", features = ["agave-unstable-api"] }
-agave-syscalls = { package = "solana-syscalls", version = "=4.5.0", features = [
-    "agave-unstable-api"
-] }
 agave-transaction-view = { version = "=10.1.0", features = ["agave-unstable-api"] }
 anyhow = "1.0.104"
 arc-swap = { version = "1.9.5" }
 assert_matches = "1.5.0"
-async-nats = "0.46.0"
 async-stream = "0.3.6"
 async-trait = "0.1.92"
 base64 = "0.23.1"
 bincode = "1.3.3"
-blake3 = "1.8.9"
 borsh = { version = "1.8.1", features = ["derive", "unstable__schema"] }
 bytes = "1.12.0"
 bs58 = "0.5.1"
@@ -120,19 +114,11 @@ hydra-api = "0.2.2"
 hyper = "1.11.1"
 hyper-util = "0.1.20"
 isocountry = "0.3.2"
-itertools = "0.15.0"
 json = { package = "serde_json", version = "1.0.151" }
 lazy_static = "1.5.0"
-libc = "0.2.189"
-light-client = "0.23.0"
-light-compressed-account = "0.11.0"
-light-hasher = "5.0.0"
-light-sdk = "0.23.0"
-light-sdk-types = "0.23.0"
 lru = "0.18.4"
 mimalloc = "0.1.52"
 num-derive = "0.5.1"
-num-format = "0.4.4"
 num-traits = "0.2.19"
 num_cpus = "1.17.0"
 parking_lot = "0.12.5"
@@ -141,27 +127,21 @@ pin-project = "1.1.13"
 prometheus = "0.14.0"
 rand = "0.10.5"
 reqwest = "0.12.28"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
-rustc-hash = "2.1.3"
-rustls = { version = "0.23.44", default-features = false, features = ["aws_lc_rs", "std"] }
 scc = "3.9.6"
 serde = "1.0.230"
-serde_with = "3.25.0"
+serde_with = { version = "3.25.0", default-features = false, features = ["macros"] }
 serial_test = "4.0.1"
 sha3 = "0.10.9"
-static_assertions = "1.1.0"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = "1.54.2"
 tokio-stream = "0.1.19"
 tokio-tungstenite = { version = "0.28.0", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7.20"
-toml = "0.8.23"
 tonic = "0.14.6"
 tracing = "0.1.45"
 tracing-log = { version = "0.2.0", features = ["log-tracer"] }
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
-twox-hash = { version = "2.1.5", default-features = false, features = ["alloc", "xxhash3_64"] }
 url = "2.5.8"
 wincode = "0.6.3"
 yellowstone-grpc-client = { git = "https://github.com/rpcpool/yellowstone-grpc.git", rev = "44272796e8475eefa5994e67ca19ddb0012d47f2" }
@@ -174,20 +154,12 @@ solana-account-decoder-client-types = { version = "=4.5.0" }
 solana-account-info = { version = "3.2.0" }
 solana-address = { version = "2.9.0" }
 solana-address-lookup-table-interface = { version = "4.0" }
-solana-bpf-loader-program = { version = "=4.5.0", features = ["agave-unstable-api"] }
 solana-clock = { version = "4.0.0" }
-solana-cluster-type = { version = "3.1" }
 solana-commitment-config = { version = "3.1" }
 solana-compute-budget = { version = "=4.5.0", features = ["agave-unstable-api"] }
-solana-compute-budget-instruction = { version = "=4.5.0", features = ["agave-unstable-api"] }
 solana-compute-budget-interface = { version = "3.0" }
-solana-compute-budget-program = { version = "=4.5.0", features = ["agave-unstable-api"] }
-solana-cpi = { version = "3.1.0" }
-solana-feature-gate-interface = { version = "5.0.0" }
 solana-feature-set = { package = "agave-feature-set", version = "=4.5.0" }
 solana-fee-calculator = { version = "3.4.0" }
-solana-fee-structure = { version = "4.1.0" }
-solana-genesis-config = { version = "=5.0.1" }
 solana-hash = { version = "4.7.0" }
 solana-instruction = { version = "4.0.0" }
 solana-instruction-error = "3.1.0"
@@ -201,10 +173,7 @@ solana-log-collector = { package = "solana-svm-log-collector", version = "=4.5.0
 solana-message = { version = "6.0.0" }
 solana-native-token = { version = "3.0.0" }
 solana-packet = { version = "4.5.0" }
-solana-precompile-error = "3.0.0"
 solana-program = "4.0"
-solana-program-error = { version = "3.0.1" }
-solana-program-option = { version = "3.0" }
 solana-program-pack = { version = "3.0" }
 solana-program-runtime = { version = "=4.5.0", features = ["agave-unstable-api"] }
 solana-pubkey = { version = "4.4.0" }
@@ -219,16 +188,12 @@ solana-signature = { version = "3.6.0" }
 solana-signer = { version = "4.0.0" }
 solana-slot-hashes = { version = "4.0.0" }
 solana-svm = { version = "=4.5.0", features = ["agave-unstable-api"] }
-solana-svm-transaction = { version = "8.0.0" }
 solana-system-interface = { version = "3.3.0" }
-solana-system-program = { version = "=4.5.0", features = ["agave-unstable-api"] }
-solana-sysvar = { version = "5.0.0" }
 solana-transaction = { version = "6.0.0" }
 solana-transaction-context = { version = "=4.5.0" }
 solana-transaction-error = { version = "4.1.0" }
 solana-transaction-status = { version = "=4.5.0", features = ["agave-unstable-api"] }
 solana-transaction-status-client-types = "=4.5.0"
-solana-zk-elgamal-proof-program = { version = "=4.5.0", features = ["agave-unstable-api"] }
 spl-token = { package = "spl-token-interface", version = "3.0" }
 spl-token-2022 = { package = "spl-token-2022-interface", version = "4.0" }
 

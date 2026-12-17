@@ -18,9 +18,7 @@ metrics = { workspace = true }
 program = { workspace = true }
 nucleus = { workspace = true }
 solana-account = { workspace = true }
-solana-hash = { workspace = true }
 solana-instruction = { workspace = true, features = ["wincode"] }
-solana-keypair = { workspace = true }
 solana-message = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-rpc-client = { workspace = true }
