@@ -1,6 +1,6 @@
 use std::{collections::HashSet, ops::ControlFlow, time::Duration};
 
-use committor_interface::{Chunks, instruction_chunks::chunk_realloc_ixs};
+use committor_interface::instruction_chunks::chunk_realloc_ixs;
 use futures_util::future::{join, join_all, try_join_all};
 use metrics::metrics;
 use rpc_client::{
@@ -12,7 +12,8 @@ use rpc_client::{
     },
 };
 use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_instruction::{Instruction, error::InstructionError};
+use solana_instruction::Instruction;
+use solana_instruction_error::InstructionError;
 use solana_keypair::Keypair;
 use solana_message::{AddressLookupTableAccount, CompileError, VersionedMessage, v0::Message};
 use solana_pubkey::Pubkey;
@@ -56,7 +57,7 @@ impl Preparator {
     }
 
     /// Prepares buffers and necessary pieces for optimized TX
-    pub(crate) async fn prepare_for_delivery(
+    pub(super) async fn prepare_for_delivery(
         &self,
         authority: &Keypair,
         strategy: &TransactionStrategy,
@@ -73,97 +74,49 @@ impl Preparator {
                 _ => None,
             })
             .collect();
-        let uniqueness_nonce = strategy.uniqueness_nonce;
-        let preparation_futures = strategy.tasks.iter().map(|task| async move {
-            let _timer = metrics::observe_committor_intent_task_preparation_time(task);
-            self.prepare_task_handling_errors(authority, task, uniqueness_nonce).await
-        });
+        let tasks = strategy
+            .tasks
+            .iter()
+            .map(|task| self.prepare_task(authority, task, strategy.uniqueness_nonce));
+        let tables = self.prepare_lookup_tables(
+            authority,
+            &strategy.lookup_tables_keys,
+            &mut cleanup.alt_reservation,
+        );
 
-        let task_preparations = join_all(preparation_futures);
-        let alts_preparations = async {
-            let _timer = metrics::observe_committor_intent_alt_preparation_time();
-            self.prepare_lookup_tables(
-                authority,
-                &strategy.lookup_tables_keys,
-                &mut cleanup.alt_reservation,
-            )
-            .await
-        };
-
-        let (res1, res2) = join(task_preparations, alts_preparations).await;
-        res1.into_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(DeliveryPreparatorError::FailedToPrepareBufferAccounts)?;
-        let lookup_tables = res2.map_err(DeliveryPreparatorError::FailedToCreateALTError)?;
-
-        Ok(lookup_tables)
+        let (tasks, tables) = join(join_all(tasks), tables).await;
+        tasks
+            .into_iter()
+            .collect::<Result<(), _>>()
+            .map_err(|err| DeliveryPreparatorError::FailedToPrepareBufferAccounts(err.into()))?;
+        tables.map_err(DeliveryPreparatorError::FailedToCreateALTError)
     }
 
-    /// Prepares necessary parts for TX if needed, otherwise returns immediately
-    pub(crate) async fn prepare_task(
+    async fn prepare_task(
         &self,
         authority: &Keypair,
         task: &Task,
         uniqueness_nonce: Option<u64>,
-    ) -> DeliveryPreparatorResult<(), InternalError> {
-        let preparation_task = match task {
-            Task::CommitFinalize(commit_finalize_task) => {
-                BufferPreparation::from_commit_finalize(commit_finalize_task)
-            }
-            _ => None,
+    ) -> Result<(), BufferExecutionError> {
+        let _timer = metrics::observe_committor_intent_task_preparation_time(task);
+        let Task::CommitFinalize(task) = task else {
+            return Ok(());
         };
-        let Some(preparation_task) = preparation_task else {
+        let Some(buffer) = BufferPreparation::from_commit_finalize(task) else {
             return Ok(());
         };
 
-        // Initialize buffer account. Init + reallocs
-        self.initialize_buffer_account(authority, &preparation_task, uniqueness_nonce)
-            .await?;
-
-        // Writing chunks with some retries
-        self.write_buffer_with_retries(authority, &preparation_task, uniqueness_nonce)
-            .await?;
-
-        Ok(())
-    }
-
-    /// Runs `prepare_task` and, if the buffer was already initialized,
-    /// performs cleanup and retries once.
-    pub(crate) async fn prepare_task_handling_errors(
-        &self,
-        authority: &Keypair,
-        task: &Task,
-        uniqueness_nonce: Option<u64>,
-    ) -> Result<(), InternalError> {
-        let res = self.prepare_task(authority, task, uniqueness_nonce).await;
-        match res {
-            Err(InternalError::BufferExecution(
-                BufferExecutionError::AccountAlreadyInitializedError(err, signature),
-            )) => {
+        match self.prepare_buffer(authority, &buffer, uniqueness_nonce).await {
+            Err(BufferExecutionError::AccountAlreadyInitializedError(err, signature)) => {
                 info!(error = ?err, signature = ?signature, "Buffer already was initialized");
             }
-            // Return in any other case
-            res => return res,
+            result => return result,
         }
 
-        // Preparation failed due to buffer existing - cleanup and retry
-        let preparation_task = match task {
-            Task::CommitFinalize(commit_finalize_task) => {
-                BufferPreparation::from_commit_finalize(commit_finalize_task)
-            }
-            _ => None,
-        };
-        let Some(preparation_task) = preparation_task else {
-            return Ok(());
-        };
-
-        // Cleanup
-        let cleanup_task = preparation_task.cleanup_task();
-        self.cleanup_buffers(authority, &[cleanup_task], uniqueness_nonce).await?;
+        self.cleanup_buffers(authority, &[buffer.cleanup_task()], uniqueness_nonce)
+            .await?;
         self.rpc_client.invalidate_cached_blockhash().await;
-
-        // Retry preparation
-        self.prepare_task(authority, task, uniqueness_nonce).await
+        self.prepare_buffer(authority, &buffer, uniqueness_nonce).await
     }
 
     /// Initializes buffer account for future writes
@@ -213,38 +166,21 @@ impl Preparator {
         Ok(())
     }
 
-    /// Fills up initialized buffer
-    async fn write_buffer_with_retries(
+    async fn prepare_buffer(
         &self,
         authority: &Keypair,
-        preparation_task: &BufferPreparation,
+        buffer: &BufferPreparation,
         uniqueness_nonce: Option<u64>,
-    ) -> DeliveryPreparatorResult<(), InternalError> {
-        let authority_pubkey = authority.pubkey();
-        let write_instructions = preparation_task.write_instructions(&authority_pubkey);
+    ) -> Result<(), BufferExecutionError> {
+        self.initialize_buffer_account(authority, buffer, uniqueness_nonce).await?;
 
-        self.write_missing_chunks(
-            authority,
-            &preparation_task.chunks,
-            &write_instructions,
-            uniqueness_nonce,
-        )
-        .await
-    }
-
-    /// Extract & write missing chunks asynchronously
-    async fn write_missing_chunks(
-        &self,
-        authority: &Keypair,
-        chunks: &Chunks,
-        write_instructions: &[Instruction],
-        uniqueness_nonce: Option<u64>,
-    ) -> DeliveryPreparatorResult<(), InternalError> {
-        let missing_chunks = chunks.get_missing_chunks();
-        let mut chunks_write_instructions = missing_chunks
+        let write_instructions = buffer.write_instructions(&authority.pubkey());
+        let mut writes = buffer
+            .chunks
+            .get_missing_chunks()
             .into_iter()
-            .map(|missing_index| {
-                let instruction = write_instructions[missing_index].clone();
+            .map(|index| {
+                let instruction = write_instructions[index].clone();
                 let mut instructions =
                     self.compute_budget_config.buffer_write.instructions(instruction.data.len());
                 instructions.push(instruction);
@@ -252,11 +188,11 @@ impl Preparator {
             })
             .collect::<Vec<_>>();
 
-        for batch in chunks_write_instructions.chunks_mut(MAX_PARALLEL_BUFFER_SENDS) {
-            let fut_iter = batch.iter_mut().map(|instructions| {
+        for batch in writes.chunks_mut(MAX_PARALLEL_BUFFER_SENDS) {
+            let sends = batch.iter_mut().map(|instructions| {
                 self.send_ixs_with_retry(instructions, authority, 5, uniqueness_nonce)
             });
-            try_join_all(fut_iter).await?;
+            try_join_all(sends).await?;
         }
 
         Ok(())
@@ -325,7 +261,8 @@ impl Preparator {
         let default_error_mapper = BufferErrorMapper {
             transaction_error_mapper: IntentTransactionErrorMapper,
         };
-        let attempt = || async { self.try_send_ixs(instructions, authority).await };
+        let instructions = instructions.as_slice();
+        let attempt = || self.try_send_ixs(instructions, authority);
 
         send_transaction_with_retries(attempt, default_error_mapper, |i, _| i >= max_attempts)
             .await?;
@@ -360,6 +297,7 @@ impl Preparator {
         lookup_table_keys: &[Pubkey],
         reserved: &mut HashSet<Pubkey>,
     ) -> DeliveryPreparatorResult<Vec<AddressLookupTableAccount>, InternalError> {
+        let _timer = metrics::observe_committor_intent_alt_preparation_time();
         if lookup_table_keys.is_empty() {
             return Ok(vec![]);
         }
@@ -508,7 +446,7 @@ impl BufferExecutionError {
     pub fn is_transient(&self) -> bool {
         match self {
             // Leftover buffer from a prior attempt: the cleanup-and-retry in
-            // `prepare_task_handling_errors` failed, a fresh attempt can heal
+            // `prepare_task` failed, a fresh attempt can heal
             Self::AccountAlreadyInitializedError(_, _) => true,
             Self::TransactionSendError(err) => err.is_transient(),
         }

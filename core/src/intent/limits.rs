@@ -428,6 +428,7 @@ fn candidate_compile_error(error: CompileError) -> CandidateFitError {
         CompileError::UnknownInstructionKey(key) => {
             CandidateFitError::Internal(format!("unknown instruction key {key}"))
         }
+        other => CandidateFitError::Internal(other.to_string()),
     }
 }
 

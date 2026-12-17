@@ -291,7 +291,7 @@ mod tests {
             (send_transaction_error("connection reset"), false),
             (
                 MagicBlockRpcClientError::LookupTableDeserialize(
-                    solana_instruction::error::InstructionError::GenericError,
+                    solana_instruction_error::InstructionError::GenericError,
                 ),
                 false,
             ),

@@ -124,7 +124,7 @@ impl RefcountedPubkeys {
         if let Some(entry) = self.pubkeys.get(pubkey) {
             entry
                 .refcount
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |x| {
                     if x == 0 { None } else { Some(x - 1) }
                 })
                 .is_ok()

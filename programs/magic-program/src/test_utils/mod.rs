@@ -4,7 +4,8 @@ use magic_program_api::{
     MAGIC_ACCOUNT_PROGRAM_ID, MAGIC_ACCOUNT_VAULT_PUBKEY, OUTBOX_INTENT_PROGRAM_ID, id,
 };
 use solana_account::{AccountBuilder, AccountMode, AccountSharedData};
-use solana_instruction::{AccountMeta, error::InstructionError};
+use solana_instruction::AccountMeta;
+use solana_instruction_error::InstructionError;
 use solana_program_runtime::{
     invoke_context::{InvokeContext, mock_process_instruction},
     loaded_programs::ProgramCacheEntry,

@@ -180,7 +180,7 @@ impl TransactionUtils {
             | Err(CompileError::AddressTableLookupIndexOverflow) => {
                 Err(TaskStrategistError::FailedToFit)
             }
-            Err(err @ CompileError::UnknownInstructionKey(_)) => Err(err.into()),
+            Err(err) => Err(err.into()),
         }?;
 
         // SignerError is critical

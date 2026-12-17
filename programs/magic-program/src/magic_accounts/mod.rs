@@ -18,7 +18,7 @@ pub(crate) use process_create::process_create_magic_account;
 pub(crate) use process_create_magic_ata::process_create_magic_ata;
 pub(crate) use process_resize::process_resize_magic_account;
 use solana_account::ReadableAccount;
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_transaction_context::transaction::TransactionContext;
 
 use crate::utils::accounts::{self, InstructionAccount};

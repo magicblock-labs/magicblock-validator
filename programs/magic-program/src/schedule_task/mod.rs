@@ -4,7 +4,8 @@ mod process_schedule_task;
 use magic_program_api::instruction::MagicBlockInstruction;
 pub(crate) use process_cancel_task::*;
 pub(crate) use process_schedule_task::*;
-use solana_instruction::{Instruction, error::InstructionError};
+use solana_instruction::Instruction;
+use solana_instruction_error::InstructionError;
 use solana_log_collector::ic_msg;
 use solana_program_runtime::invoke_context::InvokeContext;
 

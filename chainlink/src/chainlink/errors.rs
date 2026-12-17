@@ -3,7 +3,7 @@ use solana_program::program_error::ProgramError;
 use solana_pubkey::Pubkey;
 use thiserror::Error;
 
-use crate::remote_account_provider::RemoteAccountProviderError;
+use crate::{cloner::errors::ClonerError, remote_account_provider::RemoteAccountProviderError};
 
 pub type ChainlinkResult<T> = Result<T, ChainlinkError>;
 
@@ -18,7 +18,7 @@ pub enum ChainlinkError {
     Keeper(#[from] keeper::error::KeeperError),
 
     #[error("Engine clone operation failed: {0}")]
-    ClonerError(#[from] crate::cloner::errors::ClonerError),
+    ClonerError(#[source] Box<ClonerError>),
 
     #[error("Timed out ensuring accounts after {0}s")]
     EnsureAccountsTimeout(u64),
@@ -44,7 +44,7 @@ pub enum ChainlinkError {
     ResolvedAccountCouldNoLongerBeFound(Pubkey),
 
     #[error("Failed to subscribe to account {0}: {1:?}")]
-    FailedToSubscribeToAccount(Pubkey, RemoteAccountProviderError),
+    FailedToSubscribeToAccount(Pubkey, Box<RemoteAccountProviderError>),
 
     #[error("Failed to resolve program data account {0} for program {1}")]
     FailedToResolveProgramDataAccount(Pubkey, Pubkey),
@@ -69,4 +69,10 @@ pub enum ChainlinkError {
 
     #[error("Failed to perform risk check: {0}")]
     RiskCheckFailed(#[from] RiskError),
+}
+
+impl From<ClonerError> for ChainlinkError {
+    fn from(error: ClonerError) -> Self {
+        Self::ClonerError(Box::new(error))
+    }
 }

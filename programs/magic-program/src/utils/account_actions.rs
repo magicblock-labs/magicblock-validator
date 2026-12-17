@@ -1,5 +1,5 @@
 use solana_account::{AccountMode, AccountSharedData, ReadableAccount, WritableAccount};
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_log_collector::ic_msg;
 use solana_program_runtime::invoke_context::InvokeContext;
 

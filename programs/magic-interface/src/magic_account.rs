@@ -1,4 +1,4 @@
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 
 use crate::{MAGIC_ACCOUNT_RENT_PER_BYTE, MAGIC_ACCOUNT_STATIC_SIZE};
 

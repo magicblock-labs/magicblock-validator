@@ -2,7 +2,7 @@
 
 use magic_program_api::MAGIC_ACCOUNT_VAULT_PUBKEY;
 use solana_account::{AccountMode, ReadableAccount, StateFlags};
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_program_runtime::invoke_context::InvokeContext;
 use solana_pubkey::Pubkey;
 use solana_sdk_ids::system_program;

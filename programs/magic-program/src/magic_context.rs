@@ -1,6 +1,6 @@
 use magic_program_api::MAGIC_CONTEXT_SIZE;
 use serde::{Deserialize, Serialize};
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use wincode::{
     SchemaRead, SchemaWrite,
     config::{Configuration, deserialize, serialize_into, serialized_size},
@@ -92,15 +92,8 @@ fn magic_context_config() -> impl wincode::config::Config {
 }
 
 fn is_zeroed(buf: &[u8]) -> bool {
-    const VEC_SIZE_LEN: usize = 8;
-    const ZEROS: [u8; VEC_SIZE_LEN] = [0; VEC_SIZE_LEN];
-    let mut chunks = buf.chunks_exact(VEC_SIZE_LEN);
-
-    #[allow(clippy::indexing_slicing)]
-    {
-        chunks.all(|chunk| chunk == &ZEROS[..])
-            && chunks.remainder() == &ZEROS[..chunks.remainder().len()]
-    }
+    let (chunks, remainder) = buf.as_chunks::<8>();
+    chunks.iter().all(|chunk| *chunk == [0; 8]) && remainder.iter().all(|&byte| byte == 0)
 }
 
 #[cfg(test)]

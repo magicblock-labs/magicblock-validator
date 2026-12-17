@@ -4,6 +4,7 @@ use keeper::testkit::{load_v42_lamports, store_v42};
 use setup::{PROGRAM_ID, RpcTestEnv, remote_account_claims_header, transfer};
 use solana_account_decoder::UiAccountEncoding;
 use solana_hash::Hash as BlockHash;
+use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
 use solana_rpc_client_api::config::{
@@ -461,7 +462,7 @@ async fn test_get_fee_for_message() {
 
     let fee = env
         .rpc
-        .get_fee_for_message(&transfer_tx.message)
+        .get_fee_for_versioned_message(&VersionedMessage::Legacy(transfer_tx.message))
         .await
         .expect("get_fee_for_message failed");
 

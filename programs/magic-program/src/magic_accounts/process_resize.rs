@@ -1,7 +1,7 @@
 //! Resize Magic account instruction processor
 
 use magic_program_api::magic_account;
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_log_collector::ic_msg;
 use solana_program_runtime::invoke_context::InvokeContext;
 use solana_transaction_context::transaction::TransactionContext;

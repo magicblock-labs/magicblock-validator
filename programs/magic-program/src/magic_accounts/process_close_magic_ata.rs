@@ -1,6 +1,6 @@
 use mbv_core::token_programs::try_get_magic_ata_info;
 use solana_account::{AccountMode, WritableAccount};
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_log_collector::ic_msg;
 use solana_program_runtime::invoke_context::InvokeContext;
 use solana_pubkey::Pubkey;

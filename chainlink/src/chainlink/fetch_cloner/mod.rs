@@ -3120,7 +3120,7 @@ where
         self.remote_account_provider
             .acquire_subscription(pubkey, reason)
             .await
-            .map_err(|err| ChainlinkError::FailedToSubscribeToAccount(*pubkey, err))
+            .map_err(|err| ChainlinkError::FailedToSubscribeToAccount(*pubkey, Box::new(err)))
     }
 
     pub(crate) async fn ensure_subscription(
@@ -3131,7 +3131,7 @@ where
         self.remote_account_provider
             .ensure_subscription(pubkey, reason)
             .await
-            .map_err(|err| ChainlinkError::FailedToSubscribeToAccount(*pubkey, err))
+            .map_err(|err| ChainlinkError::FailedToSubscribeToAccount(*pubkey, Box::new(err)))
     }
 
     #[instrument(skip(self))]

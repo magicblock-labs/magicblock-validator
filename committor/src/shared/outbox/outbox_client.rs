@@ -112,15 +112,33 @@ impl InternalOutboxClient {
         self.execute(&[ix]).await
     }
 
-    /// Sends `AcceptScheduledCommits` transactions to the ER, moving scheduled
-    /// commits from `MagicContext` into outbox PDA accounts, up to CHUNK_SIZE intents per transaction.
-    /// On first error returns the successfully accepted intents so far alongside the error.
-    async fn send_accept_tx(
+    /// Moves scheduled intents from `MagicContext` into the outbox in chunks.
+    /// Returns the accepted intents even if a later chunk fails.
+    pub(crate) async fn accept_scheduled_intents(
         &self,
-        scheduled_intents: Vec<ScheduledIntentBundle>,
-    ) -> Result<Vec<ScheduledIntentBundle>, (Vec<ScheduledIntentBundle>, InternalOutboxClientError)>
-    {
+    ) -> (
+        Vec<ScheduledIntentBundle>,
+        Option<InternalOutboxClientError>,
+    ) {
         const CHUNK_SIZE: usize = 50;
+
+        let magic_context = self
+            .engine
+            .accounts()
+            .loader()
+            .read(&MAGIC_CONTEXT_PUBKEY, |account| {
+                MagicContext::deserialize(account.data())
+            })
+            .map_err(InternalOutboxClientError::from)
+            .and_then(|context| {
+                context
+                    .ok_or(InternalOutboxClientError::MagicContextMissing)?
+                    .map_err(Into::into)
+            });
+        let scheduled_intents = match magic_context {
+            Ok(context) => context.scheduled_base_intents,
+            Err(err) => return (Vec::new(), Some(err)),
+        };
 
         let mut accepted = Vec::with_capacity(scheduled_intents.len());
         let mut remaining = scheduled_intents.into_iter();
@@ -133,30 +151,12 @@ impl InternalOutboxClient {
                     error = ?err,
                     "Failed to accept scheduled intents"
                 );
-                return Err((accepted, err));
+                return (accepted, Some(err));
             }
             accepted.extend(remaining.by_ref().take(chunk_size));
         }
 
-        Ok(accepted)
-    }
-
-    pub(crate) async fn accept_scheduled_intents(
-        &self,
-    ) -> Result<Vec<ScheduledIntentBundle>, (Vec<ScheduledIntentBundle>, InternalOutboxClientError)>
-    {
-        let magic_context = self
-            .engine
-            .accounts()
-            .loader()
-            .read(&MAGIC_CONTEXT_PUBKEY, |account| {
-                MagicContext::deserialize(account.data())
-            })
-            .map_err(|err| (vec![], err.into()))?
-            .ok_or((vec![], InternalOutboxClientError::MagicContextMissing))?
-            .map_err(|err| (vec![], err.into()))?;
-
-        self.send_accept_tx(magic_context.scheduled_base_intents).await
+        (accepted, None)
     }
 
     pub(crate) fn outbox_reader(&self) -> InternalOutboxIntentBundlesReader {

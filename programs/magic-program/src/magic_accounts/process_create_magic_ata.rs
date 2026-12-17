@@ -4,7 +4,7 @@ use mbv_core::token_programs::{
     try_remap_ata_to_eata,
 };
 use solana_account::{AccountMode, AccountSharedData, ReadableAccount, WritableAccount};
-use solana_instruction::error::InstructionError;
+use solana_instruction_error::InstructionError;
 use solana_log_collector::ic_msg;
 use solana_program::{program_option::COption, program_pack::Pack};
 use solana_program_runtime::invoke_context::InvokeContext;
@@ -15,7 +15,8 @@ use spl_token::state::{Account as SplAccount, AccountState as SplAccountState, M
 use spl_token_2022::{
     extension::{
         BaseStateWithExtensions, BaseStateWithExtensionsMut, ExtensionType, StateWithExtensions,
-        StateWithExtensionsMut, default_account_state::DefaultAccountState,
+        StateWithExtensionsMut, account_len::try_for_each_required_init_account_extension,
+        default_account_state::DefaultAccountState,
     },
     state::{Account as Token2022Account, AccountState, Mint as Token2022Mint},
 };
@@ -209,8 +210,12 @@ fn token_account_shape(
         } else {
             AccountState::Initialized
         };
-        let mut required_extensions =
-            ExtensionType::get_required_init_account_extensions(&mint_extensions);
+        let mut required_extensions = Vec::new();
+        try_for_each_required_init_account_extension(mint.get_tlv_data(), |extension| {
+            required_extensions.push(extension);
+            Ok(())
+        })
+        .map_err(|_| InstructionError::InvalidAccountData)?;
         if required_extensions
             .iter()
             .any(|extension| !is_supported_magic_ata_account_extension(*extension))

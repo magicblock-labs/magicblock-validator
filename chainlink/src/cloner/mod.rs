@@ -11,8 +11,8 @@ use magic_program_api::{
 use mbv_core::token_programs::{is_ata, try_get_magic_ata_info};
 use solana_account::{AccountBuilder, AccountMode, AccountSharedData};
 use solana_instruction::{AccountMeta, Instruction};
+use solana_instruction_error::InstructionError;
 use solana_loader_v4_interface::state::LoaderV4Status;
-use solana_program::instruction::InstructionError;
 use solana_pubkey::Pubkey;
 use solana_transaction_error::TransactionError;
 use tracing::debug;

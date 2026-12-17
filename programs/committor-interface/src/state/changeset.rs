@@ -280,7 +280,7 @@ impl Changeset {
     pub fn overlaps(change_sets: &[&Self]) -> Vec<Pubkey> {
         let mut overlapping = HashSet::new();
         for change_set in change_sets {
-            for (pubkey, _) in change_set.accounts.iter() {
+            for pubkey in change_set.accounts.keys() {
                 if overlapping.contains(pubkey) {
                     continue;
                 }

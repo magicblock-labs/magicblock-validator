@@ -13,14 +13,18 @@ use mbv_core::intent::{
 };
 use solana_account::{
     AccountBuilder, AccountMode, AccountSharedData, ReadableAccount, WritableAccount,
-    create_account_shared_data_for_test,
+    state_traits::StateMutWincode,
 };
 use solana_clock::Clock;
 use solana_fee_calculator::DEFAULT_TARGET_LAMPORTS_PER_SIGNATURE;
-use solana_instruction::{AccountMeta, Instruction, error::InstructionError};
+use solana_instruction::{AccountMeta, Instruction};
+use solana_instruction_error::InstructionError;
 use solana_keypair::Keypair;
 use solana_pubkey::Pubkey;
-use solana_sdk_ids::{system_program, sysvar::clock};
+use solana_sdk_ids::{
+    system_program,
+    sysvar::{self, clock},
+};
 use solana_signer::Signer;
 
 use crate::{
@@ -81,10 +85,10 @@ fn action_only_bundle_args(
 }
 
 fn transaction_accounts_with_clock() -> Vec<(Pubkey, AccountSharedData)> {
-    vec![(
-        clock::id(),
-        create_account_shared_data_for_test(&get_clock()),
-    )]
+    let account =
+        AccountSharedData::new_data_with_space(1, &get_clock(), solana_clock::SIZE, &sysvar::id())
+            .unwrap();
+    vec![(clock::id(), account)]
 }
 
 fn magic_context_account() -> AccountSharedData {
@@ -289,10 +293,7 @@ fn prepare_transaction_with_single_committee(
     };
     ensure_started_validator(&mut account_data, None);
 
-    let transaction_accounts: Vec<(Pubkey, AccountSharedData)> = vec![(
-        clock::id(),
-        create_account_shared_data_for_test(&get_clock()),
-    )];
+    let transaction_accounts: Vec<(Pubkey, AccountSharedData)> = transaction_accounts_with_clock();
 
     (account_data, transaction_accounts)
 }
@@ -350,10 +351,7 @@ fn prepare_transaction_with_three_committees(
     };
     ensure_started_validator(&mut accounts_data, None);
 
-    let transaction_accounts: Vec<(Pubkey, AccountSharedData)> = vec![(
-        clock::id(),
-        create_account_shared_data_for_test(&get_clock()),
-    )];
+    let transaction_accounts: Vec<(Pubkey, AccountSharedData)> = transaction_accounts_with_clock();
 
     PreparedTransactionThreeCommittees {
         program,
@@ -1608,10 +1606,7 @@ mod tests {
 
         ensure_started_validator(&mut account_data, Some(nonces));
 
-        let transaction_accounts = vec![(
-            clock::id(),
-            create_account_shared_data_for_test(&get_clock()),
-        )];
+        let transaction_accounts = transaction_accounts_with_clock();
 
         (account_data, transaction_accounts)
     }
@@ -1774,10 +1769,7 @@ mod tests {
         };
         ensure_started_validator(&mut account_data, Some(StubNonces::Global(0)));
 
-        let mut transaction_accounts = vec![(
-            clock::id(),
-            create_account_shared_data_for_test(&get_clock()),
-        )];
+        let mut transaction_accounts = transaction_accounts_with_clock();
 
         // Use the plain schedule_commit_instruction — no vault account included
         let ix = InstructionUtils::schedule_commit_instruction(&payer.pubkey(), vec![committee]);

@@ -49,7 +49,7 @@ impl TableManiaError {
 
     pub fn is_sent_transaction_invalid_instruction_data_at(&self, instruction_index: u8) -> bool {
         use rpc_client::MagicBlockRpcClientError;
-        use solana_instruction::error::InstructionError;
+        use solana_instruction_error::InstructionError;
         use solana_transaction_error::TransactionError;
 
         match self {
@@ -70,7 +70,7 @@ impl TableManiaError {
 #[cfg(test)]
 mod tests {
     use rpc_client::MagicBlockRpcClientError;
-    use solana_instruction::error::InstructionError;
+    use solana_instruction_error::InstructionError;
     use solana_signature::Signature;
     use solana_transaction_error::TransactionError;
 

@@ -98,9 +98,11 @@ impl RpcTaskInfoProvider {
         )
         .await?;
 
-        fetched
-            .chunks_exact(2)
-            .zip(pda_accounts.chunks_exact(2))
+        let (account_pairs, _) = fetched.as_chunks::<2>();
+        let (pda_pairs, _) = pda_accounts.as_chunks::<2>();
+        account_pairs
+            .iter()
+            .zip(pda_pairs)
             .zip(accounts)
             .map(|((pair, pdas), (delegated_account, snapshot_slot))| {
                 if pair.iter().any(|account| account.owner != delegation_program_api::id()) {
