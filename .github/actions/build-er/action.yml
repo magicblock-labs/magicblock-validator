@@ -30,6 +30,7 @@ runs:
             '!magicblock-validator/clippy.toml'
           ) }}-${{ hashFiles(
             'magicblock-validator/.github/actions/build-er/**',
+            'magicblock-validator/.github/actions/checkout-dlp/**',
             'magicblock-validator/.github/actions/setup-build-env/**',
             'magicblock-validator/.github/actions/setup-protoc/**'
           ) }}

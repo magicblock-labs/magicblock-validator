@@ -12,7 +12,7 @@ use crate::shared::{
     tasks::{
         Task, UndelegateTask, checked_v2_commit_seq,
         commit_delivery::CommitDelivery,
-        utils::{create_action_tasks, create_commit_finalize_task},
+        utils::{create_action_tasks, create_commit_task},
     },
 };
 
@@ -77,7 +77,7 @@ impl TaskBuilder {
                 return Err(TaskBuilderError::CommitTasksBuildError(err));
             }
             Err(err) => {
-                tracing::warn!(intent_id = intent_bundle.intent_id, error = ?err, "Failed to fetch base accounts, falling back to full-state CommitFinalize");
+                tracing::warn!(intent_id = intent_bundle.intent_id, error = ?err, "Failed to fetch base accounts, falling back to full-state commit");
                 Default::default()
             }
         };
@@ -252,8 +252,7 @@ fn build_commit_tasks(
         let nonce = account.commit_id;
         let base = base_accounts.remove(&account.pubkey);
         let metadata = delegation_info_for_pubkey(account.pubkey, delegation_info)?;
-        let mut task =
-            create_commit_finalize_task(nonce, allow_undelegation, account.clone(), base);
+        let mut task = create_commit_task(nonce, allow_undelegation, account.clone(), base);
         task.version = metadata.version;
         if allow_undelegation
             && matches!(metadata.version, DelegationVersion::V2 { .. })

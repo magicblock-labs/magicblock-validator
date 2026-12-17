@@ -169,7 +169,7 @@ impl TransactionPreparator for RecordingPreparator {
             .tasks
             .iter()
             .filter_map(|task| match task {
-                Task::CommitFinalize(task) => BufferCleanup::from_commit_finalize(task),
+                Task::Commit(task) => BufferCleanup::from_commit(task),
                 _ => None,
             })
             .collect();

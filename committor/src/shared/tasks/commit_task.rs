@@ -20,13 +20,12 @@ use crate::shared::{
     tasks::{Task, checked_v2_commit_seq, commit_delivery::CommitDelivery},
 };
 
-/// A task that commits a delegated account's state to the base layer and finalizes it in the same
-/// instruction.
+/// A task that commits a delegated account's state to the base layer in one instruction.
 ///
 /// The delivery strategy ([`CommitDelivery`]) determines how the data reaches
 /// the chain (inline args vs buffer, full state vs diff).
 #[derive(Clone, Debug)]
-pub struct CommitFinalizeTask {
+pub struct CommitTask {
     pub(crate) version: DelegationVersion,
     pub commit_id: u64,
     pub allow_undelegation: bool,
@@ -42,7 +41,7 @@ pub struct ResizeDelegatedAccountTask {
     pub(crate) args: Option<dpi::ResizeDelegatedAccountArgs>,
 }
 
-impl CommitFinalizeTask {
+impl CommitTask {
     pub(crate) fn resize_tasks(&self) -> Result<Vec<Task>, DataLayoutError> {
         let DelegationVersion::V2 { cluster } = self.version else {
             return Ok(Vec::new());
@@ -70,7 +69,7 @@ impl CommitFinalizeTask {
     }
 
     #[inline(always)]
-    fn commit_finalize_ix(
+    fn commit_inline_ix(
         &self,
         validator: &Pubkey,
         base_account: Option<&Account>,
@@ -86,11 +85,11 @@ impl CommitFinalizeTask {
 
         if let DelegationVersion::V2 { cluster } = self.version {
             let commit_seq = checked_v2_commit_seq(self.commit_id)?;
-            return dpi::instruction::commit_finalize(
+            return dpi::instruction::commit_inline(
                 *validator,
                 cluster,
                 self.committed_account.pubkey,
-                dpi::CommitFinalizeArgs {
+                dpi::CommitInlineArgs {
                     commit_seq,
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if data_is_diff {
@@ -122,18 +121,18 @@ impl CommitFinalizeTask {
     }
 
     #[inline(always)]
-    fn commit_finalize_from_buffer_ix(
+    fn commit_staged_ix(
         &self,
         validator: &Pubkey,
         base_account: Option<&Account>,
     ) -> Result<Instruction, DataLayoutError> {
         if let DelegationVersion::V2 { cluster } = self.version {
             let commit_seq = checked_v2_commit_seq(self.commit_id)?;
-            return dpi::instruction::commit_finalize_from_buffer(
+            return dpi::instruction::commit_staged(
                 *validator,
                 cluster,
                 self.committed_account.pubkey,
-                dpi::CommitFinalizeFromBufferArgs {
+                dpi::CommitStagedArgs {
                     commit_seq,
                     allow_undelegation: self.allow_undelegation,
                     payload_kind: if base_account.is_some() {
@@ -180,13 +179,13 @@ impl CommitFinalizeTask {
 
     pub fn instruction(&self, validator: &Pubkey) -> Result<Instruction, DataLayoutError> {
         match &self.delivery {
-            CommitDelivery::StateInArgs => self.commit_finalize_ix(validator, None),
-            CommitDelivery::StateInBuffer => self.commit_finalize_from_buffer_ix(validator, None),
+            CommitDelivery::StateInArgs => self.commit_inline_ix(validator, None),
+            CommitDelivery::StateInBuffer => self.commit_staged_ix(validator, None),
             CommitDelivery::DiffInArgs { base_account } => {
-                self.commit_finalize_ix(validator, Some(base_account))
+                self.commit_inline_ix(validator, Some(base_account))
             }
             CommitDelivery::DiffInBuffer { base_account } => {
-                self.commit_finalize_from_buffer_ix(validator, Some(base_account))
+                self.commit_staged_ix(validator, Some(base_account))
             }
         }
     }
@@ -252,9 +251,9 @@ impl ResizeDelegatedAccountTask {
     }
 }
 
-impl From<CommitFinalizeTask> for Task {
-    fn from(value: CommitFinalizeTask) -> Self {
-        Self::CommitFinalize(value)
+impl From<CommitTask> for Task {
+    fn from(value: CommitTask) -> Self {
+        Self::Commit(value)
     }
 }
 
@@ -272,7 +271,7 @@ mod tests {
 
     #[test]
     fn v2_resize_funds_rent_for_any_growth() {
-        let mut task = CommitFinalizeTask {
+        let mut task = CommitTask {
             version: DelegationVersion::V2 { cluster: Pubkey::new_unique() },
             commit_id: 1,
             allow_undelegation: false,

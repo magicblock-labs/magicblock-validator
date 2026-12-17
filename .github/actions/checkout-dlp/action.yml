@@ -1,0 +1,12 @@
+name: Checkout matching DLP
+description: Place the pinned DLP source beside the validator for its local interface dependency
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v5
+      with:
+        repository: magicblock-labs/delegation-program
+        ref: cdf49fd21656cae0ccaa5e3378c101e46ff78f24
+        path: delegation-program
+        persist-credentials: false

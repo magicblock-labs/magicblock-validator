@@ -10,13 +10,13 @@ use wheels::DataLayoutError;
 
 pub(crate) mod buffer_task;
 pub(crate) mod commit_delivery;
-pub(crate) mod commit_finalize_task;
+pub(crate) mod commit_task;
 pub(crate) mod task_strategist;
 pub(crate) mod utils;
 
 use crate::shared::{
     account_state::DelegationVersion,
-    tasks::commit_finalize_task::{CommitFinalizeTask, ResizeDelegatedAccountTask},
+    tasks::commit_task::{CommitTask, ResizeDelegatedAccountTask},
 };
 
 /// DLP v2 uses `u32` sequences while the validator's shared intent model uses `u64` IDs.
@@ -27,7 +27,7 @@ pub(crate) fn checked_v2_commit_seq(commit_id: u64) -> Result<u32, DataLayoutErr
 
 #[derive(Clone, Debug)]
 pub enum Task {
-    CommitFinalize(CommitFinalizeTask),
+    Commit(CommitTask),
     ResizeDelegatedAccount(ResizeDelegatedAccountTask),
     Undelegate(UndelegateTask),
     BaseAction(BaseActionTask),
@@ -40,7 +40,7 @@ impl Task {
 
     pub fn instruction(&self, validator: &Pubkey) -> Result<Instruction, DataLayoutError> {
         match self {
-            Self::CommitFinalize(value) => value.instruction(validator),
+            Self::Commit(value) => value.instruction(validator),
             Self::ResizeDelegatedAccount(value) => value.instruction(validator),
             Self::Undelegate(value) => value.instruction(validator),
             Self::BaseAction(value) => Ok(value.instruction(validator)),
@@ -50,7 +50,7 @@ impl Task {
     /// Switches inline commit data to buffer delivery. Returns whether the task changed.
     pub fn try_use_buffer(&mut self) -> bool {
         match self {
-            Self::CommitFinalize(value) => value.try_use_buffer(),
+            Self::Commit(value) => value.try_use_buffer(),
             Self::ResizeDelegatedAccount(_) => false,
             _ => false,
         }
@@ -58,7 +58,7 @@ impl Task {
 
     pub fn compute_units(&self) -> u32 {
         match self {
-            Self::CommitFinalize(value) => value.compute_units(),
+            Self::Commit(value) => value.compute_units(),
             Self::ResizeDelegatedAccount(_) => ResizeDelegatedAccountTask::COMPUTE_UNITS,
             Self::BaseAction(value) => value.compute_units(),
             Self::Undelegate(_) => 120_000,
@@ -67,8 +67,8 @@ impl Task {
 
     pub fn accounts_size_budget(&self) -> u32 {
         match self {
-            Self::CommitFinalize(value) => value.accounts_size_budget(),
-            // Resizing always precedes a CommitFinalize task with the same
+            Self::Commit(value) => value.accounts_size_budget(),
+            // Resizing always precedes a Commit task with the same
             // accounts, so only its already-deduplicated program budget is new.
             Self::ResizeDelegatedAccount(_) => DLP_PROGRAM_DATA_SIZE_CLASS.size_budget(),
             Self::BaseAction(value) => value.accounts_size_budget(),
@@ -88,11 +88,11 @@ impl Task {
 impl LabelValue for Task {
     fn value(&self) -> &str {
         match self {
-            Self::CommitFinalize(task) => {
+            Self::Commit(task) => {
                 if task.is_buffer() {
-                    "buffer_commit_finalize"
+                    "buffer_commit"
                 } else {
-                    "args_commit_finalize"
+                    "args_commit"
                 }
             }
             Self::ResizeDelegatedAccount(_) => "resize_delegated_account",

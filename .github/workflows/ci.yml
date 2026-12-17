@@ -30,6 +30,8 @@ jobs:
         with:
           path: magicblock-validator
 
+      - uses: ./magicblock-validator/.github/actions/checkout-dlp
+
       - name: Install Rust toolchain
         run: rustup toolchain install
 
@@ -44,6 +46,8 @@ jobs:
         with:
           path: magicblock-validator
           persist-credentials: false
+
+      - uses: ./magicblock-validator/.github/actions/checkout-dlp
 
       - uses: ./magicblock-validator/.github/actions/setup-build-env
         id: build-env
@@ -68,6 +72,8 @@ jobs:
         with:
           path: magicblock-validator
           persist-credentials: false
+
+      - uses: ./magicblock-validator/.github/actions/checkout-dlp
 
       - uses: ./magicblock-validator/.github/actions/setup-build-env
         id: build-env

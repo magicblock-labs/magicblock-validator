@@ -75,7 +75,7 @@ impl Preparator {
             .tasks
             .iter()
             .filter_map(|task| match task {
-                Task::CommitFinalize(task) => BufferCleanup::from_commit_finalize(task),
+                Task::Commit(task) => BufferCleanup::from_commit(task),
                 _ => None,
             })
             .collect();
@@ -113,9 +113,7 @@ impl Preparator {
         uniqueness_nonce: Option<u64>,
     ) -> DeliveryPreparatorResult<(), InternalError> {
         let preparation_task = match task {
-            Task::CommitFinalize(commit_finalize_task) => {
-                BufferPreparation::from_commit_finalize(commit_finalize_task)
-            }
+            Task::Commit(commit_task) => BufferPreparation::from_commit(commit_task),
             _ => None,
         };
         let Some(preparation_task) = preparation_task else {
@@ -222,9 +220,7 @@ impl Preparator {
 
         // Preparation failed due to buffer existing - cleanup and retry
         let preparation_task = match task {
-            Task::CommitFinalize(commit_finalize_task) => {
-                BufferPreparation::from_commit_finalize(commit_finalize_task)
-            }
+            Task::Commit(commit_task) => BufferPreparation::from_commit(commit_task),
             _ => None,
         };
         let Some(preparation_task) = preparation_task else {
@@ -697,7 +693,7 @@ mod tests {
 
     use super::*;
     use crate::shared::{
-        tasks::{commit_delivery::CommitDelivery, utils::create_commit_finalize_task},
+        tasks::{commit_delivery::CommitDelivery, utils::create_commit_task},
         transaction::{MAX_TRANSACTION_WIRE_SIZE, serialized_transaction_size},
     };
 
@@ -803,7 +799,7 @@ mod tests {
         for use_diff in [false, true] {
             let authority = Keypair::new();
             let pubkey = Pubkey::new_unique();
-            let mut task = create_commit_finalize_task(
+            let mut task = create_commit_task(
                 1,
                 false,
                 CommittedAccount {
@@ -828,7 +824,7 @@ mod tests {
             } else {
                 CommitDelivery::StateInBuffer
             };
-            let data = BufferPreparation::from_commit_finalize(&task).unwrap().buffer_data;
+            let data = BufferPreparation::from_commit(&task).unwrap().buffer_data;
             // Resume a partial diff, including a prefix that is not chunk-aligned.
             let prefix_len = if use_diff { 37 } else { 0 };
             let upload = Arc::new(Mutex::new(Upload {
