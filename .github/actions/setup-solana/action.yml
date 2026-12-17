@@ -27,7 +27,7 @@ runs:
           echo "version=$version"
           echo "sbf-version=$sbf_version"
           echo "cargo-home=${CARGO_HOME:-$HOME/.cargo}"
-          if [[ "$SBF_TOOLS" == true && "${MBV_SBF_TOOLS_VERSION:-}" != "$sbf_version" ]]; then
+          if [[ "$SBF_TOOLS" == true && "${CI_MBV_SBF_TOOLS_VERSION:-}" != "$sbf_version" ]]; then
             echo 'setup-sbf=true'
           fi
         } >> "$GITHUB_OUTPUT"
@@ -93,4 +93,4 @@ runs:
         fi
         "$bin/cargo-build-sbf" --version
         echo "$bin" >> "$GITHUB_PATH"
-        echo "MBV_SBF_TOOLS_VERSION=$SBF_VERSION" >> "$GITHUB_ENV"
+        echo "CI_MBV_SBF_TOOLS_VERSION=$SBF_VERSION" >> "$GITHUB_ENV"
