@@ -1,0 +1,140 @@
+name: Prepare RedSuite inputs
+description: Build one validator and runner bundle for the RedSuite jobs
+
+inputs:
+  calculator:
+    description: Include the calculator needed by Redshift snapshot bootstrap
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout RedSuite
+      id: redsuite
+      uses: actions/checkout@v5
+      with:
+        repository: magicblock-labs/redsuite
+        ref: 589be430b91086c68b4e81df9cbe8306a393dc07
+        path: redsuite
+        persist-credentials: false
+
+    - name: Resolve RedSuite runtime and fixtures
+      id: assets
+      shell: bash
+      run: |
+        python3 - redsuite/shared/components.toml >> "$GITHUB_OUTPUT" <<'PYTHON'
+        import os
+        import sys
+        import tomllib
+
+        platform, plugin = {
+            ("Linux", "X64"): ("x86_64-unknown-linux-gnu", "libyellowstone_grpc_geyser.so"),
+            ("macOS", "ARM64"): ("aarch64-apple-darwin", "libyellowstone_grpc_geyser.dylib"),
+        }[os.environ["RUNNER_OS"], os.environ["RUNNER_ARCH"]]
+        with open(sys.argv[1], "rb") as file:
+            components = tomllib.load(file)
+        runtime = components["runtime"]
+        fixtures = components["fixtures"]
+        print(f"runtime-name=redsuite-runtime-{runtime['version']}-{platform}")
+        print(f"runtime-release={runtime['release']}")
+        print(f"fixtures-name=redsuite-fixtures-{fixtures['version']}")
+        print(f"fixtures-release={fixtures['release']}")
+        print(f"plugin={plugin}")
+        PYTHON
+
+    - name: Restore the paired Agave validator and Yellowstone plugin
+      uses: actions/cache@v6
+      with:
+        path: redsuite-dist/runtime
+        key: redsuite-runtime-v1-${{ steps.assets.outputs.runtime-release }}-${{ steps.assets.outputs.runtime-name }}
+
+    - name: Download RedSuite assets
+      shell: bash
+      env:
+        RUNTIME_NAME: ${{ steps.assets.outputs.runtime-name }}
+        RUNTIME_RELEASE: ${{ steps.assets.outputs.runtime-release }}
+        FIXTURES_NAME: ${{ steps.assets.outputs.fixtures-name }}
+        FIXTURES_RELEASE: ${{ steps.assets.outputs.fixtures-release }}
+        PLUGIN: ${{ steps.assets.outputs.plugin }}
+      run: |
+        set -euo pipefail
+        downloads=$(mktemp -d)
+        trap 'rm -rf "$downloads"' EXIT
+
+        download() (
+          local release=$1 archive=$2.tar.gz checksum
+          local base="https://github.com/magicblock-labs/redsuite/releases/download/$release"
+          echo "Downloading $archive from RedSuite $release"
+          cd "$downloads"
+          curl --fail-early --fail --silent --show-error --location --retry 3 --remote-name-all \
+            "$base/$archive" "$base/$archive.sha256"
+          read -r checksum _ < "$archive.sha256"
+          printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check -
+        )
+
+        # Take both binaries from one release: the Geyser interface is version-specific.
+        runtime=redsuite-dist/runtime
+        if [[ ! -x "$runtime/bin/solana-test-validator" || ! -s "$runtime/yellowstone-plugin" ]]; then
+          download "$RUNTIME_RELEASE" "$RUNTIME_NAME"
+          validator="$RUNTIME_NAME/agave/bin/solana-test-validator"
+          plugin="$RUNTIME_NAME/yellowstone/$PLUGIN"
+          tar -xzf "$downloads/$RUNTIME_NAME.tar.gz" -C "$downloads" "$validator" "$plugin"
+          mkdir -p "$runtime/bin"
+          mv "$downloads/$validator" "$runtime/bin/"
+          mv "$downloads/$plugin" "$runtime/yellowstone-plugin"
+        fi
+
+        download "$FIXTURES_RELEASE" "$FIXTURES_NAME"
+        tar -xzf "$downloads/$FIXTURES_NAME.tar.gz" -C redsuite-dist
+        mv "redsuite-dist/$FIXTURES_NAME" redsuite-dist/fixtures
+
+    # Only reuse a finished binary for matching inputs. Bump the version if
+    # the build recipe changes.
+    - name: Restore RedSuite runner
+      id: runner
+      uses: actions/cache/restore@v6
+      with:
+        path: redsuite-dist/redsuite
+        key: >-
+          redsuite-runner-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.redsuite.outputs.commit }}-${{
+            hashFiles('magicblock-validator/.github/actions/setup-protoc/protoc-version')
+          }}
+
+    - uses: ./magicblock-validator/.github/actions/setup-build-env
+      id: runner-build-env
+      if: steps.runner.outputs.cache-hit != 'true'
+      with:
+        workspace: redsuite
+        cache-key: redsuite-release
+
+    - name: Build RedSuite runner
+      if: steps.runner.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: redsuite
+      run: |
+        cargo build --release --locked -p redsuite --target-dir target
+        install -D -m 755 target/release/redsuite ../redsuite-dist/redsuite
+
+    - name: Save RedSuite runner
+      if: steps.runner.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: redsuite-dist/redsuite
+        key: ${{ steps.runner.outputs.cache-primary-key }}
+
+    - uses: ./magicblock-validator/.github/actions/save-build-cache
+      if: steps.runner-build-env.outputs.save-key != ''
+      with:
+        workspace: redsuite
+        key: ${{ steps.runner-build-env.outputs.save-key }}
+        path: ${{ steps.runner-build-env.outputs.cache-paths }}
+
+    - uses: ./magicblock-validator/.github/actions/build-er
+
+    - uses: ./magicblock-validator/.github/actions/build-v42
+      if: inputs.calculator == 'true'
+
+    - name: Stage calculator beside the committor program
+      if: inputs.calculator == 'true'
+      shell: bash
+      run: cp calculator-dist/v42_calculator_program.so er-dist/deploy/

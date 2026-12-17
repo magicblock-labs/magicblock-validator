@@ -98,13 +98,9 @@ jobs:
       - name: Check staged npm packages
         shell: bash
         run: |
-          shopt -s nullglob
-          platforms=(release-npm/*.tgz)
-          wrapper=(release-npm/wrapper/*.tgz)
-          if (( ${#platforms[@]} != 4 || ${#wrapper[@]} != 1 )); then
-            echo "::error::Expected four platform packages and one wrapper in the staged bundle."
-            exit 1
-          fi
+          source .github/scripts/release-artifacts.sh
+          check_platform_packages release-npm
+          check_wrapper_package release-npm
 
       - name: Resolve release channel
         shell: bash
