@@ -107,6 +107,8 @@ impl LabelValue for Task {
 pub struct UndelegateTask {
     pub(crate) version: DelegationVersion,
     pub delegated_account: Pubkey,
+    /// Highest buffer generation this undelegation may retire.
+    pub(crate) final_commit_id: u64,
     pub owner_program: Pubkey,
     pub rent_reimbursement: Pubkey,
     pub settlement_lamports: u64,
@@ -392,6 +394,7 @@ mod tests {
         let ix = UndelegateTask {
             version: Default::default(),
             delegated_account,
+            final_commit_id: 0,
             owner_program: Pubkey::new_unique(),
             rent_reimbursement: Pubkey::new_unique(),
             settlement_lamports: 0,

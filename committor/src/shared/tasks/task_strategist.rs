@@ -456,6 +456,7 @@ mod tests {
         UndelegateTask {
             version: Default::default(),
             delegated_account: Pubkey::new_unique(),
+            final_commit_id: 0,
             owner_program: Pubkey::default(),
             rent_reimbursement: Pubkey::new_unique(),
             settlement_lamports: 0,

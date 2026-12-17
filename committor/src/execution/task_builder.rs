@@ -167,6 +167,7 @@ impl TaskBuilder {
             Ok(UndelegateTask {
                 version: metadata.version,
                 delegated_account: account.pubkey,
+                final_commit_id: account.commit_id,
                 owner_program: account.account.owner,
                 rent_reimbursement: metadata.rent_payer,
                 settlement_lamports: account.account.lamports,

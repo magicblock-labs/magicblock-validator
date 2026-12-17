@@ -15,13 +15,13 @@ pub(super) async fn clean(
     mut resources: Vec<CleanupResources>,
     close_buffers: bool,
 ) -> Result<(), BufferExecutionError> {
-    // Retries can prepare the same buffer again. Close it once, but release
+    // Retries can prepare the same buffer generation again. Close it once, but release
     // every ALT reservation, even when separate attempts used identical keys.
     let mut buffers = HashSet::new();
     for resources in &mut resources {
         let mut retained = Vec::with_capacity(resources.buffers.len());
         for task in resources.buffers.drain(..) {
-            if buffers.insert(task.buffer_pda(&authority.pubkey())?) {
+            if buffers.insert((task.buffer_pda(&authority.pubkey())?, task.commit_id)) {
                 retained.push(task);
             }
         }

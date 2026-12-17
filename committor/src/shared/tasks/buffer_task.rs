@@ -134,6 +134,7 @@ impl BufferPreparation {
 pub(crate) struct BufferCleanup {
     pub version: DelegationVersion,
     pub pubkey: Pubkey,
+    /// Legacy buffer PDA seed or the v2 buffer generation to close.
     pub commit_id: u64,
 }
 
@@ -152,18 +153,26 @@ impl BufferCleanup {
         }
     }
 
-    pub(crate) fn from_undelegate(task: &crate::shared::tasks::UndelegateTask) -> Option<Self> {
-        matches!(task.version, DelegationVersion::V2 { .. }).then_some(Self {
+    pub(crate) fn from_undelegate(
+        task: &crate::shared::tasks::UndelegateTask,
+        generation: u64,
+    ) -> Self {
+        Self {
             version: task.version,
             pubkey: task.delegated_account,
-            commit_id: 0,
-        })
+            commit_id: generation,
+        }
     }
 
     pub(crate) fn instruction(&self, authority: &Pubkey) -> Result<Instruction, DataLayoutError> {
         if matches!(self.version, DelegationVersion::V2 { .. }) {
             // The committor funds its own buffers, so it is also the stored rent payer.
-            return dpi::instruction::close_buffer(*authority, self.pubkey.to_bytes(), *authority);
+            return dpi::instruction::close_buffer(
+                *authority,
+                self.pubkey.to_bytes(),
+                *authority,
+                self.commit_id,
+            );
         }
         Ok(create_close_ix(CreateCloseIxArgs {
             authority: *authority,
