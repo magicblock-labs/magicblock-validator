@@ -120,18 +120,62 @@ impl MagicBlockRpcClientError {
         }
     }
 
-    /// True when the failure is plausibly transient (transport, RPC
-    /// availability) and retrying may succeed. Unmapped on-chain instruction
-    /// errors are deterministic and excluded.
+    /// A temporary failure can clear on retry. For an unresolved submission,
+    /// retry the status check using the saved signature.
     pub fn is_transient(&self) -> bool {
-        match self {
-            Self::LookupTableDeserialize(_)
-            | Self::CannotGetTransactionSignatureStatus(..)
-            | Self::CannotConfirmTransactionSignatureStatus(..) => false,
-            Self::SentTransactionError(tx_err, _) => {
-                !matches!(tx_err, TransactionError::InstructionError(..))
-            }
-            _ => true,
+        use solana_rpc_client_api::custom_error::{
+            JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE,
+            JSON_RPC_SERVER_ERROR_BLOCK_STATUS_NOT_AVAILABLE_YET,
+            JSON_RPC_SERVER_ERROR_EPOCH_REWARDS_PERIOD_ACTIVE,
+            JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_UNREACHABLE,
+            JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
+        };
+
+        let err = match self {
+            Self::LookupTableDeserialize(_) | Self::SentTransactionError(..) => return false,
+            Self::CannotGetTransactionSignatureStatus(..)
+            | Self::CannotConfirmTransactionSignatureStatus(..) => return true,
+            Self::RpcClientError(err)
+            | Self::SendTransaction(err)
+            | Self::GetSlot(err)
+            | Self::GetLatestBlockhash(err) => err,
+        };
+
+        // Preflight can fail before the transaction reaches a block.
+        if let Some(tx_err) = err.get_transaction_error() {
+            return matches!(
+                tx_err,
+                TransactionError::AlreadyProcessed
+                    | TransactionError::BlockhashNotFound
+                    | TransactionError::AccountInUse
+                    | TransactionError::ClusterMaintenance
+                    | TransactionError::WouldExceedMaxBlockCostLimit
+                    | TransactionError::WouldExceedMaxAccountCostLimit
+                    | TransactionError::WouldExceedMaxVoteCostLimit
+                    | TransactionError::WouldExceedAccountDataBlockLimit
+                    | TransactionError::WouldExceedAccountDataTotalLimit
+            );
+        }
+
+        match err.kind() {
+            RpcClientErrorKind::RpcError(
+                RpcError::RpcResponseError {
+                    code:
+                        -32603
+                        | JSON_RPC_SERVER_ERROR_BLOCK_NOT_AVAILABLE
+                        | JSON_RPC_SERVER_ERROR_BLOCK_STATUS_NOT_AVAILABLE_YET
+                        | JSON_RPC_SERVER_ERROR_EPOCH_REWARDS_PERIOD_ACTIVE
+                        | JSON_RPC_SERVER_ERROR_LONG_TERM_STORAGE_UNREACHABLE
+                        | JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
+                    ..
+                }
+                | RpcError::RpcRequestError(_)
+                | RpcError::ParseError(_),
+            )
+            | RpcClientErrorKind::SerdeJson(_)
+            | RpcClientErrorKind::Middleware(_)
+            | RpcClientErrorKind::Custom(_) => true,
+            _ => utils::decide_rpc_native_flow(err).is_continue(),
         }
     }
 }
@@ -560,16 +604,30 @@ impl MagicblockRpcClient {
         let futs = pubkeys.chunks(max_per_fetch).map(|pubkey_chunk| {
             let config = config.clone();
             async move {
-                self.client
+                let accounts = self
+                    .client
                     .get_multiple_ui_accounts_with_config(pubkey_chunk, config)
-                    .await
-                    .map(|r| {
-                        r.value
-                            .into_iter()
-                            .map(|opt| opt.and_then(|ui| ui.to_account()))
-                            .collect::<Vec<_>>()
+                    .await?
+                    .value;
+                // Validate before flattening so a short batch cannot shift the next batch's keys.
+                if accounts.len() != pubkey_chunk.len() {
+                    return Err(RpcError::RpcRequestError(format!(
+                        "getMultipleAccounts returned {} entries for {} keys",
+                        accounts.len(),
+                        pubkey_chunk.len()
+                    ))
+                    .into());
+                }
+                accounts
+                    .into_iter()
+                    .map(|account| match account {
+                        None => Ok(None),
+                        Some(ui) => ui.to_account().map(Some).ok_or_else(|| {
+                            RpcError::RpcRequestError("Invalid getMultipleAccounts entry".into())
+                                .into()
+                        }),
                     })
-                    .map_err(MagicBlockRpcClientError::from)
+                    .collect::<Result<Vec<_>, RpcClientError>>()
             }
         });
         Ok(try_join_all(futs).await?.into_iter().flatten().collect())
@@ -928,6 +986,23 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn distinguishes_temporary_submission_failures_from_base_rejections() {
+        for (error, transient) in [
+            (TransactionError::BlockhashNotFound, true),
+            (TransactionError::AccountInUse, true),
+            (TransactionError::SignatureFailure, false),
+            (TransactionError::AccountNotFound, false),
+            (TransactionError::MaxLoadedAccountsDataSizeExceeded, false),
+        ] {
+            let client = RpcClientError::from(RpcClientErrorKind::TransactionError(error.clone()));
+            let send = MagicBlockRpcClientError::SendTransaction(Box::new(client));
+            assert_eq!(send.is_transient(), transient, "{send:?}");
+            let sent = MagicBlockRpcClientError::SentTransactionError(error, Signature::default());
+            assert!(!sent.is_transient(), "{sent:?}");
+        }
+    }
+
     /// Answers each submission after `hold`; the transaction lands on submission `lands_on`.
     struct CountingRpc {
         sends: Arc<AtomicUsize>,
@@ -1008,15 +1083,18 @@ mod tests {
         let config = MagicBlockSendTransactionConfig::ensure_committed();
         let limit = 2 * DEFAULT_MAX_TIME_TO_PROCESSED;
         let start = tokio::time::Instant::now();
-        let result = timeout(
+        let err = timeout(
             limit + Duration::from_secs(1),
             client.send_transaction(&tx, &config),
         )
         .await
-        .expect("confirmation must finish even when the RPC never reports expiry");
+        .expect("confirmation must finish even when the RPC never reports expiry")
+        .unwrap_err();
+        assert!(err.is_transient());
+        assert!(utils::decide_rpc_error_flow(&err).is_break());
         assert!(matches!(
-            result,
-            Err(MagicBlockRpcClientError::CannotConfirmTransactionSignatureStatus(sig, _))
+            err,
+            MagicBlockRpcClientError::CannotConfirmTransactionSignatureStatus(sig, _)
                 if sig == tx.signatures[0]
         ));
         assert!(start.elapsed() >= limit);

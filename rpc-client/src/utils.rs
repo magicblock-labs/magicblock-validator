@@ -250,7 +250,7 @@ pub fn native_send_retry(err: &solana_rpc_client_api::client_error::Error) -> Op
 
 fn reqwest_retry(status: Option<u16>) -> Option<SendRetry> {
     match status {
-        None => Some(SendRetry::Transport),
+        None | Some(408 | 425) => Some(SendRetry::Transport),
         Some(500..=599) => Some(SendRetry::ServerError),
         Some(429) => Some(SendRetry::RateLimited),
         Some(_) => None,
@@ -266,6 +266,8 @@ mod tests {
         assert!(reqwest_retry(None).is_some());
         assert!(reqwest_retry(Some(500)).is_some());
         assert!(reqwest_retry(Some(503)).is_some());
+        assert!(reqwest_retry(Some(408)).is_some());
+        assert!(reqwest_retry(Some(425)).is_some());
         assert!(reqwest_retry(Some(429)).is_some());
     }
 
@@ -287,6 +289,7 @@ mod tests {
             })),
         };
         assert!(decide_rpc_native_flow(&err).is_continue());
+        assert!(MagicBlockRpcClientError::from(err).is_transient());
     }
 
     #[test]
@@ -300,5 +303,6 @@ mod tests {
             })),
         };
         assert!(decide_rpc_native_flow(&err).is_break());
+        assert!(!MagicBlockRpcClientError::from(err).is_transient());
     }
 }
