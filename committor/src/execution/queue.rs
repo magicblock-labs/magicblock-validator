@@ -1,15 +1,15 @@
 use super::backlog::BacklogDB;
 use crate::{service::CommittorServiceError, shared::outbox::outbox_client::InternalOutboxClient};
-use chainlink::{AccountFetchEntrypoint, ProdChainlink};
+use chainlink::{AccountFetchEntrypoint, ProdChainlink, errors::ChainlinkResult};
 use parking_lot::Mutex;
 use program::outbox_intent_bundles::OutboxIntentBundle;
 use solana_pubkey::Pubkey;
-use std::{collections::HashSet, num::NonZeroUsize, sync::Arc};
+use std::{collections::HashSet, num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::{
     sync::mpsc::{Sender, error::TrySendError},
     task,
 };
-use tracing::error;
+use tracing::{error, warn};
 
 pub(crate) struct IntentQueue {
     pub chainlink: Arc<ProdChainlink>,
@@ -127,7 +127,7 @@ impl IntentQueue {
             }
         }
 
-        let checked: chainlink::errors::ChainlinkResult<Vec<_>> = async {
+        let lookup = async || -> ChainlinkResult<_> {
             let mut out = Vec::with_capacity(recovered_accounts.len());
             if !normal.is_empty() {
                 let pubkeys: Vec<_> = normal.iter().map(|a| a.pubkey).collect();
@@ -135,24 +135,41 @@ impl IntentQueue {
                     .chainlink
                     .account_delegation_sessions(&pubkeys, AccountFetchEntrypoint::Internal)
                     .await?;
-                out.extend(normal.into_iter().zip(sessions).map(|(a, s)| (a, None, s)));
+                out.extend(normal.iter().copied().zip(sessions).map(|(a, s)| (a, None, s)));
             }
-            for (account, candidates) in eatas {
+            for (account, candidates) in &eatas {
                 let (ata, session) = self
                     .chainlink
                     .projected_ata_delegation_session(
                         account.pubkey,
-                        &candidates,
+                        candidates,
                         account.remote_slot,
                         AccountFetchEntrypoint::Internal,
                     )
                     .await?
                     .unzip();
-                out.push((account, ata, session));
+                out.push((*account, ata, session));
             }
             Ok(out)
+        };
+
+        // Skipping an unknown session would let later commit IDs overtake this one.
+        let mut checked = lookup().await;
+        let mut delay = Duration::ZERO;
+        while let Err(error) = &checked
+            && error.is_retryable_session_error()
+        {
+            if delay.is_zero() {
+                warn!(
+                    intent_id = bundle.intent_id,
+                    ?error,
+                    "Retrying delegation session lookup"
+                );
+            }
+            delay = (delay * 2).clamp(Duration::from_millis(25), Duration::from_secs(2));
+            tokio::time::sleep(delay).await;
+            checked = lookup().await;
         }
-        .await;
 
         let checked = match checked {
             Ok(checked) => checked,
