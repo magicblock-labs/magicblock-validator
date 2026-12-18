@@ -113,10 +113,8 @@ impl<'a> TransactionExecutor<'a> {
                 result => result,
             };
 
-            // Retain the existing callback policy after settlement and for actions
-            // alone. Unsettled reservations stay pending instead of reporting failure.
-            let unsettled = self.report.progress.confirmed_commit.is_none()
-                && !self.committed_pubkeys.is_empty();
+            let unsettled =
+                self.report.progress.needs_recovery_on_error(!self.committed_pubkeys.is_empty());
             let report_callbacks = (self.is_combined() || result.is_ok())
                 && (!unsettled || matches!(&result, Ok(Ok(_))));
             let result =

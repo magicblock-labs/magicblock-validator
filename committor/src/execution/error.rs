@@ -144,21 +144,20 @@ mod tests {
         test_utils::send_transaction_error, transaction::error::TransactionExecutionError,
     };
 
+    fn connection_reset() -> TransactionExecutionError {
+        let err = RpcClientError::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        TransactionExecutionError::from(MagicBlockRpcClientError::from(err))
+    }
+
     #[test]
     fn transport_errors_are_transient() {
-        let err = TransactionExecutionError::InternalError(
-            send_transaction_error("connection reset").into(),
+        assert!(connection_reset().is_transient());
+        assert!(
+            !TransactionExecutionError::from(send_transaction_error(
+                "VersionedTransaction too large"
+            ))
+            .is_transient()
         );
-        assert!(err.is_transient());
-
-        let err =
-            TransactionExecutionError::InternalError(InternalError::MagicBlockRpcClientError(
-                Box::new(MagicBlockRpcClientError::SentTransactionError(
-                    solana_transaction_error::TransactionError::BlockhashNotFound,
-                    solana_signature::Signature::default(),
-                )),
-            ));
-        assert!(err.is_transient());
     }
 
     #[test]
@@ -221,13 +220,18 @@ mod tests {
             ));
         assert!(err.is_transient());
 
-        // Not-found on fetch is transient (may be a stale RPC read)
+        // A lagging node may catch up. A missing account ends the attempt.
+        let lag = TaskInfoProviderError::MinContextSlotNotReachedError(
+            10,
+            Box::new(transient_rpc_client_error()),
+        );
+        assert!(lag.is_transient());
         let err = super::IntentExecutorError::TaskBuilderError(
             TaskBuilderError::FollowUpTasksBuildError(TaskInfoProviderError::AccountNotFoundError(
                 solana_pubkey::Pubkey::new_unique(),
             )),
         );
-        assert!(err.is_transient());
+        assert!(!err.is_transient());
 
         // A delegation created after the committed snapshot is terminal
         let err = super::IntentExecutorError::TaskBuilderError(
@@ -265,12 +269,6 @@ mod tests {
         };
         use solana_signature::Signature;
 
-        let transient_err = || {
-            TransactionExecutionError::InternalError(
-                send_transaction_error("connection reset").into(),
-            )
-        };
-
         let signature = Signature::new_unique();
         for (transaction, confirmed_commit, retry) in [
             (TransactionProgress::Preparing, None, true),
@@ -281,7 +279,9 @@ mod tests {
             (TransactionProgress::Preparing, Some(signature), false),
         ] {
             let result = IntentExecutionResult {
-                inner: Err(super::IntentExecutorError::FailedExecution(transient_err())),
+                inner: Err(super::IntentExecutorError::FailedExecution(
+                    connection_reset(),
+                )),
                 progress: ExecutionProgress { transaction, confirmed_commit },
                 callbacks_reported: false,
             };

@@ -32,6 +32,13 @@ pub(crate) struct ExecutionProgress {
 }
 
 impl ExecutionProgress {
+    /// An unreadable reply leaves the Base outcome unknown. Unsettled commit
+    /// reservations also need their outbox because later IDs depend on them.
+    pub(crate) fn needs_recovery_on_error(self, has_commits: bool) -> bool {
+        matches!(self.transaction, TransactionProgress::Submitted(_))
+            || (has_commits && self.confirmed_commit.is_none())
+    }
+
     /// A fresh attempt must not repeat confirmed work or an unresolved submission.
     pub(crate) fn can_retry(self) -> bool {
         self.confirmed_commit.is_none()
