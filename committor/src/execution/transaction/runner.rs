@@ -1,7 +1,7 @@
 use std::{mem, time::Duration};
 
 use mbv_core::traits::ActionError;
-use metrics::metrics::settlement::Repair;
+use metrics::metrics::settlement::{Backoff, Repair};
 use program::outbox::PendingTransaction;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
@@ -287,13 +287,15 @@ impl<'a> TransactionExecutor<'a> {
                     .await
                 {
                     Err(err) if err.is_transient() => {
-                        retry.warn(|intent_id| warn!(intent_id, error = ?err, "Retrying transaction preparation"));
+                        retry.warn(Backoff::Preparation, |intent_id| {
+                            warn!(intent_id, error = ?err, "Retrying transaction preparation")
+                        });
                         let _ = ctx
                             .transaction_preparator
                             .cleanup_resources(ctx.signer(), cleanup, false)
                             .await;
                         cleanup.alt_reservation.clear();
-                        retry.wait().await?;
+                        retry.wait(Backoff::Preparation).await?;
                     }
                     result => break result?,
                 }
@@ -328,7 +330,11 @@ impl<'a> TransactionExecutor<'a> {
                     return Err(error.into());
                 }
                 // Retry the same follow-up signature without replaying the commit.
-                retry.wait().await?;
+                retry.warn(
+                    Backoff::StageWrite,
+                    |intent_id| warn!(intent_id, %error, "Retrying follow-up stage write"),
+                );
+                retry.wait(Backoff::StageWrite).await?;
             }
             self.report.previous_blockhash = None;
             self.pending_transaction = Some(pending);
