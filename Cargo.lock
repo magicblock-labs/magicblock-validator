@@ -3518,8 +3518,8 @@ dependencies = [
 
 [[package]]
 name = "magicblock-delegation-program-api"
-version = "4.0.1"
-source = "git+https://github.com/magicblock-labs/delegation-program.git?rev=45530b0f6cdc0e0113a0d9d218a199258ee02b21#45530b0f6cdc0e0113a0d9d218a199258ee02b21"
+version = "4.1.0"
+source = "git+https://github.com/magicblock-labs/delegation-program.git?rev=9044115b3c484ba5c8222e7048b41e075675964d#9044115b3c484ba5c8222e7048b41e075675964d"
 dependencies = [
  "bincode",
  "borsh",
