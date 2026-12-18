@@ -40,6 +40,15 @@ pub(super) struct SignedTransaction {
     pub(super) last_valid_block_height: u64,
 }
 
+impl SignedTransaction {
+    pub(super) fn pending(&self) -> PendingTransaction {
+        PendingTransaction {
+            signature: self.tx.signatures[0],
+            blockhash: *self.tx.message.recent_blockhash(),
+        }
+    }
+}
+
 pub(super) enum BlockhashExpiry {
     LastValidHeight(u64),
     UnknownHeight { valid_at: Option<u64> },
@@ -63,7 +72,7 @@ impl IntentExecutionClient {
         authority: &Keypair,
         account: Pubkey,
         retry: &mut Retry,
-        in_flight: &mut Option<(Pubkey, PendingTransaction, SignedTransaction)>,
+        in_flight: &mut Option<(Pubkey, SignedTransaction)>,
     ) -> IntentExecutorResult<()> {
         let instruction =
             delegation_program_api::instruction_builder::finalize(authority.pubkey(), account);
@@ -72,8 +81,9 @@ impl IntentExecutionClient {
             TransactionUtils::assemble_tx_raw(authority, &[instruction], &budgets, &[])?.message;
         retry.reset();
         loop {
-            let (signed, pending) = self.sign(authority, message, retry).await?;
-            let (_, _, signed) = in_flight.insert((account, pending, signed));
+            let signed = self.sign(authority, message, retry).await?;
+            let (_, signed) = in_flight.insert((account, signed));
+            let pending = signed.pending();
             let confirmed =
                 resolve_pending_signature(self, &pending, Submission::New(signed, &[]), retry)
                     .await;
@@ -209,7 +219,7 @@ impl IntentExecutionClient {
         authority: &Keypair,
         mut message: VersionedMessage,
         retry: &mut Retry,
-    ) -> IntentExecutorResult<(SignedTransaction, PendingTransaction)> {
+    ) -> IntentExecutorResult<SignedTransaction> {
         let (blockhash, last_valid_block_height) = loop {
             match self.rpc_client.get_latest_blockhash_with_expiry().await {
                 Ok((hash, height)) if &hash != message.recent_blockhash() => break (hash, height),
@@ -231,11 +241,7 @@ impl IntentExecutionClient {
         message.set_recent_blockhash(blockhash);
         let tx = VersionedTransaction::try_new(message, &[authority])
             .map_err(TransactionPreparatorError::Signer)?;
-        let pending = PendingTransaction {
-            signature: tx.signatures[0],
-            blockhash,
-        };
-        Ok((SignedTransaction { tx, last_valid_block_height }, pending))
+        Ok(SignedTransaction { tx, last_valid_block_height })
     }
 
     pub(crate) async fn intent_metrics(&self, execution_outcome: ExecutionOutput) {
