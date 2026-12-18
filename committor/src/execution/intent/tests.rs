@@ -2,8 +2,13 @@ use std::sync::Arc;
 
 use program::outbox::{ExecutionStage, PendingTransaction, TwoStageProgress};
 use rpc_client::MagicblockRpcClient;
+use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
-use solana_rpc_client::{mock_sender::MocksMap, nonblocking::rpc_client::RpcClient};
+use solana_rpc_client::{
+    mock_sender::{MockSender, MocksMap},
+    nonblocking::rpc_client::RpcClient,
+    rpc_client::RpcClientConfig,
+};
 use solana_rpc_client_api::request::RpcRequest;
 use solana_signature::Signature;
 
@@ -19,6 +24,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Resolution {
     Confirmed,
+    ProcessedThenConfirmed,
     Rejected,
     Expired,
     Unavailable,
@@ -48,7 +54,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
         Preparation as PreparationFailure, Reporting,
     };
     use IntentKind::{Actions, CommitAndUndelegate, CommitOnly};
-    use Resolution::{Confirmed, Expired, Rejected, Unavailable};
+    use Resolution::{Confirmed, Expired, ProcessedThenConfirmed, Rejected, Unavailable};
 
     let pending = PendingTransaction {
         signature: Signature::new_unique(),
@@ -107,6 +113,8 @@ async fn intent_execution_preserves_recovery_and_completion() {
             combined_tasks,
             CommitAndUndelegate,
         ),
+        (&combined, ProcessedThenConfirmed, None, &[], Actions),
+        (&combined, Confirmed, None, &[], Actions),
         (&combined, Expired, None, &[(0, 0, 1)], Actions),
         (&combined, Confirmed, None, &[], CommitAndUndelegate),
         (
@@ -176,24 +184,33 @@ async fn intent_execution_preserves_recovery_and_completion() {
         });
         let mut mocks = MocksMap::default();
         if matches!(status, OutboxIntentBundleStatus::Executing(_)) {
-            let statuses = match resolution {
-                Confirmed => vec![],
-                Rejected => vec![
-                    r#"[{"slot":1,"confirmations":null,"err":"AccountNotFound","status":{"Err":"AccountNotFound"},"confirmationStatus":"finalized"}]"#,
-                ],
-                Expired => vec!["[null]"],
-                Unavailable => vec!["[]"; 5],
-            };
-            for value in statuses {
-                mock_response(
+            match resolution {
+                ProcessedThenConfirmed => {
+                    mock_response(&mut mocks, RpcRequest::IsBlockhashValid, false);
+                    for (confirmations, level) in [(0, "processed"), (1, "confirmed")] {
+                        mock_response(
+                            &mut mocks,
+                            RpcRequest::GetSignatureStatuses,
+                            json::json!([{
+                                "slot": 1, "confirmations": confirmations, "confirmationStatus": level,
+                                "err": null, "status": {"Ok": null}
+                            }]),
+                        );
+                    }
+                }
+                Confirmed if actions_only => mock_expiry(&mut mocks, LANDED, true),
+                Confirmed => (),
+                Expired => mock_expiry(&mut mocks, "[null]", true),
+                Rejected => mock_response(
                     &mut mocks,
-                    RpcRequest::IsBlockhashValid,
-                    resolution != Expired,
-                );
-                mock_response(&mut mocks, RpcRequest::GetSignatureStatuses, value);
-            }
-            if resolution == Confirmed {
-                mock_response(&mut mocks, RpcRequest::IsBlockhashValid, true);
+                    RpcRequest::GetSignatureStatuses,
+                    r#"[{"slot":1,"confirmations":null,"err":"AccountNotFound","status":{"Err":"AccountNotFound"},"confirmationStatus":"finalized"}]"#,
+                ),
+                Unavailable => {
+                    for _ in 0..5 {
+                        mock_response(&mut mocks, RpcRequest::GetSignatureStatuses, "[]");
+                    }
+                }
             }
         }
         if failure == InvalidSendReply {
@@ -215,7 +232,15 @@ async fn intent_execution_preserves_recovery_and_completion() {
                 ),
             );
         }
-        let rpc = MagicblockRpcClient::from(RpcClient::new_mock_with_mocks_map("succeeds", mocks));
+        let rpc = MagicblockRpcClient::from(if resolution == ProcessedThenConfirmed {
+            // Polling past confirmed must fail instead of getting a default finalized success.
+            RpcClient::new_sender(
+                MockSender::new_with_mocks_map("instruction_error", mocks),
+                RpcClientConfig::with_commitment(CommitmentConfig::confirmed()),
+            )
+        } else {
+            RpcClient::new_mock_with_mocks_map("succeeds", mocks)
+        });
         let base = executor(
             if failure == PreparationFailure { vec![Preparation::Fail] } else { vec![] },
             Option::None,
@@ -253,7 +278,14 @@ async fn intent_execution_preserves_recovery_and_completion() {
             maintenance: tokio_util::task::TaskTracker::new(),
             cancel: tokio_util::sync::CancellationToken::new(),
         };
-        let (result, cleanup) = ctx.execute_intent(&intent, status).await;
+        let mut retry = Retry::default();
+        let execution = ctx.execute_intent(&intent, status, &mut retry);
+        tokio::pin!(execution);
+        if resolution == ProcessedThenConfirmed {
+            assert!(futures_util::poll!(&mut execution).is_pending());
+            assert!(outbox.reports.lock().unwrap().is_empty());
+        }
+        let (result, cleanup) = execution.await;
         let succeeds = failure == None && resolution != Unavailable;
         assert_eq!(
             result.is_ok(),
@@ -330,13 +362,14 @@ async fn intent_execution_preserves_recovery_and_completion() {
             actual_tasks, expected_tasks,
             "{status:?}, {resolution:?}, {failure:?}"
         );
-        if actions_only {
+        let executed_action = actions_only && !expected_tasks.is_empty();
+        if executed_action {
             assert_eq!(
                 *preparator.uniqueness_nonces.lock().unwrap(),
                 vec![Some(42)]
             );
         }
-        let reported = actions_only && failure != InvalidSendReply;
+        let reported = executed_action && failure != InvalidSendReply;
         assert_eq!(callbacks.0.lock().unwrap().len(), usize::from(reported));
         assert_eq!(result.callbacks_reported, reported);
         let mut expected_signatures = vec![];

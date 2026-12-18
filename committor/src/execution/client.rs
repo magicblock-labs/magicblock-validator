@@ -15,7 +15,11 @@ use solana_hash::Hash;
 use solana_keypair::Keypair;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
-use solana_rpc_client_api::config::RpcTransactionConfig;
+use solana_rpc_client_api::{
+    config::{RpcSignatureStatusConfig, RpcTransactionConfig},
+    request::RpcRequest,
+    response::Response,
+};
 use solana_signature::Signature;
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
@@ -31,6 +35,12 @@ use crate::{
     },
     shared::tasks::{Task, utils::TransactionUtils},
 };
+
+pub(super) enum BlockhashExpiry {
+    LastValidHeight(u64),
+    UnknownHeight { valid_at: Option<u64> },
+    FinalizedAt(u64),
+}
 
 #[derive(Clone)]
 pub(crate) struct IntentExecutionClient {
@@ -56,7 +66,7 @@ impl IntentExecutionClient {
         let budgets = TransactionUtils::budget_instructions(120_000, self.compute_unit_price, 0);
         let mut transaction =
             TransactionUtils::assemble_tx_raw(authority, &[instruction], &budgets, &[])?;
-        let blockhash = self
+        let (blockhash, _) = self
             .get_latest_blockhash()
             .await
             .map_err(TransactionPreparatorError::GetLatestBlockhash)?;
@@ -141,53 +151,88 @@ impl IntentExecutionClient {
         Ok(())
     }
 
-    /// Queries the full transaction history for the given signatures.
-    /// Each entry is `None` if the signature was never included in a block.
-    /// A found entry may not have reached the client's commitment yet -
-    /// callers must not treat it as final, since a merely-processed
-    /// transaction can still be dropped by a fork.
-    /// Use this for restart recovery where txs may be older than the RPC
-    /// node's recent signature cache.
-    pub(in crate::execution) async fn get_signature_statuses_with_history(
+    pub(super) async fn get_signature_statuses_with_history(
         &self,
         signatures: &[Signature],
-    ) -> MagicBlockRpcClientResult<Vec<Option<TransactionStatus>>> {
+        expiry: &BlockhashExpiry,
+    ) -> MagicBlockRpcClientResult<Response<Vec<Option<TransactionStatus>>>> {
         let _timer = metrics::start_rpc_client_signature_history_timer();
-        let response = self
-            .rpc_client
+        let mut config = RpcSignatureStatusConfig {
+            search_transaction_history: true,
+            ..Default::default()
+        };
+        // Only finalized history reports the highest complete root for a miss.
+        if let BlockhashExpiry::FinalizedAt(slot) = *expiry {
+            config.commitment = Some(CommitmentConfig::finalized());
+            config.min_context_slot = Some(slot);
+        }
+        self.rpc_client
             .get_inner()
-            .get_signature_statuses_with_history(signatures)
+            .get_signature_statuses_with_config(signatures, config)
             .await
-            .map_err(MagicBlockRpcClientError::from)?;
-        Ok(response.value)
+            .map_err(MagicBlockRpcClientError::from)
     }
 
     pub(in crate::execution) fn commitment(&self) -> CommitmentConfig {
         self.rpc_client.commitment()
     }
 
-    /// Returns whether `blockhash` is still within its valid window, i.e.
-    /// whether a transaction built with it could still land. Used to tell
-    /// apart "not landed yet, may still land" from "guaranteed dead" when
-    /// a pending signature isn't found on-chain.
-    pub(in crate::execution) async fn is_blockhash_valid(
+    pub(super) fn blockhash_expiry(&self, hash: &Hash, height: Option<u64>) -> BlockhashExpiry {
+        match height.or_else(|| self.rpc_client.cached_last_valid_block_height(hash)) {
+            Some(height) => BlockhashExpiry::LastValidHeight(height),
+            None => BlockhashExpiry::UnknownHeight { valid_at: None },
+        }
+    }
+
+    /// An invalid hash may be unknown to a replica behind the signing bank.
+    pub(super) async fn check_blockhash(
         &self,
-        blockhash: &Hash,
+        hash: &Hash,
+        expiry: &mut BlockhashExpiry,
     ) -> MagicBlockRpcClientResult<bool> {
-        self.rpc_client
-            .get_inner()
-            .is_blockhash_valid(blockhash, self.rpc_client.commitment())
-            .await
-            .map_err(MagicBlockRpcClientError::from)
+        use BlockhashExpiry::{FinalizedAt, LastValidHeight, UnknownHeight};
+
+        let rpc = self.rpc_client.get_inner();
+        match *expiry {
+            LastValidHeight(height) => {
+                if rpc.is_blockhash_valid(hash, self.commitment()).await? {
+                    return Ok(true);
+                }
+                let bank =
+                    rpc.get_epoch_info_with_commitment(CommitmentConfig::finalized()).await?;
+                if bank.block_height > height {
+                    *expiry = FinalizedAt(bank.absolute_slot);
+                }
+            }
+            UnknownHeight { valid_at } => {
+                // Outboxes store only the hash. Only a finalized bank that recognized
+                // this hash can establish a lower bound for a later negative reply.
+                let valid: Response<bool> = rpc.send(
+                    RpcRequest::IsBlockhashValid,
+                    json::json!([hash.to_string(), {"commitment":"finalized","minContextSlot":valid_at}]),
+                ).await?;
+                if valid.value {
+                    *expiry = UnknownHeight {
+                        valid_at: valid_at.or(Some(valid.context.slot)),
+                    };
+                    return Ok(true);
+                }
+                if valid_at.is_some_and(|slot| valid.context.slot > slot) {
+                    *expiry = FinalizedAt(valid.context.slot);
+                }
+            }
+            FinalizedAt(_) => {}
+        }
+        Ok(false)
     }
 
     pub(in crate::execution) async fn get_latest_blockhash(
         &self,
-    ) -> MagicBlockRpcClientResult<Hash> {
+    ) -> MagicBlockRpcClientResult<(Hash, u64)> {
         const RETRY_FOR: Duration = Duration::from_secs(60);
         const MIN_ATTEMPTS: usize = 5;
 
-        let attempt = || async { self.rpc_client.get_latest_blockhash().await };
+        let attempt = || async { self.rpc_client.get_latest_blockhash_with_expiry().await };
         get_with_retries(attempt, DefaultGetErrorMapper, |i, elapsed| {
             !(elapsed < RETRY_FOR || i < MIN_ATTEMPTS)
         })
