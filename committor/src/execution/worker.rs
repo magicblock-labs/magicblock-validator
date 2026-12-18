@@ -1,6 +1,6 @@
 #[cfg(test)]
 use crate::execution::{
-    IntentExecutionResult, error::IntentExecutorError, progress::ExecutionProgress,
+    IntentExecutionResult, progress::ExecutionProgress,
     transaction::error::TransactionExecutionError,
 };
 use std::{
@@ -21,8 +21,11 @@ use tokio_stream::StreamExt;
 use tracing::{error, info, instrument, trace, warn};
 
 use crate::execution::{
-    ExecutionOutput, IntentRunner, error::IntentExecutorResult, queue::IntentScheduleError,
-    scheduler::IntentScheduler, stream::IntentStream,
+    ExecutionOutput, IntentRunner,
+    error::{IntentExecutorError, IntentExecutorResult},
+    queue::IntentScheduleError,
+    scheduler::IntentScheduler,
+    stream::IntentStream,
 };
 
 const SEMAPHORE_CLOSED_MSG: &str = "Executors semaphore closed!";
@@ -58,21 +61,32 @@ impl Retry {
         }
     }
 
-    pub(super) async fn wait(&mut self) -> Option<()> {
+    pub(super) fn reset(&mut self) {
+        self.delay = Duration::ZERO;
+    }
+
+    pub(super) async fn wait(&mut self) -> IntentExecutorResult<()> {
         self.delay = (self.delay * 2).clamp(Duration::from_millis(25), Duration::from_secs(2));
         drop(self.permit.take());
         self.capacity_changed.notify_one();
         tokio::select! {
             biased;
-            _ = self.stop.cancelled() => None,
-            result = async {
-                sleep(self.delay).await;
-                if let Some(slots) = &self.slots {
-                    self.permit = Some(slots.clone().acquire_owned().await.ok()?);
-                }
-                Some(())
-            } => result,
+            _ = self.stop.cancelled() => Err(IntentExecutorError::Stopped),
+            _ = sleep(self.delay) => self.acquire().await,
         }
+    }
+
+    pub(super) async fn acquire(&mut self) -> IntentExecutorResult<()> {
+        if self.permit.is_none()
+            && let Some(slots) = &self.slots
+        {
+            self.permit = Some(tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return Err(IntentExecutorError::Stopped),
+                permit = slots.clone().acquire_owned() => permit.map_err(|_| IntentExecutorError::Stopped)?,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -301,6 +315,9 @@ impl IntentExecutor {
                 return;
             }
             let result = runner.clone().execute(&current, &mut retry).await;
+            if matches!(result.inner, Err(IntentExecutorError::Stopped)) {
+                return;
+            }
             if !result.is_retriable(has_dedup_guard) {
                 break result;
             }
@@ -308,7 +325,7 @@ impl IntentExecutor {
             if let Err(err) = &result.inner {
                 retry.warn(|intent_id| warn!(intent_id, error = ?err, "Retrying intent"));
             }
-            if retry.wait().await.is_none() {
+            if retry.wait().await.is_err() {
                 return;
             }
             current = runner.reconcile_intent(&current).await;

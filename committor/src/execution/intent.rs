@@ -17,7 +17,7 @@ use crate::{
         task_builder::{TaskBuilder, TaskBuilderError},
         transaction::{
             runner::TransactionExecutor,
-            utils::{requires_uniqueness_nonce, resolve_pending_signature},
+            utils::{Submission, requires_uniqueness_nonce, resolve_pending_signature},
         },
         utils::report_and_close_intent,
         worker::Retry,
@@ -46,12 +46,13 @@ impl ExecutionContext {
                 confirmed_commit: pending.confirmed_commit,
                 transaction: TransactionProgress::Submitted(pending.transaction.signature),
             };
-            // Resolve the old transaction before building replacement work: it may still land.
+            // A callback may already have run before restart. Resolve the saved
+            // transaction before applying a callback deadline to remaining work.
             let succeeded = resolve_pending_signature(
                 &self.intent_client,
                 &pending.transaction,
-                None,
-                Some(retry),
+                Submission::Saved,
+                retry,
             )
             .await?;
             if succeeded {
@@ -68,16 +69,26 @@ impl ExecutionContext {
                     ..Default::default()
                 };
             } else {
+                report.previous_blockhash = Some(pending.transaction.blockhash);
                 report.progress.transaction =
                     TransactionProgress::Rejected(pending.transaction.signature);
             }
+            retry.reset();
         } else if intent.is_empty() {
             return Err(IntentExecutorError::EmptyIntentError);
         }
 
         let committed_pubkeys = intent.get_all_committed_pubkeys();
         let executor = if let Some(commit_signature) = report.progress.confirmed_commit {
-            let strategy = self.build_follow_up(intent).await?;
+            let strategy = loop {
+                match self.build_follow_up(intent, retry).await {
+                    Err(err) if err.is_transient() => {
+                        retry.warn(|intent_id| tracing::warn!(intent_id, error = ?err, "Retrying follow-up planning"));
+                        retry.wait().await?;
+                    }
+                    result => break result?,
+                }
+            };
             TransactionExecutor::resume_follow_up(
                 self,
                 report,
@@ -86,11 +97,22 @@ impl ExecutionContext {
                 strategy,
             )
         } else {
-            let strategy = self.build_strategy(status, intent, &committed_pubkeys).await?;
+            // Restarting the worker attempt would prove the saved hash's expiry again.
+            let strategy = loop {
+                match self.build_strategy(status, intent, &committed_pubkeys).await {
+                    Err(err) if report.previous_blockhash.is_some() && err.is_transient() => {
+                        retry.warn(|intent_id| tracing::warn!(intent_id, error = ?err, "Retrying intent planning"));
+                        retry.wait().await?;
+                    }
+                    result => break result?,
+                }
+            };
             TransactionExecutor::new(self, report, intent.intent_id, &committed_pubkeys, strategy)
         };
         executor
-            .execute(|| self.actions_timeout.checked_sub(started_at.elapsed()))
+            .execute(retry, || {
+                self.actions_timeout.checked_sub(started_at.elapsed())
+            })
             .await
     }
 
@@ -134,6 +156,7 @@ impl ExecutionContext {
     async fn build_follow_up(
         &self,
         intent: &ScheduledIntentBundle,
+        retry: &mut Retry,
     ) -> IntentExecutorResult<TransactionStrategy> {
         let accounts: Vec<AccountSnapshot> = intent
             .get_commit_intent_accounts()
@@ -149,7 +172,9 @@ impl ExecutionContext {
                 .await
                 .map_err(TaskBuilderError::FollowUpTasksBuildError)?;
             let pubkeys: Vec<_> = accounts.iter().map(|(pubkey, _)| *pubkey).collect();
-            self.intent_client.finalize_legacy_commits(self.signer(), &pubkeys).await?;
+            self.intent_client
+                .finalize_legacy_commits(self.signer(), &pubkeys, retry)
+                .await?;
         }
 
         // The commit is confirmed; only actions and undelegation remain.
@@ -181,8 +206,14 @@ impl ExecutionContext {
         let meta = ScheduledBaseIntentMeta::new(intent);
         let mut report = IntentExecutionReport::default();
         let result = self.execute_inner(status, intent, &mut report, started_at, retry).await;
-        let result =
-            report_and_close_intent(result, meta, &mut report, self.outbox_client.as_ref()).await;
+        let result = report_and_close_intent(
+            result,
+            meta,
+            &mut report,
+            self.outbox_client.as_ref(),
+            retry,
+        )
+        .await;
 
         let result = IntentExecutionResult {
             inner: result,

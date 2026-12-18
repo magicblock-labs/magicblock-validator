@@ -38,21 +38,6 @@ impl From<MagicBlockRpcClientError> for TransactionExecutionError {
 }
 
 impl TransactionExecutionError {
-    /// Domain errors and reported on-chain failures have a definitive outcome.
-    /// A transport error alone does not establish whether the transaction landed.
-    pub fn is_rejected(&self) -> bool {
-        match self {
-            Self::InternalError(InternalError::MagicBlockRpcClientError(err)) => {
-                matches!(
-                    err.as_ref(),
-                    MagicBlockRpcClientError::SentTransactionError(..)
-                )
-            }
-            Self::InternalError(_) => false,
-            _ => true,
-        }
-    }
-
     /// On-chain domain errors are deterministic (and already have dedicated
     /// recovery paths); only internal transport failures are transient.
     pub fn is_transient(&self) -> bool {
