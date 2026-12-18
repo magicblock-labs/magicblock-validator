@@ -10,7 +10,10 @@ use std::{
 #[cfg(test)]
 use tokio::sync::broadcast;
 
-use ::metrics::metrics::{self, settlement};
+use ::metrics::metrics::{
+    self,
+    settlement::{self, Backoff},
+};
 use parking_lot::Mutex;
 use program::outbox_intent_bundles::OutboxIntentBundle;
 use tokio::{
@@ -41,11 +44,19 @@ const SCHEDULING_BATCH_SIZE: usize = 64;
 /// forces an unresolved intent to give up.
 const MAX_RESIDENT_INTENTS: usize = 5_000;
 
+fn warning_due(last: &mut Option<tokio::time::Instant>) -> bool {
+    if last.is_some_and(|time| time.elapsed() < Duration::from_secs(60)) {
+        return false;
+    }
+    *last = Some(tokio::time::Instant::now());
+    true
+}
+
 /// A retry yields only the execution slot. The scheduler retains the accounts.
 #[derive(Default)]
 pub(crate) struct Retry {
     intent_id: u64,
-    last_warning: Option<tokio::time::Instant>,
+    last_warning: [Option<tokio::time::Instant>; Backoff::COUNT],
     slots: Option<Arc<Semaphore>>,
     permit: Option<OwnedSemaphorePermit>,
     capacity_changed: Arc<Notify>,
@@ -54,9 +65,8 @@ pub(crate) struct Retry {
 }
 
 impl Retry {
-    pub(super) fn warn(&mut self, log: impl FnOnce(u64)) {
-        if self.last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
-            self.last_warning = Some(tokio::time::Instant::now());
+    pub(super) fn warn(&mut self, stage: Backoff, log: impl FnOnce(u64)) {
+        if warning_due(&mut self.last_warning[stage as usize]) {
             log(self.intent_id);
         }
     }
@@ -65,7 +75,8 @@ impl Retry {
         self.delay = Duration::ZERO;
     }
 
-    pub(super) async fn wait(&mut self) -> IntentExecutorResult<()> {
+    pub(super) async fn wait(&mut self, stage: Backoff) -> IntentExecutorResult<()> {
+        settlement::backoff(stage);
         self.delay = (self.delay * 2).clamp(Duration::from_millis(25), Duration::from_secs(2));
         drop(self.permit.take());
         self.capacity_changed.notify_one();
@@ -125,6 +136,7 @@ pub(crate) struct IntentExecutor {
     execution_capacity_changed: Arc<Notify>,
     scheduler_needs_drain: bool,
     admission_paused: bool,
+    last_admission_warning: Option<tokio::time::Instant>,
     #[cfg(test)]
     result_sender: broadcast::Sender<RecordedResult>,
     stop: tokio_util::sync::CancellationToken,
@@ -147,6 +159,7 @@ impl IntentExecutor {
             execution_capacity_changed: Arc::new(Notify::new()),
             scheduler_needs_drain: false,
             admission_paused: false,
+            last_admission_warning: None,
             #[cfg(test)]
             result_sender: broadcast::channel(100).0,
             stop: tokio_util::sync::CancellationToken::new(),
@@ -221,7 +234,7 @@ impl IntentExecutor {
             let scheduler = self.scheduler.clone();
             let retry = Retry {
                 intent_id: intent.intent_id,
-                last_warning: None,
+                last_warning: Default::default(),
                 slots: Some(self.executors_semaphore.clone()),
                 permit: Some(permit),
                 delay: Duration::ZERO,
@@ -254,7 +267,7 @@ impl IntentExecutor {
         let can_admit = can_dispatch && blocked < SCHEDULER_HARD_CAPACITY;
         let can_receive = can_admit
             && (blocked < SCHEDULER_CAPACITY || self.executors_semaphore.available_permits() > 0);
-        if !can_receive && !self.admission_paused {
+        if !can_receive && !self.admission_paused && warning_due(&mut self.last_admission_warning) {
             warn!(
                 blocked_count = blocked,
                 resident_count, "Scheduler admission paused"
@@ -323,9 +336,12 @@ impl IntentExecutor {
             }
             settlement::intent_retry();
             if let Err(err) = &result.inner {
-                retry.warn(|intent_id| warn!(intent_id, error = ?err, "Retrying intent"));
+                retry.warn(
+                    Backoff::Intent,
+                    |intent_id| warn!(intent_id, error = ?err, "Retrying intent"),
+                );
             }
-            if retry.wait().await.is_err() {
+            if retry.wait(Backoff::Intent).await.is_err() {
                 return;
             }
             current = runner.reconcile_intent(&current).await;

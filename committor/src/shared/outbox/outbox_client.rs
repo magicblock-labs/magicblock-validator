@@ -179,13 +179,7 @@ impl OutboxClient for InternalOutboxClient {
             stage,
             recovery_commit_nonces,
         );
-        self.execute(&[ix]).await.inspect_err(|err| {
-            error!(
-                intent_id,
-                error = ?err,
-                "Failed to set intent execution stage"
-            )
-        })
+        self.execute(&[ix]).await
     }
 
     async fn notify_commit_sent(
@@ -196,10 +190,7 @@ impl OutboxClient for InternalOutboxClient {
             self.engine.authority(),
             sent_commit,
         )?;
-        self.execute(&[ix])
-            .await
-            .inspect(|_| debug!("Sent commit signaled"))
-            .inspect_err(|err| error!(error = ?err, "Failed to signal sent commit"))
+        self.execute(&[ix]).await.inspect(|_| debug!("Sent commit signaled"))
     }
 
     async fn fetch_outbox_intent(

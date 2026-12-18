@@ -25,6 +25,16 @@ labels!(SendRetry {
     Transport => "transport", ServerError => "server_error", RateLimited => "rate_limited",
     UnhealthyRpc => "unhealthy_rpc",
 });
+labels!(Backoff {
+    Intent => "intent", FollowUp => "follow_up_planning", Preparation => "preparation",
+    Blockhash => "blockhash", StageWrite => "stage_write", Send => "send",
+    Signature => "signature_status", Receipt => "receipt_write",
+});
+
+impl Backoff {
+    pub const COUNT: usize = Self::ALL.len();
+}
+
 labels!(Repair {
     Split => "split_after_rejection", DropActions => "drop_actions",
     TruncateUndelegation => "truncate_undelegation", LegacyFinalize => "legacy_finalize",
@@ -88,6 +98,10 @@ lazy_static::lazy_static! {
         "committor_settlement_send_retries_total", "Base settlement sends retried with the same signature after an RPC failure",
         &["reason"],
     );
+    static ref BACKOFFS: IntCounterVec = counter(
+        "committor_settlement_backoffs_total", "Settlement backoff waits started, including pending signature polls",
+        &["stage"],
+    );
     static ref REPAIRS: IntCounterVec = counter(
         "committor_settlement_repairs_total", "Settlement repairs selected after rejection, not transaction dispatches",
         &["reason"],
@@ -118,6 +132,9 @@ pub(super) fn register() {
     for &reason in SendRetry::ALL {
         SEND_RETRIES.with_label_values(&[reason.value()]);
     }
+    for &stage in Backoff::ALL {
+        BACKOFFS.with_label_values(&[stage.value()]);
+    }
     for &reason in Repair::ALL {
         REPAIRS.with_label_values(&[reason.value()]);
     }
@@ -134,6 +151,7 @@ pub(super) fn register() {
         &*ACTIONS,
         &*CALLBACKS,
         &*SEND_RETRIES,
+        &*BACKOFFS,
         &*REPAIRS,
         &*RESOLUTIONS,
         &*RECEIPTS,
@@ -158,6 +176,10 @@ pub fn callback(event: Callback, count: u64) {
 
 pub fn send_retry(reason: SendRetry) {
     SEND_RETRIES.with_label_values(&[reason.value()]).inc();
+}
+
+pub fn backoff(stage: Backoff) {
+    BACKOFFS.with_label_values(&[stage.value()]).inc();
 }
 
 pub fn repair(repair: Repair) {

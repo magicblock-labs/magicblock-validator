@@ -2,7 +2,7 @@ use mbv_core::{
     intent::BaseActionCallback,
     traits::{ActionError, ActionResult, ActionsCallbackScheduler},
 };
-use metrics::metrics::settlement::{self, Resolution};
+use metrics::metrics::settlement::{self, Backoff, Resolution};
 use program::outbox::PendingTransaction;
 use rpc_client::{MagicBlockRpcClientError, MagicBlockRpcClientResult, utils::native_send_retry};
 use solana_pubkey::Pubkey;
@@ -110,7 +110,7 @@ pub(in crate::execution) async fn resolve_pending_signature(
     let mut broadcast = if initial_send { signed } else { None };
     let mut retry_reason = None;
     loop {
-        let result = if let Some((tx, _)) = broadcast.take() {
+        let (stage, result) = if let Some((tx, _)) = broadcast.take() {
             if let Some(reason) = retry_reason.take() {
                 settlement::send_retry(reason);
             }
@@ -122,9 +122,15 @@ pub(in crate::execution) async fn resolve_pending_signature(
             {
                 retry_reason = native_send_retry(err);
             }
-            sent.map(|_| PendingSignatureStatus::Succeeded)
+            (
+                Backoff::Send,
+                sent.map(|_| PendingSignatureStatus::Succeeded),
+            )
         } else {
-            check_pending_signature(client, pending, &mut expiry).await
+            (
+                Backoff::Signature,
+                check_pending_signature(client, pending, &mut expiry).await,
+            )
         };
         match result {
             Ok(PendingSignatureStatus::Succeeded) => return Ok(true),
@@ -145,12 +151,15 @@ pub(in crate::execution) async fn resolve_pending_signature(
             {
                 return Err(map_send_error(err, signed).into());
             }
-            Err(err) => retry.warn(|intent_id| {
-                tracing::warn!(intent_id, signature = %pending.signature, ?err, "Base outcome unknown")
+            Err(err) => retry.warn(stage, |intent_id| {
+                tracing::warn!(
+                    intent_id, stage = stage.value(), signature = %pending.signature,
+                    ?err, "Base outcome unknown"
+                )
             }),
         }
         initial_send = false;
-        retry.wait().await?;
+        retry.wait(stage).await?;
     }
 }
 
