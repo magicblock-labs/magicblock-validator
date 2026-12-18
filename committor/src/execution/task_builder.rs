@@ -59,12 +59,14 @@ impl TaskBuilder {
             task_info_provider.get_base_accounts(&diffable_pubkeys, min_context_slot)
         );
         metadata.map_err(TaskBuilderError::CommitTasksBuildError)?;
-        let base_accounts = base_accounts.unwrap_or_else(|err| {
-            tracing::warn!(intent_id = intent_bundle.intent_id, error = ?err, "Failed to fetch base accounts, falling back to full-state CommitFinalize");
-            Default::default()
-        });
-
-        Ok(base_accounts)
+        match base_accounts {
+            Ok(accounts) => Ok(accounts),
+            Err(err) if err.is_transient() => Err(TaskBuilderError::CommitTasksBuildError(err)),
+            Err(err) => {
+                tracing::warn!(intent_id = intent_bundle.intent_id, error = ?err, "Failed to fetch base accounts, falling back to full-state CommitFinalize");
+                Ok(HashMap::new())
+            }
+        }
     }
 
     /// Builds commits and actions that can run before the follow-up transaction.

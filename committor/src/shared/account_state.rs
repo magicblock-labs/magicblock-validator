@@ -1,4 +1,4 @@
-use std::{collections::HashMap, num::NonZeroUsize, time::Duration};
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use delegation_program_api::{
@@ -16,9 +16,6 @@ use solana_rpc_client_api::{
     custom_error::JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED, request::RpcError,
 };
 use solana_signature::Signature;
-use tracing::{error, info, warn};
-
-const NUM_FETCH_RETRIES: NonZeroUsize = NonZeroUsize::new(5).unwrap();
 
 /// A delegated account paired with the base-layer slot of the state
 /// snapshot being committed for it (`CommittedAccount::remote_slot`).
@@ -56,12 +53,10 @@ impl RpcTaskInfoProvider {
         Self { rpc_client }
     }
 
-    /// Fetches [`DelegationMetadata`]s with some num of retries
-    pub(crate) async fn fetch_metadata_with_retries(
+    pub(crate) async fn fetch_metadata(
         rpc_client: &MagicblockRpcClient,
         accounts: &[AccountSnapshot],
         min_context_slot: u64,
-        max_retries: NonZeroUsize,
     ) -> TaskInfoProviderResult<Vec<DelegationMetadata>> {
         if accounts.is_empty() {
             return Ok(Vec::new());
@@ -90,13 +85,7 @@ impl RpcTaskInfoProvider {
             })
             .collect();
 
-        let fetched = Self::fetch_accounts_with_retries(
-            rpc_client,
-            &pda_accounts,
-            min_context_slot,
-            max_retries,
-        )
-        .await?;
+        let fetched = Self::fetch_accounts(rpc_client, &pda_accounts, min_context_slot).await?;
 
         let (account_pairs, _) = fetched.as_chunks::<2>();
         let (pda_pairs, _) = pda_accounts.as_chunks::<2>();
@@ -130,63 +119,23 @@ impl RpcTaskInfoProvider {
             .collect()
     }
 
-    /// Fetches [`Account`]s with some num of retries
-    pub(crate) async fn fetch_accounts_with_retries(
+    pub(crate) async fn fetch_accounts(
         rpc_client: &MagicblockRpcClient,
         pubkeys: &[Pubkey],
         min_context_slot: u64,
-        max_retries: NonZeroUsize,
     ) -> TaskInfoProviderResult<Vec<Account>> {
-        if pubkeys.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut i = 0;
-        loop {
-            i += 1;
-            let err = match Self::fetch_accounts(rpc_client, pubkeys, min_context_slot).await {
-                Ok(value) => break Ok(value),
-                Err(err) => err,
-            };
-
-            match err {
-                // A load-balanced RPC can briefly miss a newly created account.
-                TaskInfoProviderError::AccountNotFoundError(ref pubkey) => {
-                    warn!(
-                        %pubkey,
-                        min_context_slot,
-                        attempt = i,
-                        "Account not found, possibly stale RPC read"
-                    );
-                }
-                err @ (TaskInfoProviderError::InvalidAccountDataError(_)
-                | TaskInfoProviderError::DelegationSessionChangedError { .. }) => {
-                    error!(error = ?err, "Unexpected error");
-                    break Err(err);
-                }
-                TaskInfoProviderError::MinContextSlotNotReachedError(_, _) => {
-                    info!(
-                        min_context_slot,
-                        attempt = i,
-                        "Min context slot not reached"
-                    );
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                TaskInfoProviderError::MagicBlockRpcClientError(ref err) => {
-                    warn!(error = ?err, attempt = i, "Fetch account error");
-                }
+        match Self::fetch_accounts_at_slot(rpc_client, pubkeys, min_context_slot).await {
+            // A single missing row must not retire a confirmed commit's follow-up.
+            // Recheck the whole batch without relaxing the snapshot slot.
+            Err(TaskInfoProviderError::AccountNotFoundError(_)) => {
+                let slot = rpc_client.get_slot().await?.max(min_context_slot);
+                Self::fetch_accounts_at_slot(rpc_client, pubkeys, slot).await
             }
-
-            if i >= max_retries.get() {
-                break Err(err);
-            }
-
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            result => result,
         }
     }
 
-    /// Fetches specified list of accounts
-    pub(crate) async fn fetch_accounts(
+    async fn fetch_accounts_at_slot(
         rpc_client: &MagicblockRpcClient,
         pubkeys: &[Pubkey],
         min_context_slot: u64,
@@ -197,7 +146,7 @@ impl RpcTaskInfoProvider {
 
         metrics::inc_task_info_fetcher_a_count();
         let commitment = rpc_client.commitment();
-        let mut accounts = rpc_client
+        let accounts = rpc_client
             .get_multiple_accounts_with_config(
                 pubkeys,
                 RpcAccountInfoConfig {
@@ -211,24 +160,11 @@ impl RpcTaskInfoProvider {
             .await
             .map_err(|err| TaskInfoProviderError::map_client_error(min_context_slot, err))?;
 
-        let accounts = pubkeys
+        pubkeys
             .iter()
-            .enumerate()
-            .map(|(i, pubkey)| {
-                let account = if let Some(account) = accounts.get_mut(i) {
-                    account
-                } else {
-                    return Err(TaskInfoProviderError::AccountNotFoundError(*pubkey));
-                };
-                if let Some(account) = account.take() {
-                    Ok(account)
-                } else {
-                    Err(TaskInfoProviderError::AccountNotFoundError(*pubkey))
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(accounts)
+            .zip(accounts)
+            .map(|(key, account)| account.ok_or(TaskInfoProviderError::AccountNotFoundError(*key)))
+            .collect()
     }
 }
 
@@ -242,15 +178,7 @@ impl TaskInfoProvider for RpcTaskInfoProvider {
         Ok(accounts
             .iter()
             .map(|(pk, _)| *pk)
-            .zip(
-                Self::fetch_metadata_with_retries(
-                    &self.rpc_client,
-                    accounts,
-                    min_context_slot,
-                    NUM_FETCH_RETRIES,
-                )
-                .await?,
-            )
+            .zip(Self::fetch_metadata(&self.rpc_client, accounts, min_context_slot).await?)
             .collect())
     }
 
@@ -259,13 +187,7 @@ impl TaskInfoProvider for RpcTaskInfoProvider {
         pubkeys: &[Pubkey],
         min_context_slot: u64,
     ) -> TaskInfoProviderResult<HashMap<Pubkey, Account>> {
-        let accounts = Self::fetch_accounts_with_retries(
-            &self.rpc_client,
-            pubkeys,
-            min_context_slot,
-            NUM_FETCH_RETRIES,
-        )
-        .await?;
+        let accounts = Self::fetch_accounts(&self.rpc_client, pubkeys, min_context_slot).await?;
         Ok(pubkeys.iter().copied().zip(accounts).collect())
     }
 }
@@ -291,16 +213,10 @@ pub enum TaskInfoProviderError {
 }
 
 impl TaskInfoProviderError {
-    /// RPC-side fetch failures are transient; malformed delegation
-    /// accounts are deterministic. Not-found is transient too: the
-    /// accounts fetched here exist from the ER's perspective, so it is
-    /// most likely a lagging RPC node. Retries are session-guarded — a
-    /// delegation created after the committed snapshot fails terminally
-    /// via `DelegationSessionChangedError`, as does a genuinely absent
-    /// account once the bounded intent-level retries are exhausted.
+    /// Base reports a lagging node separately when the request sets min_context_slot.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::AccountNotFoundError(_) => true,
+            Self::AccountNotFoundError(_) => false,
             Self::MinContextSlotNotReachedError(_, _) => true,
             Self::MagicBlockRpcClientError(err) => err.is_transient(),
             Self::InvalidAccountDataError(_) => false,
@@ -363,3 +279,63 @@ impl TaskInfoProviderError {
 }
 
 pub type TaskInfoProviderResult<T, E = TaskInfoProviderError> = Result<T, E>;
+
+#[tokio::test]
+async fn missing_metadata_rechecks_the_delegation_session() {
+    use delegation_program_api::state::UndelegationRequester;
+    use solana_account_decoder::encode_ui_account;
+    use solana_rpc_client::{mock_sender::MocksMap, nonblocking::rpc_client::RpcClient};
+    use solana_rpc_client_api::request::RpcRequest;
+
+    let key = Pubkey::new_unique();
+    let record = DelegationRecord {
+        authority: key,
+        owner: key,
+        delegation_slot: 42,
+        lamports: 1,
+        commit_frequency_ms: 0,
+    };
+    let metadata = DelegationMetadata {
+        last_commit_id: 1,
+        undelegation_requester: UndelegationRequester::None,
+        seeds: vec![],
+        rent_payer: key,
+    };
+    let mut record_data = vec![0; DelegationRecord::size_with_discriminator()];
+    record.to_bytes_with_discriminator(&mut record_data).unwrap();
+    let mut metadata_data = vec![];
+    metadata.to_bytes_with_discriminator(&mut metadata_data).unwrap();
+    let encode = |data| {
+        let account = Account {
+            owner: delegation_program_api::id(),
+            data,
+            ..Account::default()
+        };
+        encode_ui_account(&key, &account, UiAccountEncoding::Base64, None, None)
+    };
+    let record = encode(record_data);
+    let entry = encode(metadata_data);
+
+    for snapshot in [42, 41] {
+        let mut mocks = MocksMap::default();
+        mocks.insert(RpcRequest::GetSlot, json::json!(44));
+        for (slot, value) in [(43, None), (44, Some(&entry))] {
+            mocks.insert(
+                RpcRequest::GetMultipleAccounts,
+                json::json!({
+                    "context": { "slot": slot }, "value": [record, value]
+                }),
+            );
+        }
+        let rpc = RpcClient::new_mock_with_mocks_map("succeeds", mocks).into();
+        let result = RpcTaskInfoProvider::fetch_metadata(&rpc, &[(key, snapshot)], snapshot).await;
+        if snapshot == 42 {
+            assert_eq!(result.unwrap()[0], metadata);
+        } else {
+            assert!(matches!(
+                result,
+                Err(TaskInfoProviderError::DelegationSessionChangedError { .. })
+            ));
+        }
+    }
+}
