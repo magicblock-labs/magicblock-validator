@@ -71,6 +71,22 @@ pub enum ChainlinkError {
     RiskCheckFailed(#[from] RiskError),
 }
 
+impl ChainlinkError {
+    pub fn is_retryable_session_error(&self) -> bool {
+        matches!(
+            self,
+            Self::RemoteAccountProviderError(
+                RemoteAccountProviderError::AccountResolutionsFailed(_)
+                    | RemoteAccountProviderError::ConnectionDisrupted
+                    | RemoteAccountProviderError::SlotsDidNotMatch(..)
+                    | RemoteAccountProviderError::MatchingSlotsNotSatisfyingMinContextSlot(..)
+            ) | Self::EnsureAccountsTimeout(_)
+                | Self::DelegatedAccountResolutionsFailed(_)
+                | Self::UnexpectedAccountCount(_)
+        )
+    }
+}
+
 impl From<ClonerError> for ChainlinkError {
     fn from(error: ClonerError) -> Self {
         Self::ClonerError(Box::new(error))
