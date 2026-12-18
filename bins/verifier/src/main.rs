@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use config::{ConfigError, VerifierParams};
 use engine::Engine;
+use mbv_core::logger;
 use nucleus::shutdown::{
     CancellationToken, Service, ShutdownManager, ShutdownReason, ShutdownTrigger,
 };
@@ -14,14 +15,9 @@ use tracing::{error, info};
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn init_logger() {
-    use mbv_core::logger::{LogStyle, LoggingConfig, init_with_config};
-    init_with_config(LoggingConfig { style: LogStyle::from_env() });
-}
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    init_logger();
+    logger::init();
     let reason = run().await.unwrap_or_else(|error| ShutdownReason::Error(error.into()));
     exit(reason)
 }

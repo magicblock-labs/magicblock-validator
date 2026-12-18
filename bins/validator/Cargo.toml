@@ -33,9 +33,5 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing = { workspace = true }
 wincode = { workspace = true }
 
-[features]
-default = []
-tokio-console = ["mbv-core/tokio-console"]
-
 [lints]
 workspace = true

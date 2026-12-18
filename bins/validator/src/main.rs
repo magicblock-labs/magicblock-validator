@@ -9,18 +9,13 @@ use anyhow::{Context, Result};
 use config::{ConfigError, LeaderParams};
 use engine::Engine;
 use leader::Leader;
-use mbv_core::version::Version;
+use mbv_core::{logger, version::Version};
 use nucleus::shutdown::ShutdownReason;
 use tokio::runtime::Builder;
 use tracing::{error, info, instrument};
 
-fn init_logger() {
-    use mbv_core::logger::{LogStyle, LoggingConfig, init_with_config};
-    init_with_config(LoggingConfig { style: LogStyle::from_env() });
-}
-
 fn main() -> ExitCode {
-    init_logger();
+    logger::init();
     let reason = try_main().unwrap_or_else(|error| ShutdownReason::Error(error.into()));
     exit(reason)
 }
