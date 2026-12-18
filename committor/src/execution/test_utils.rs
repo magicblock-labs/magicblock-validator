@@ -269,6 +269,43 @@ pub(super) fn mock_response(
     );
 }
 
+pub(super) const LANDED: &str =
+    r#"[{"slot":1100,"confirmations":1,"status":{"Ok":null},"confirmationStatus":"confirmed"}]"#;
+
+/// A lagging replica sees neither the original blockhash nor its signature.
+pub(super) fn mock_expiry(mocks: &mut MocksMap, final_status: &str, restart: bool) {
+    use RpcRequest::{GetEpochInfo, GetSignatureStatuses, IsBlockhashValid};
+
+    let miss = |slot| json::json!({"context":{"slot":slot},"value":[null]});
+    let validity = |slot, valid| json::json!({"context":{"slot":slot},"value":valid});
+    if restart {
+        // An unreadable reply and a lagging negative prove nothing.
+        mocks.insert(GetSignatureStatuses, miss(400));
+        mocks.insert(IsBlockhashValid, json::Value::Null);
+        // Only a negative reply newer than a positive observation proves expiry.
+        for (slot, valid) in [(400, false), (1000, true), (600, false), (1151, false)] {
+            mocks.insert(GetSignatureStatuses, miss(slot));
+            mocks.insert(IsBlockhashValid, validity(slot, valid));
+        }
+    } else {
+        // The signed hash is valid through height 999, even if an older
+        // replica could already prove expiry of its own hash at height 600.
+        for (height, slot) in [(600, 600), (999, 1150), (1000, 1151)] {
+            mocks.insert(GetSignatureStatuses, miss(slot));
+            mocks.insert(IsBlockhashValid, validity(slot, false));
+            mocks.insert(GetEpochInfo, json::json!({
+                "epoch":1, "slotIndex":0, "slotsInEpoch":1, "absoluteSlot":slot, "blockHeight":height
+            }));
+        }
+    }
+    mocks.insert(GetSignatureStatuses, miss(1150));
+    let value = final_status.parse::<json::Value>().unwrap();
+    mocks.insert(
+        GetSignatureStatuses,
+        json::json!({"context":{"slot":1200}, "value":value}),
+    );
+}
+
 pub(super) async fn executor(steps: Vec<Preparation>, error: Option<&str>) -> Executor {
     let mut mocks = MocksMap::default();
     if let Some(error) = error {

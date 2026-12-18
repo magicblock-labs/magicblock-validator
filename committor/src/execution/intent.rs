@@ -20,6 +20,7 @@ use crate::{
             utils::{requires_uniqueness_nonce, resolve_pending_signature},
         },
         utils::report_and_close_intent,
+        worker::Retry,
     },
     shared::{
         account_state::AccountSnapshot,
@@ -38,6 +39,7 @@ impl ExecutionContext {
         intent: &ScheduledIntentBundle,
         report: &mut IntentExecutionReport,
         started_at: Instant,
+        retry: &mut Retry,
     ) -> IntentExecutorResult<ExecutionOutput> {
         if let Some(pending) = PendingExecution::from_status(status) {
             report.progress = ExecutionProgress {
@@ -45,8 +47,13 @@ impl ExecutionContext {
                 transaction: TransactionProgress::Submitted(pending.transaction.signature),
             };
             // Resolve the old transaction before building replacement work: it may still land.
-            let succeeded =
-                resolve_pending_signature(&self.intent_client, &pending.transaction).await?;
+            let succeeded = resolve_pending_signature(
+                &self.intent_client,
+                &pending.transaction,
+                None,
+                Some(retry),
+            )
+            .await?;
             if succeeded {
                 report.progress.transaction =
                     TransactionProgress::Confirmed(pending.transaction.signature);
@@ -165,6 +172,7 @@ impl ExecutionContext {
         &self,
         intent: &ScheduledIntentBundle,
         status: &OutboxIntentBundleStatus,
+        retry: &mut Retry,
     ) -> (
         IntentExecutionResult,
         Vec<crate::execution::preparation::cleanup_resources::CleanupResources>,
@@ -172,7 +180,7 @@ impl ExecutionContext {
         let started_at = Instant::now();
         let meta = ScheduledBaseIntentMeta::new(intent);
         let mut report = IntentExecutionReport::default();
-        let result = self.execute_inner(status, intent, &mut report, started_at).await;
+        let result = self.execute_inner(status, intent, &mut report, started_at, retry).await;
         let result =
             report_and_close_intent(result, meta, &mut report, self.outbox_client.as_ref()).await;
 

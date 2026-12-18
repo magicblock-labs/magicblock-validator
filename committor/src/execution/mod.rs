@@ -139,6 +139,7 @@ pub(crate) trait IntentRunner: Send + Sync {
     async fn execute(
         self: Arc<Self>,
         intent: &program::outbox_intent_bundles::OutboxIntentBundle,
+        retry: &mut worker::Retry,
     ) -> IntentExecutionResult;
     async fn reconcile_intent(
         &self,
@@ -153,8 +154,9 @@ impl IntentRunner for ExecutionContext {
     async fn execute(
         self: Arc<Self>,
         intent: &program::outbox_intent_bundles::OutboxIntentBundle,
+        retry: &mut worker::Retry,
     ) -> IntentExecutionResult {
-        let (result, resources) = self.execute_intent(&intent.inner, intent.status()).await;
+        let (result, resources) = self.execute_intent(&intent.inner, intent.status(), retry).await;
         let close_buffers = result.is_ok();
         let output = result.inner.as_ref().ok().copied();
         let ctx = self.clone();
