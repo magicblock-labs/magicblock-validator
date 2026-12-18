@@ -1760,7 +1760,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3519,7 +3519,8 @@ dependencies = [
 [[package]]
 name = "magicblock-delegation-program-api"
 version = "4.1.0"
-source = "git+https://github.com/magicblock-labs/delegation-program.git?rev=9044115b3c484ba5c8222e7048b41e075675964d#9044115b3c484ba5c8222e7048b41e075675964d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe296352098739cdad55e74e48dd0f9ee4f160f15d16b0797f3435b3ccaa0858"
 dependencies = [
  "bincode",
  "borsh",
@@ -3543,7 +3544,7 @@ dependencies = [
  "solana-system-interface",
  "static_assertions",
  "strum",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4983,7 +4984,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5384,7 +5385,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8378,7 +8379,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9255,7 +9256,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

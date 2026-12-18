@@ -67,7 +67,7 @@ chainlink = { package = "magicblock-chainlink", path = "chainlink" }
 committor = { package = "magicblock-committor-service", path = "committor" }
 committor-interface = { package = "magicblock-committor-interface", path = "programs/committor-interface" }
 config = { package = "magicblock-config", path = "config" }
-delegation-program-api = { package = "magicblock-delegation-program-api", git = "https://github.com/magicblock-labs/delegation-program.git", rev = "9044115b3c484ba5c8222e7048b41e075675964d" }
+delegation-program-api = { package = "magicblock-delegation-program-api", version = "4.1.0" }
 magic-program-api = { package = "magicblock-magic-program-api", path = "programs/magic-interface" }
 mbv-core = { package = "magicblock-core", path = "core" }
 metrics = { package = "magicblock-metrics", path = "metrics" }
