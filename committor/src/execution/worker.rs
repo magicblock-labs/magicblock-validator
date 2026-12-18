@@ -40,7 +40,7 @@ const MAX_RESIDENT_INTENTS: usize = 5_000;
 
 /// A retry yields only the execution slot. The scheduler retains the accounts.
 #[derive(Default)]
-pub(super) struct Retry {
+pub(crate) struct Retry {
     intent_id: u64,
     last_warning: Option<tokio::time::Instant>,
     slots: Option<Arc<Semaphore>>,
@@ -300,7 +300,7 @@ impl IntentExecutor {
             if retry.stop.is_cancelled() {
                 return;
             }
-            let result = runner.clone().execute(&current).await;
+            let result = runner.clone().execute(&current, &mut retry).await;
             if !result.is_retriable(has_dedup_guard) {
                 break result;
             }
@@ -913,7 +913,11 @@ mod tests {
 
     #[async_trait]
     impl IntentRunner for MockRunner {
-        async fn execute(self: Arc<Self>, _intent: &OutboxIntentBundle) -> IntentExecutionResult {
+        async fn execute(
+            self: Arc<Self>,
+            _intent: &OutboxIntentBundle,
+            _: &mut Retry,
+        ) -> IntentExecutionResult {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             self.on_task_started();
 

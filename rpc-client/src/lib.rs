@@ -409,6 +409,11 @@ impl MagicblockRpcClient {
     }
 
     pub async fn get_latest_blockhash(&self) -> MagicBlockRpcClientResult<Hash> {
+        self.get_latest_blockhash_with_expiry().await.map(|(hash, _)| hash)
+    }
+
+    /// Returns the blockhash and the last block height at which it is valid.
+    pub async fn get_latest_blockhash_with_expiry(&self) -> MagicBlockRpcClientResult<(Hash, u64)> {
         let mut cached = self.cache.blockhash.lock().await;
         if let Some(blockhash) = Self::fresh_cached_blockhash(&cached) {
             return Ok(blockhash);
@@ -429,7 +434,7 @@ impl MagicblockRpcClient {
 
         self.record_observed_slot(context_slot).await;
 
-        Ok(blockhash)
+        Ok((blockhash, last_valid_block_height))
     }
 
     async fn fetch_latest_blockhash_with_context(
@@ -489,7 +494,7 @@ impl MagicblockRpcClient {
         cached.latest = None;
     }
 
-    fn fresh_cached_blockhash(cached: &BlockhashCache) -> Option<Hash> {
+    fn fresh_cached_blockhash(cached: &BlockhashCache) -> Option<(Hash, u64)> {
         cached
             .latest
             .as_ref()
@@ -500,7 +505,7 @@ impl MagicblockRpcClient {
                     last_valid_block_height = value.last_valid_block_height,
                     "Using cached latest blockhash"
                 );
-                value.blockhash
+                (value.blockhash, value.last_valid_block_height)
             })
     }
 
@@ -510,6 +515,12 @@ impl MagicblockRpcClient {
         cached
             .recent
             .retain(|_, value| value.fetched_at.elapsed() < DEFAULT_MAX_TIME_TO_PROCESSED);
+    }
+
+    /// Best effort. Never delay a signed transaction behind a blockhash refresh.
+    pub fn cached_last_valid_block_height(&self, blockhash: &Hash) -> Option<u64> {
+        let cached = self.cache.blockhash.try_lock().ok()?;
+        cached.recent.get(blockhash).map(|entry| entry.last_valid_block_height)
     }
 
     async fn cached_blockhash_metadata(&self, blockhash: &Hash) -> Option<CachedBlockhash> {
