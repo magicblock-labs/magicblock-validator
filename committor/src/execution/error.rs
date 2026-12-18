@@ -58,11 +58,6 @@ pub enum IntentExecutorError {
     FailedToFitError,
     #[error("Failed to compile transaction: {0}")]
     CompileError(#[from] CompileError),
-    /// This doesn't mean permanent failure
-    /// This means that some ancestor failed
-    /// to execute with multiple retries
-    #[error("Intent got poisoned")]
-    PoisonedIntentError,
     #[error("SignerError: {0}")]
     SignerError(#[from] SignerError),
     #[error("OutboxClientError: {0}")]
