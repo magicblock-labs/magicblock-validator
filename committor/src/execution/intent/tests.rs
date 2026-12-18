@@ -116,6 +116,8 @@ async fn intent_execution_preserves_recovery_and_completion() {
         (&combined, ProcessedThenConfirmed, None, &[], Actions),
         (&combined, Confirmed, None, &[], Actions),
         (&combined, Expired, None, &[(0, 0, 1)], Actions),
+        (&combined, Expired, IncompleteMetadata, &[], CommitOnly),
+        (&combined, Rejected, None, &[(0, 0, 1)], Actions),
         (&combined, Confirmed, None, &[], CommitAndUndelegate),
         (
             &combined,
@@ -138,6 +140,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
             split_tasks,
             CommitAndUndelegate,
         ),
+        (&committing, Expired, None, split_tasks, CommitAndUndelegate),
         (&following, Confirmed, None, &[], CommitAndUndelegate),
         (
             &following,
@@ -147,6 +150,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
             CommitAndUndelegate,
         ),
         (&combined, Unavailable, None, &[], CommitAndUndelegate),
+        (&following, Unavailable, None, &[], CommitAndUndelegate),
         (
             &accepted,
             Confirmed,
@@ -155,8 +159,15 @@ async fn intent_execution_preserves_recovery_and_completion() {
             CommitAndUndelegate,
         ),
         (
+            &committing,
+            Confirmed,
+            PreparationFailure,
+            follow_up_tasks,
+            CommitAndUndelegate,
+        ),
+        (
             &following,
-            Rejected,
+            Expired,
             PreparationFailure,
             follow_up_tasks,
             CommitAndUndelegate,
@@ -177,6 +188,12 @@ async fn intent_execution_preserves_recovery_and_completion() {
         if actions_only {
             intent.intent_bundle = Default::default();
             intent.intent_bundle.standalone_actions.push(base_action());
+        }
+        if resolution == Unavailable {
+            // The saved transaction eventually confirms. Its callback may already have run.
+            let group = intent.intent_bundle.commit_and_undelegate.as_mut().unwrap();
+            group.undelegate_action =
+                mbv_core::intent::UndelegateType::WithBaseActions(vec![base_action()]);
         }
         let info = Arc::new(MockInfoProvider {
             default_commit_id: 1,
@@ -207,17 +224,25 @@ async fn intent_execution_preserves_recovery_and_completion() {
                     r#"[{"slot":1,"confirmations":null,"err":"AccountNotFound","status":{"Err":"AccountNotFound"},"confirmationStatus":"finalized"}]"#,
                 ),
                 Unavailable => {
-                    for _ in 0..5 {
+                    for _ in 0..12 {
                         mock_response(&mut mocks, RpcRequest::GetSignatureStatuses, "[]");
                     }
                 }
             }
         }
         if failure == InvalidSendReply {
-            mocks.insert(RpcRequest::SendTransaction, json::json!({}));
+            let reply =
+                if actions_only { json::json!({}) } else { json::json!("invalid signature") };
+            mocks.insert(RpcRequest::SendTransaction, reply);
         }
         if failure == IncompleteMetadata {
             mock_response(&mut mocks, RpcRequest::GetMultipleAccounts, "[null]");
+            // The retry and fresh-slot recheck each need two PDAs per account.
+            let missing = if kind == CommitOnly { "[null,null]" } else { "[null,null,null,null]" };
+            mocks.insert(RpcRequest::GetSlot, json::json!(1));
+            for _ in 0..2 {
+                mock_response(&mut mocks, RpcRequest::GetMultipleAccounts, missing);
+            }
         }
         if failure == CommitRejected {
             let error = format!(
@@ -255,7 +280,10 @@ async fn intent_execution_preserves_recovery_and_completion() {
                     .map(|key| (key, 1))
                     .collect()
             },
-            fail_reporting: failure == Reporting,
+            // CommitOnly returns just the commit signature, as when recovery drops all actions.
+            fail_reporting: failure == Reporting
+                || kind == CommitOnly
+                || (failure == PreparationFailure && status == &committing),
             ..Default::default()
         });
         if let OutboxIntentBundleStatus::Executing(stage) = status {
@@ -274,19 +302,26 @@ async fn intent_execution_preserves_recovery_and_completion() {
             transaction_preparator: Arc::new(base.transaction_preparator),
             outbox_client: outbox.clone(),
             actions_callback_executor: Arc::new(base.actions_callback_executor),
-            actions_timeout: Duration::from_secs(60),
+            actions_timeout: if resolution == Unavailable {
+                Duration::from_millis(5)
+            } else {
+                Duration::from_secs(60)
+            },
             maintenance: tokio_util::task::TaskTracker::new(),
             cancel: tokio_util::sync::CancellationToken::new(),
         };
         let mut retry = Retry::default();
         let execution = ctx.execute_intent(&intent, status, &mut retry);
         tokio::pin!(execution);
-        if resolution == ProcessedThenConfirmed {
-            assert!(futures_util::poll!(&mut execution).is_pending());
+        if resolution == ProcessedThenConfirmed
+            || matches!(failure, InvalidSendReply | IncompleteMetadata)
+        {
+            assert!(tokio::time::timeout(Duration::from_millis(1), &mut execution).await.is_err());
             assert!(outbox.reports.lock().unwrap().is_empty());
+            assert!(callbacks.0.lock().unwrap().is_empty());
         }
         let (result, cleanup) = execution.await;
-        let succeeds = failure == None && resolution != Unavailable;
+        let succeeds = matches!(failure, None | InvalidSendReply);
         assert_eq!(
             result.is_ok(),
             succeeds,
@@ -294,15 +329,12 @@ async fn intent_execution_preserves_recovery_and_completion() {
             result.inner
         );
         match failure {
-            InvalidSendReply => {
-                assert!(matches!(
-                    result.progress.transaction,
-                    TransactionProgress::Submitted(_)
-                ));
-            }
             IncompleteMetadata => {
-                assert_eq!(result.progress.confirmed_commit, Some(pending.signature));
-                assert!(result.inner.as_ref().unwrap_err().is_transient());
+                assert_eq!(
+                    result.progress.confirmed_commit,
+                    (resolution == Confirmed).then_some(pending.signature)
+                );
+                assert!(!result.inner.as_ref().unwrap_err().is_transient());
             }
             PreparationFailure => assert!(matches!(
                 result.inner,
@@ -320,9 +352,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
                 result.inner,
                 Err(IntentExecutorError::OutboxClientError(_))
             )),
-            None if resolution == Unavailable => assert!(matches!(result.inner,
-                Err(IntentExecutorError::PendingSignatureResolutionError(sig)) if sig == pending.signature)),
-            None => match result.inner.as_ref().unwrap().confirmed_commit {
+            None | InvalidSendReply => match result.inner.as_ref().unwrap().confirmed_commit {
                 Option::None => {
                     assert!(status == &accepted || status == &combined);
                     if status == &combined && expected_tasks.is_empty() {
@@ -369,9 +399,11 @@ async fn intent_execution_preserves_recovery_and_completion() {
                 vec![Some(42)]
             );
         }
-        let reported = executed_action && failure != InvalidSendReply;
-        assert_eq!(callbacks.0.lock().unwrap().len(), usize::from(reported));
-        assert_eq!(result.callbacks_reported, reported);
+        assert_eq!(
+            callbacks.0.lock().unwrap().len(),
+            usize::from(executed_action)
+        );
+        assert_eq!(result.callbacks_reported, executed_action);
         let mut expected_signatures = vec![];
         if let Some(stage) = outbox.stages.lock().unwrap().last() {
             if let ExecutionStage::TwoStage(TwoStageProgress::Finalizing { commit, .. }) = stage {
@@ -386,9 +418,14 @@ async fn intent_execution_preserves_recovery_and_completion() {
         );
         {
             let reports = outbox.reports.lock().unwrap();
-            assert_eq!(reports.len(), usize::from(succeeds || failure == Reporting));
+            let failed_follow_up = (failure == PreparationFailure && status != &accepted)
+                || (failure == IncompleteMetadata && resolution == Confirmed);
+            assert_eq!(
+                reports.len(),
+                usize::from(succeeds || failure == Reporting || failed_follow_up)
+            );
             if let Some(sent) = reports.first() {
-                assert!(sent.error_message.is_none());
+                assert_eq!(sent.error_message.is_some(), failed_follow_up);
                 assert_eq!(sent.chain_signatures, expected_signatures);
             }
         }
