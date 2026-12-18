@@ -101,88 +101,62 @@ impl<'a> TransactionExecutor<'a> {
             self.in_flight = self.recover_pending_from_outbox().await.map(InFlight::Saved);
         }
         loop {
-            let result = match self.execute_with_timeout(time_left(), retry).await {
-                Err(IntentExecutorError::Stopped) => return Err(IntentExecutorError::Stopped),
-                Ok(Err(err))
-                    if self.is_combined()
-                        && !self.committed_pubkeys.is_empty()
-                        && self.has_tasks_after_commit()
-                        && err.is_recoverable_by_splitting() =>
-                {
-                    self.record_repair(Repair::Split, &err, None);
-                    let (current, follow_up) = split_for_follow_up(
-                        &self.ctx.signer().pubkey(),
-                        mem::take(&mut self.current),
-                    );
-                    self.current = current;
-                    self.follow_up = Some(follow_up);
-                    self.report.add_patched_error(err);
-                    continue;
-                }
-                result => result,
+            let has_callbacks = self.current.has_actions_callbacks()
+                || self.follow_up.as_ref().is_some_and(TransactionStrategy::has_actions_callbacks);
+            let outcome = if !has_callbacks {
+                self.execute_current(retry).await
+            } else if let Some(left) = time_left()
+                && let Ok(result) = timeout(left, self.execute_current(retry)).await
+            {
+                result
+            } else {
+                // Only callbacks expire. Resume the same stage, including any pending signature.
+                info!("Intent callbacks timed out; continuing execution");
+                self.execute_callbacks(None, Err(ActionError::TimeoutError));
+                // The timeout can interrupt a backoff while the slot is released.
+                retry.acquire().await?;
+                continue;
             };
 
-            let unsettled =
-                self.report.progress.needs_recovery_on_error(!self.committed_pubkeys.is_empty());
-            // After a stage write fails, restart can still send the action until the receipt lands.
-            let failed_follow_up = self.report.progress.confirmed_commit.is_some()
-                && !matches!(result, Err(IntentExecutorError::OutboxClientError(_)))
-                && result.as_ref().is_err_and(|err| is_terminal_execution_error(err, true));
-            let report_callbacks = (self.is_combined() || result.is_ok() || failed_follow_up)
-                && (!unsettled || matches!(&result, Ok(Ok(_))));
-            let result =
-                result.and_then(|result| result.map_err(IntentExecutorError::FailedExecution));
-            if report_callbacks {
-                self.execute_callbacks(
-                    result.as_ref().ok().copied(),
-                    result.as_ref().map(|_| ()).map_err(ActionError::from),
-                );
-            }
-
-            match result {
-                Ok(signature) => {
-                    if let Some(follow_up) = self.follow_up.take() {
-                        self.current = follow_up;
-                        self.report.progress = ExecutionProgress {
-                            confirmed_commit: Some(signature),
-                            ..Default::default()
-                        };
-                        self.in_flight = None;
-                    } else {
-                        let output = ExecutionOutput {
-                            confirmed_commit: self.report.progress.confirmed_commit,
-                            signature,
-                        };
-                        self.report.progress = output.progress();
-                        return Ok(output);
+            let signature = match outcome {
+                Ok(signature) => signature,
+                Err(IntentExecutorError::Stopped) => return Err(IntentExecutorError::Stopped),
+                Err(err) => {
+                    let unsettled = self
+                        .report
+                        .progress
+                        .needs_recovery_on_error(!self.committed_pubkeys.is_empty());
+                    // A failed stage write leaves the action replayable until the receipt lands.
+                    let failed_follow_up = self.report.progress.confirmed_commit.is_some()
+                        && !matches!(err, IntentExecutorError::OutboxClientError(_))
+                        && is_terminal_execution_error(&err, true);
+                    if !unsettled
+                        && (self.is_combined()
+                            || failed_follow_up
+                            || matches!(err, IntentExecutorError::FailedExecution(_)))
+                    {
+                        self.execute_callbacks(None, Err(ActionError::from(&err)));
                     }
+                    return Err(err);
                 }
-                Err(err) => return Err(err),
-            }
-        }
-    }
+            };
+            self.execute_callbacks(Some(signature), Ok(()));
 
-    async fn execute_with_timeout(
-        &mut self,
-        time_left: Option<Duration>,
-        retry: &mut Retry,
-    ) -> IntentExecutorResult<Result<Signature, TransactionExecutionError>> {
-        if self.current.has_actions_callbacks()
-            || self.follow_up.as_ref().is_some_and(TransactionStrategy::has_actions_callbacks)
-        {
-            if let Some(time_left) = time_left
-                && let Ok(result) = timeout(time_left, self.execute_current(retry)).await
-            {
-                return result;
-            }
-            // Only callbacks expire. Keep actions and resolve any pending transaction
-            // before preparing another one, since the cancelled send may still land.
-            info!("Intent callbacks timed out; continuing execution");
-            self.execute_callbacks(None, Err(ActionError::TimeoutError));
-            // The timeout can interrupt a backoff while the slot is released.
-            retry.acquire().await?;
+            let Some(follow_up) = self.follow_up.take() else {
+                let output = ExecutionOutput {
+                    confirmed_commit: self.report.progress.confirmed_commit,
+                    signature,
+                };
+                self.report.progress = output.progress();
+                return Ok(output);
+            };
+            self.current = follow_up;
+            self.report.progress = ExecutionProgress {
+                confirmed_commit: Some(signature),
+                ..Default::default()
+            };
+            self.in_flight = None;
         }
-        self.execute_current(retry).await
     }
 
     #[tracing::instrument(skip_all, fields(stage =
@@ -190,10 +164,7 @@ impl<'a> TransactionExecutor<'a> {
         else if self.report.progress.confirmed_commit.is_some() { "follow_up" }
         else { "combined" }
     ))]
-    async fn execute_current(
-        &mut self,
-        retry: &mut Retry,
-    ) -> IntentExecutorResult<Result<Signature, TransactionExecutionError>> {
+    async fn execute_current(&mut self, retry: &mut Retry) -> IntentExecutorResult<Signature> {
         let ctx = self.ctx;
         let confirmed_commit = self.report.progress.confirmed_commit;
         // A callback timeout can interrupt confirmation of a legacy repair.
@@ -214,7 +185,7 @@ impl<'a> TransactionExecutor<'a> {
             let execution_err = match self.submit(retry).await {
                 Ok(signature) => {
                     self.report.progress.transaction = TransactionProgress::Confirmed(signature);
-                    return Ok(Ok(signature));
+                    return Ok(signature);
                 }
                 Err(IntentExecutorError::FailedExecution(err)) => err,
                 Err(err) => return Err(err),
@@ -229,9 +200,21 @@ impl<'a> TransactionExecutor<'a> {
                     self.report.previous_blockhash = Some(pending.blockhash);
                 }
             }
-            let flow = self.recover(&execution_err, retry).await?;
-            if flow.is_break() {
-                return Ok(Err(execution_err));
+            if self.recover(&execution_err, retry).await?.is_break() {
+                if self.is_combined()
+                    && !self.committed_pubkeys.is_empty()
+                    && self.has_tasks_after_commit()
+                    && execution_err.is_recoverable_by_splitting()
+                {
+                    self.record_repair(Repair::Split, &execution_err, None);
+                    let (current, follow_up) =
+                        split_for_follow_up(&ctx.signer().pubkey(), mem::take(&mut self.current));
+                    self.current = current;
+                    self.follow_up = Some(follow_up);
+                    self.report.add_patched_error(execution_err);
+                    continue;
+                }
+                return Err(execution_err.into());
             }
             if let Some(commit_signature) = confirmed_commit
                 && self.current.tasks.is_empty()
@@ -241,9 +224,9 @@ impl<'a> TransactionExecutor<'a> {
                 // Keep undelegation failures visible even when patching removes all tasks.
                 if matches!(execution_err, TransactionExecutionError::ActionsError(..)) {
                     self.report.add_patched_error(execution_err);
-                    return Ok(Ok(commit_signature));
+                    return Ok(commit_signature);
                 }
-                return Ok(Err(execution_err));
+                return Err(execution_err.into());
             }
 
             self.report.add_patched_error(execution_err);
