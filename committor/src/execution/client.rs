@@ -1,5 +1,5 @@
+use ::metrics::metrics::{self, settlement::Backoff};
 use delegation_program_api::pda::commit_record_pda_from_delegated_account;
-use metrics::metrics;
 use program::outbox::PendingTransaction;
 use rpc_client::{
     MagicBlockRpcClientError, MagicBlockRpcClientResult, MagicBlockSendTransactionConfig,
@@ -215,6 +215,7 @@ impl IntentExecutionClient {
                 Ok((hash, height)) if &hash != message.recent_blockhash() => break (hash, height),
                 Ok((hash, _)) => {
                     retry.warn(
+                        Backoff::Blockhash,
                         |intent_id| warn!(intent_id, %hash, "Waiting for a new Base blockhash"),
                     );
                     self.invalidate_cached_blockhash().await;
@@ -223,10 +224,11 @@ impl IntentExecutionClient {
                     return Err(TransactionPreparatorError::GetLatestBlockhash(err).into());
                 }
                 Err(err) => retry.warn(
+                    Backoff::Blockhash,
                     |intent_id| warn!(intent_id, error = ?err, "Retrying Base blockhash fetch"),
                 ),
             }
-            retry.wait().await?;
+            retry.wait(Backoff::Blockhash).await?;
         };
         message.set_recent_blockhash(blockhash);
         let tx = VersionedTransaction::try_new(message, &[authority])
