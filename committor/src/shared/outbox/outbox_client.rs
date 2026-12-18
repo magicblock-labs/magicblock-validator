@@ -232,3 +232,23 @@ pub enum InternalOutboxClientError {
     #[error("TransactionStatusMissing: {0}")]
     TransactionStatusMissing(Signature),
 }
+
+impl InternalOutboxClientError {
+    pub(crate) fn can_retry_stage_write(&self) -> bool {
+        matches!(
+            self,
+            Self::TransactionStatusMissing(_)
+                | Self::EngineError(
+                    EngineError::ServiceUnavailable(_)
+                        | EngineError::Task(_)
+                        | EngineError::AccountChanged
+                )
+                | Self::TransactionError(
+                    TransactionError::AccountInUse
+                        | TransactionError::BlockhashNotFound
+                        | TransactionError::WouldExceedMaxBlockCostLimit
+                        | TransactionError::WouldExceedMaxAccountCostLimit
+                )
+        )
+    }
+}

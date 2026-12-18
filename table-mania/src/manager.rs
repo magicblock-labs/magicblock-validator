@@ -69,6 +69,8 @@ impl Default for GarbageCollectorConfig {
 #[derive(Clone)]
 pub struct TableMania {
     pub active_tables: Arc<RwLock<Vec<LookupTableRc>>>,
+    // Releases enqueue tables without waiting for the collector's Base RPCs.
+    newly_released: Arc<parking_lot::Mutex<Vec<LookupTableRc>>>,
     released_tables: Arc<Mutex<Vec<LookupTableRc>>>,
     authority_pubkey: Pubkey,
     pub rpc_client: MagicblockRpcClient,
@@ -103,7 +105,8 @@ impl TableMania {
     pub fn new(rpc_client: MagicblockRpcClient, authority_pubkey: Pubkey) -> Self {
         Self {
             active_tables: Arc::<RwLock<Vec<LookupTableRc>>>::default(),
-            released_tables: Arc::<Mutex<Vec<LookupTableRc>>>::default(),
+            newly_released: Default::default(),
+            released_tables: Default::default(),
             authority_pubkey,
             rpc_client,
             compute_budgets: TableManiaComputeBudgets::default(),
@@ -115,6 +118,7 @@ impl TableMania {
         Self::garbage_collector_loop(
             &self.rpc_client,
             authority,
+            &self.newly_released,
             &self.released_tables,
             config,
             &self.compute_budgets.deactivate,
@@ -130,7 +134,7 @@ impl TableMania {
 
     /// Returns the number of released tables
     pub async fn released_tables_count(&self) -> usize {
-        self.released_tables.lock().await.len()
+        self.released_tables.lock().await.len() + self.newly_released.lock().len()
     }
 
     /// Returns the addresses of all tables currently active
@@ -150,6 +154,7 @@ impl TableMania {
             .lock()
             .await
             .iter()
+            .chain(self.newly_released.lock().iter())
             .map(|table| *table.table_address())
             .collect()
     }
@@ -552,34 +557,16 @@ impl TableMania {
     // Release
     // -----------------
     pub async fn release_pubkeys(&self, pubkeys: &HashSet<Pubkey>) {
+        // No await between decrementing reservations and handing tables to GC.
+        let mut active = self.active_tables.write().await;
         for pubkey in pubkeys {
-            self.release_pubkey(pubkey).await;
-        }
-        // While we hold the write lock on the active tables no one can make
-        // a reservation on any of them until we mark them for deactivation.
-        let mut active_tables = self.active_tables.write().await;
-        let mut still_active = Vec::new();
-        for table in active_tables.drain(..) {
-            if table.has_reservations() {
-                still_active.push(table);
-            } else {
-                self.released_tables.lock().await.push(table);
+            if !active.iter().any(|table| table.release_pubkey(pubkey)) {
+                trace!(%pubkey, "No table found for release");
             }
         }
-        for table in still_active.into_iter() {
-            active_tables.push(table);
-        }
-    }
-
-    #[instrument(skip(self), fields(pubkey = %pubkey))]
-    async fn release_pubkey(&self, pubkey: &Pubkey) {
-        for table in self.active_tables.read().await.iter() {
-            if table.release_pubkey(pubkey) {
-                trace!("Released reservation from table");
-                return;
-            }
-        }
-        trace!("No table found for release");
+        self.newly_released
+            .lock()
+            .extend(active.extract_if(.., |table| !table.has_reservations()));
     }
 
     // -----------------
@@ -798,6 +785,7 @@ impl TableMania {
     async fn garbage_collector_loop(
         rpc_client: &MagicblockRpcClient,
         authority: &Keypair,
+        newly_released: &parking_lot::Mutex<Vec<LookupTableRc>>,
         released_tables: &Mutex<Vec<LookupTableRc>>,
         config: GarbageCollectorConfig,
         deactivate_compute_budget: &TableManiaComputeBudget,
@@ -811,6 +799,7 @@ impl TableMania {
             if now.duration_since(last_deactivate).as_millis().try_into().unwrap_or(u64::MAX)
                 >= config.deactivate_interval_ms
             {
+                released_tables.lock().await.append(&mut newly_released.lock());
                 Self::deactivate_tables(
                     rpc_client,
                     authority,

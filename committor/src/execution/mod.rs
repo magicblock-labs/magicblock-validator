@@ -105,6 +105,7 @@ impl IntentExecutionResult {
 #[derive(Default)]
 pub(crate) struct IntentExecutionReport {
     pub progress: ExecutionProgress,
+    previous_blockhash: Option<solana_hash::Hash>,
     /// Resource ownership from each preparation attempt, including failed attempts.
     cleanup: Vec<CleanupResources>,
     /// Errors we patched trying to recover intent
