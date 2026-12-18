@@ -2,7 +2,6 @@ use ::metrics::metrics::{self, ChainlinkCompanionFetchKind};
 use delegation_program_api::{
     args::PostDelegationActions,
     decrypt::Decrypt,
-    encryption::{ed25519_pubkey_to_x25519, ed25519_secret_to_x25519},
     pda::{
         delegation_record_pda_from_delegated_account,
         undelegation_request_pda_from_delegated_account,
@@ -100,18 +99,14 @@ fn parse_post_delegation_actions(
         )
     })?;
 
-    // DLP's convenience method takes a different SDK Keypair type.
-    let decrypt = || {
-        let secret = ed25519_secret_to_x25519(&validator_keypair.to_bytes())?;
-        let pubkey = ed25519_pubkey_to_x25519(validator_keypair.pubkey().as_array())?;
-        actions.decrypt(&pubkey, &secret)
-    };
-    decrypt().map_err(|err| {
-        ChainlinkError::InvalidDelegationActions(
-            delegation_record_pubkey,
-            format!("Failed to parse/decrypt PostDelegationActions: {err}"),
-        )
-    })
+    actions
+        .decrypt_with_keypair_bytes(&validator_keypair.to_bytes())
+        .map_err(|err| {
+            ChainlinkError::InvalidDelegationActions(
+                delegation_record_pubkey,
+                format!("Failed to parse/decrypt PostDelegationActions: {err}"),
+            )
+        })
 }
 
 /// Restores the owner and resolves the account mode from its delegation record.
