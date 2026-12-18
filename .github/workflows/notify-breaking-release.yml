@@ -1,0 +1,12 @@
+name: Notify Breaking Release on Telegram
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  notify:
+    uses: magicblock-labs/.github/.github/workflows/notify-breaking-release.yml@main
+    with:
+      product_name: MagicBlock Validator
+    secrets: inherit
