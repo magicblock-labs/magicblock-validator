@@ -18,6 +18,7 @@ on:
       - 'config.*.example.toml'
       - 'programs/**/*.so'
       - '.github/actions/**'
+      - .github/scripts/ci-plan.sh
       - .github/scripts/ci-run.sh
       - .github/scripts/release-artifacts.sh
       - .github/scripts/release-line.sh
@@ -44,18 +45,54 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
-  format:
-    name: Formatting
+  source:
+    name: Resolve CI target
     if: github.event_name != 'release'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     outputs:
-      release-tag: ${{ steps.release.outputs.tag }}
+      release-tag: ${{ steps.plan.outputs.release-tag }}
+      reuse-pr-ci: ${{ steps.plan.outputs.reuse-pr-ci }}
     steps:
-      - name: Checkout this magicblock-validator
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           path: magicblock-validator
           fetch-depth: 2
+          persist-credentials: false
+
+      - name: Plan validation
+        id: plan
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: bash .github/scripts/ci-plan.sh
+
+      # A push can only reuse this marker after the entire PR CI run succeeds.
+      - name: Record the PR checkout tree
+        if: steps.plan.outputs.artifact != ''
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ${{ steps.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/ci-tree.txt
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+  format:
+    name: Formatting
+    needs: source
+    if: &run-ci needs.source.outputs.reuse-pr-ci != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout
+        name: Checkout this magicblock-validator
+        uses: actions/checkout@v5
+        with:
+          path: magicblock-validator
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -66,30 +103,13 @@ jobs:
       - name: Check package versions
         run: .github/version-align.sh --check
 
-      - name: Detect a release version bump
-        id: release
-        if: github.event_name == 'push'
-        run: |
-          tag="v$(.github/scripts/workspace-version.sh)"
-          previous="$(.github/scripts/workspace-version.sh HEAD^)"
-          if [[ "$tag" == "v$previous" ]]; then
-            exit 0
-          fi
-          source .github/scripts/release-line.sh
-          release_branch_matches "$GITHUB_REF_NAME" "$tag"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
   lint:
     name: Lint
-    if: github.event_name != 'release'
+    needs: source
+    if: *run-ci
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - &checkout
-        name: Checkout this magicblock-validator
-        uses: actions/checkout@v5
-        with:
-          path: magicblock-validator
-          persist-credentials: false
+      - *checkout
 
       - &rust-check-env
         uses: ./magicblock-validator/.github/actions/setup-build-env
@@ -112,7 +132,8 @@ jobs:
 
   unit-tests:
     name: Unit tests
-    if: github.event_name != 'release'
+    needs: source
+    if: *run-ci
     runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - *checkout
@@ -132,7 +153,8 @@ jobs:
 
   redsuite-inputs:
     name: Build RedSuite inputs
-    if: github.event_name != 'release'
+    needs: source
+    if: *run-ci
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     outputs:
@@ -163,7 +185,6 @@ jobs:
   correctness:
     name: RedSuite correctness
     needs: redsuite-inputs
-    if: ${{ !cancelled() && github.event_name != 'release' }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
@@ -178,7 +199,6 @@ jobs:
   security:
     name: RedSuite security
     needs: redsuite-inputs
-    if: ${{ !cancelled() && github.event_name != 'release' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
@@ -192,13 +212,13 @@ jobs:
 
   stage-release:
     name: Stage release
-    needs: [format, lint, unit-tests, correctness, security]
-    if: needs.format.outputs.release-tag != ''
+    needs: [source, format, lint, unit-tests, correctness, security]
+    if: needs.source.outputs.release-tag != ''
     uses: ./.github/workflows/release-tag.yml
     permissions:
       contents: write
     with:
-      tag: ${{ needs.format.outputs.release-tag }}
+      tag: ${{ needs.source.outputs.release-tag }}
     secrets: inherit
 
   benchmarks:
