@@ -119,7 +119,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
                 ),
             };
             if has_pending_transaction {
-                runner.pending_transaction = Some(pending);
+                runner.in_flight = Some(InFlight::Saved(pending));
             }
             let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
             let result = runner
