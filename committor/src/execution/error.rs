@@ -62,12 +62,8 @@ pub enum IntentExecutorError {
     SignerError(#[from] SignerError),
     #[error("OutboxClientError: {0}")]
     OutboxClientError(#[from] InternalOutboxClientError),
-    #[error("Failed to get pending signature status: {0}")]
-    GetPendingSignatureStatusError(#[source] MagicBlockRpcClientError),
-    #[error("Failed to resolve pending signature: {0}")]
-    PendingSignatureResolutionError(Signature),
-    #[error("Transaction attempt limit reached after {0} attempts")]
-    TransactionAttemptLimitReached(u8),
+    #[error("Stopped during shutdown")]
+    Stopped,
     #[error("TaskBuilderError: {0}")]
     TaskBuilderError(#[from] TaskBuilderError),
     #[error("Transaction execution failed: {0}")]
@@ -81,7 +77,6 @@ impl IntentExecutorError {
     /// whether a fresh attempt is safe.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::GetPendingSignatureStatusError(err) => err.is_transient(),
             Self::TaskBuilderError(err) => err.is_transient(),
             Self::FailedExecution(err) => err.is_transient(),
             Self::FailedPreparation(err) => err.is_transient(),
@@ -96,7 +91,6 @@ impl IntentExecutorError {
             Self::FailedExecution(err) => err.signature(),
             Self::FailedPreparation(err) => err.signature(),
             Self::TaskBuilderError(err) => err.signature(),
-            Self::PendingSignatureResolutionError(signature) => Some(*signature),
             _ => None,
         }
     }

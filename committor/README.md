@@ -72,10 +72,12 @@ Local queue acceptance does not mean settlement has completed. Base-chain
 actions and local callbacks are separate executions; callback signatures alone
 do not confirm their success.
 
-Retry safety depends on whether a transaction could already have taken effect.
-Commit-bearing work uses on-chain deduplication, while action-only retries are
-restricted to failures before sending. Outbox progress supports recovery, but
-does not make the outbox, base chain, and callbacks one atomic operation.
+Temporary Base failures back off from 25 ms to 2 s without an attempt limit.
+The committor releases its execution slot during backoff and keeps the intent's
+place in account order. After a lost reply or restart, it checks the signature
+saved in the outbox. Rebroadcasts reuse the signed bytes. If Base confirms a
+saved transaction failed, recovery rebuilds the remaining work and skips any
+previously confirmed commit.
 
 When the last valid block height is known, the committor waits for finalized
 Base height to exceed it. After restart the outbox provides only the signature

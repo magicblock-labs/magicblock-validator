@@ -7,11 +7,12 @@ use tracing::{error, warn};
 
 use crate::{
     execution::{
-        error::{IntentExecutorError, IntentExecutorResult},
+        error::IntentExecutorResult,
         transaction::{
             error::TransactionExecutionError,
             utils::{handle_actions_result, handle_undelegation_error},
         },
+        worker::Retry,
     },
     shared::tasks::Task,
 };
@@ -22,6 +23,7 @@ impl super::runner::TransactionExecutor<'_> {
     pub(in crate::execution) async fn recover(
         &mut self,
         err: &TransactionExecutionError,
+        retry: &mut Retry,
     ) -> IntentExecutorResult<ControlFlow<()>> {
         let can_repair_commits = self.report.progress.confirmed_commit.is_none()
             && !self.committed_pubkeys.is_empty()
@@ -52,14 +54,22 @@ impl super::runner::TransactionExecutor<'_> {
                     error!(?task_index, error = ?err, "RPC returned unexpected commit task index");
                     return Ok(ControlFlow::Break(()));
                 };
-                self.record_repair(Repair::LegacyFinalize, err, None);
                 // Keep the pre-upgrade DLP bridge until #1801's rollout is complete.
+                let account = task.committed_account.pubkey;
+                if self.finalized.contains(&account) {
+                    return Ok(ControlFlow::Break(()));
+                }
+                self.record_repair(Repair::LegacyFinalize, err, None);
                 self.ctx
                     .intent_client
-                    .finalize_legacy_commit(self.ctx.signer(), task.committed_account.pubkey)
-                    .await
-                    .map_err(IntentExecutorError::FailedPreparation)?
-                    .map_err(IntentExecutorError::FailedExecution)?;
+                    .finalize_legacy_commit(
+                        self.ctx.signer(),
+                        account,
+                        retry,
+                        &mut self.pending_finalization,
+                    )
+                    .await?;
+                self.finalized.insert(account);
             }
             TransactionExecutionError::UndelegationError(_, _) => {
                 let Some(first_undelegation) =
@@ -84,9 +94,6 @@ impl super::runner::TransactionExecutor<'_> {
                     );
                 }
             }
-            // The outcome is unknown. The runner resolves the kept signature, and resends
-            // the same reserved ID only once that transaction can no longer land.
-            _ if can_repair_commits && !err.is_rejected() && err.signature().is_some() => {}
             _ => return Ok(ControlFlow::Break(())),
         };
         Ok(ControlFlow::Continue(()))
