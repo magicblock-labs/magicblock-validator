@@ -1,7 +1,10 @@
 use std::{collections::HashMap, sync::Arc};
 
 use delegation_program_api::state::{DelegationMetadata, UndelegationRequester};
-use mbv_core::intent::{CommitAndUndelegate, CommitType, UndelegateType, types::CommittedAccount};
+use mbv_core::intent::{
+    BaseAction, CommitAndUndelegate, CommitType, MagicIntentBundle, UndelegateType,
+    types::CommittedAccount,
+};
 use program::magic_scheduled_base_intent::ScheduledIntentBundle;
 use solana_account::Account;
 use solana_pubkey::Pubkey;
@@ -15,7 +18,34 @@ use crate::shared::{
     },
 };
 
-/// Task builder
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Commit,
+    FollowUp,
+}
+
+fn commit_actions(commit: &CommitType) -> &[BaseAction] {
+    match commit {
+        CommitType::Standalone(_) => &[],
+        CommitType::WithBaseActions { base_actions, .. } => base_actions,
+    }
+}
+
+/// The planner may combine both stages. For a split, keep CommitFinalize
+/// actions with the commit if ordinary actions or undelegation already
+/// occupy the follow-up. Otherwise those trailing actions form the follow-up.
+/// Recovery derives this boundary from the same scheduled intent.
+fn commit_finalize_action_stage(intent: &MagicIntentBundle) -> Stage {
+    if !intent.has_committed_accounts()
+        || intent.has_undelegate_intent()
+        || intent.commit.as_ref().is_some_and(|commit| !commit_actions(commit).is_empty())
+    {
+        Stage::Commit
+    } else {
+        Stage::FollowUp
+    }
+}
+
 pub(crate) struct TaskBuilder;
 
 impl TaskBuilder {
@@ -84,32 +114,30 @@ impl TaskBuilder {
         let mut base_accounts =
             Self::fetch_commit_inputs(intent_bundle, task_info_provider).await?;
 
-        // Create tasks per intent type
-        if let Some(ref value) = intent_bundle.intent_bundle.commit {
+        let bundle = &intent_bundle.intent_bundle;
+        if let Some(value) = &bundle.commit {
             tasks.extend(build_commit_tasks(value, false, &mut base_accounts));
         }
-        if let Some(ref value) = intent_bundle.intent_bundle.commit_finalize {
+        if let Some(value) = &bundle.commit_finalize {
             tasks.extend(build_commit_tasks(value, false, &mut base_accounts));
-            if let CommitType::WithBaseActions { base_actions, .. } = value {
-                tasks.extend(create_action_tasks(base_actions));
+            if commit_finalize_action_stage(bundle) == Stage::Commit {
+                tasks.extend(create_action_tasks(commit_actions(value)));
             }
         }
-        if let Some(ref value) = intent_bundle.intent_bundle.commit_and_undelegate {
+        if let Some(value) = &bundle.commit_and_undelegate {
             tasks.extend(build_commit_tasks(
                 &value.commit_action,
                 true,
                 &mut base_accounts,
             ));
         }
-        if let Some(ref value) = intent_bundle.intent_bundle.commit_finalize_and_undelegate {
+        if let Some(value) = &bundle.commit_finalize_and_undelegate {
             tasks.extend(build_commit_tasks(
                 &value.commit_action,
                 true,
                 &mut base_accounts,
             ));
-            if let CommitType::WithBaseActions { base_actions, .. } = &value.commit_action {
-                tasks.extend(create_action_tasks(base_actions));
-            }
+            tasks.extend(create_action_tasks(commit_actions(&value.commit_action)));
         }
 
         Ok(tasks)
@@ -133,18 +161,6 @@ impl TaskBuilder {
                 include_undelegation_request,
             }
             .into()
-        }
-
-        // Helper to process commit types
-        fn create_follow_up_tasks(commit: &CommitType) -> Vec<Task> {
-            match commit {
-                CommitType::Standalone(_) => Vec::new(),
-                CommitType::WithBaseActions { base_actions, .. } => {
-                    // State is finalized in the commit stage. Keep ordinary
-                    // commit actions here, before undelegation, as before.
-                    create_action_tasks(base_actions).collect()
-                }
-            }
         }
 
         fn create_undelegate_tasks(
@@ -174,7 +190,20 @@ impl TaskBuilder {
             Ok(tasks)
         }
 
+        let bundle = &intent_bundle.intent_bundle;
         let mut tasks = Vec::new();
+        if let Some(value) = &bundle.commit_finalize
+            && commit_finalize_action_stage(bundle) == Stage::FollowUp
+        {
+            tasks.extend(create_action_tasks(commit_actions(value)));
+        }
+        if let Some(value) = &bundle.commit {
+            tasks.extend(create_action_tasks(commit_actions(value)));
+        }
+        if !bundle.has_undelegate_intent() {
+            return Ok(tasks);
+        }
+
         let follow_up_metadata_accounts = Self::get_follow_up_metadata_accounts(intent_bundle);
         let min_context_slot = intent_bundle
             .get_all_committed_accounts()
@@ -187,16 +216,12 @@ impl TaskBuilder {
             .await
             .map_err(TaskBuilderError::FollowUpTasksBuildError)?;
 
-        if let Some(ref value) = intent_bundle.intent_bundle.commit {
-            tasks.extend(create_follow_up_tasks(value));
-        }
-
-        if let Some(ref value) = intent_bundle.intent_bundle.commit_and_undelegate {
-            tasks.extend(create_follow_up_tasks(&value.commit_action));
+        if let Some(value) = &bundle.commit_and_undelegate {
+            tasks.extend(create_action_tasks(commit_actions(&value.commit_action)));
             tasks.extend(create_undelegate_tasks(value, &delegation_metadata)?);
         }
 
-        if let Some(ref value) = intent_bundle.intent_bundle.commit_finalize_and_undelegate {
+        if let Some(value) = &bundle.commit_finalize_and_undelegate {
             tasks.extend(create_undelegate_tasks(value, &delegation_metadata)?);
         }
 

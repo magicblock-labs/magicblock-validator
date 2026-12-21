@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use mbv_core::intent::{BaseAction, CommitType};
 use program::outbox::{ExecutionStage, PendingTransaction, TwoStageProgress};
 use rpc_client::MagicblockRpcClient;
 use solana_commitment_config::CommitmentConfig;
@@ -16,10 +17,148 @@ use super::*;
 use crate::{
     execution::{
         client::IntentExecutionClient, scheduler::create_test_intent_bundle, test_utils::*,
+        transaction::error::TransactionExecutionError,
     },
     shared::{account_state::RpcTaskInfoProvider, tasks::Task},
     test_utils::MockInfoProvider,
 };
+
+fn commit_finalize_with_actions(count: usize) -> ScheduledIntentBundle {
+    let mut intent = create_test_intent_bundle(42, &[ACCOUNT], &[]).inner;
+    let mut committed_accounts = intent.get_all_committed_accounts();
+    intent.intent_bundle.commit = None;
+    committed_accounts[0].commit_id = 2;
+    let mut base_actions = vec![base_action(); count];
+    for (id, action) in base_actions.iter_mut().enumerate() {
+        action.id = id as u64;
+    }
+    intent.intent_bundle.commit_finalize =
+        Some(CommitType::WithBaseActions { committed_accounts, base_actions });
+    intent
+}
+
+#[tokio::test]
+async fn commit_finalize_limit_rejection_does_not_change_the_plan() {
+    let intent = commit_finalize_with_actions(1);
+    let mut ctx = executor(
+        vec![],
+        Some(r#"{"InstructionError":[3,"MaxInstructionTraceLengthExceeded"]}"#),
+    )
+    .await;
+    ctx.task_info_provider = Arc::new(MockInfoProvider::default());
+    let status = OutboxIntentBundleStatus::Accepted;
+    let (result, _) = ctx.execute_intent(&intent, &status, &mut Retry::default()).await;
+    assert!(matches!(
+        result.inner.unwrap_err(),
+        IntentExecutorError::FailedExecution(TransactionExecutionError::CpiLimitError(..))
+    ));
+    assert!(matches!(
+        ctx.outbox_client.stages.lock().unwrap().as_slice(),
+        [ExecutionStage::SingleStage(_)]
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn commit_finalize_restart_runs_only_the_planned_actions() {
+    // One commit plus 22 actions exceeds the planner's combined task limit.
+    let intent = commit_finalize_with_actions(22);
+    let mut ctx = executor(vec![Preparation::Ready, Preparation::Wait], None).await;
+    ctx.task_info_provider = Arc::new(MockInfoProvider::default());
+    // Interrupt the live executor after confirmation, before recording the follow-up.
+    let accepted = OutboxIntentBundleStatus::Accepted;
+    let mut retry = Retry::default();
+    let live = ctx.execute_intent(&intent, &accepted, &mut retry);
+    assert!(tokio::time::timeout(Duration::from_secs(1), live).await.is_err());
+    let stage = ctx.outbox_client.stages.lock().unwrap()[0].clone();
+    let ExecutionStage::TwoStage(TwoStageProgress::Committing(pending)) = stage else {
+        panic!("expected a planned two-stage commit")
+    };
+    assert!(ctx.outbox_client.reports.lock().unwrap().is_empty());
+
+    let status = OutboxIntentBundleStatus::Executing(stage);
+    let (result, _) = ctx.execute_intent(&intent, &status, &mut Retry::default()).await;
+    let output = result.inner.unwrap();
+    assert_eq!(output.confirmed_commit, Some(pending.signature));
+    assert_ne!(output.signature, pending.signature);
+    let prepared = ctx.transaction_preparator.prepared.lock().unwrap();
+    let [commit, planned, resumed] = prepared.as_slice() else {
+        panic!("expected one commit and two attempts to prepare the follow-up")
+    };
+    assert!(matches!(commit.as_slice(), [Task::CommitFinalize(_)]));
+    for tasks in [planned, resumed] {
+        assert_eq!(tasks.len(), 22);
+        for (id, task) in tasks.iter().enumerate() {
+            assert!(matches!(task, Task::BaseAction(action) if action.action().id == id as u64));
+        }
+    }
+    assert_eq!(ctx.actions_callback_executor.0.lock().unwrap().len(), 22);
+    assert_eq!(
+        ctx.outbox_client.reports.lock().unwrap()[0].chain_signatures,
+        [pending.signature, output.signature]
+    );
+}
+
+#[tokio::test]
+async fn action_only_plan_keeps_all_actions_in_one_transaction() {
+    let mut intent = create_test_intent_bundle(42, &[], &[]).inner;
+    intent.intent_bundle.standalone_actions.push(base_action());
+    intent.intent_bundle.commit_finalize = Some(CommitType::WithBaseActions {
+        committed_accounts: vec![],
+        base_actions: vec![BaseAction { id: 1, ..base_action() }],
+    });
+    let mut ctx = executor(vec![], None).await;
+    ctx.task_info_provider = Arc::new(MockInfoProvider::default());
+    let plan = ctx
+        .build_strategy(&OutboxIntentBundleStatus::Accepted, &intent, &[])
+        .await
+        .unwrap();
+    assert!(plan.follow_up.is_none());
+    let [Task::BaseAction(first), Task::BaseAction(second)] = plan.current.tasks.as_slice() else {
+        panic!("expected both actions")
+    };
+    assert_eq!([first.action().id, second.action().id], [0, 1]);
+}
+
+#[tokio::test]
+async fn saved_split_preserves_action_placement_in_small_bundles() {
+    let mut ctx = executor(vec![], None).await;
+    ctx.task_info_provider = Arc::new(MockInfoProvider::default());
+    let status = OutboxIntentBundleStatus::Executing(ExecutionStage::TwoStage(
+        TwoStageProgress::Committing(PendingTransaction {
+            signature: Signature::new_unique(),
+            blockhash: Default::default(),
+        }),
+    ));
+    let simple = commit_finalize_with_actions(1);
+    let mut mixed = simple.clone();
+    let other = create_test_intent_bundle(42, &[Pubkey::new_unique()], &[]).inner;
+    mixed.intent_bundle.commit = Some(CommitType::WithBaseActions {
+        committed_accounts: other.get_all_committed_accounts(),
+        base_actions: vec![BaseAction { id: 1, ..base_action() }],
+    });
+    // Both fit in one transaction. With a recorded split, action 0 stays
+    // with the commit only when the ordinary commit has its own follow-up.
+    for (intent, inline, follow_up_id) in [(&simple, false, 0), (&mixed, true, 1)] {
+        let plan = ctx
+            .build_strategy(&status, intent, &intent.get_all_committed_pubkeys())
+            .await
+            .unwrap();
+        let resumed = ctx.build_follow_up(intent, &mut Retry::default()).await.unwrap();
+        let planned = plan.follow_up.unwrap();
+        for tasks in [&planned.tasks, &resumed.tasks] {
+            assert!(
+                matches!(tasks.as_slice(), [Task::BaseAction(action)] if action.action().id == follow_up_id)
+            );
+        }
+        assert_eq!(
+            plan.current
+                .tasks
+                .iter()
+                .any(|task| matches!(task, Task::BaseAction(action) if action.action().id == 0)),
+            inline
+        );
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Resolution {
@@ -350,9 +489,7 @@ async fn intent_execution_preserves_recovery_and_completion() {
             CommitRejected => assert!(matches!(
                 result.inner,
                 Err(IntentExecutorError::FailedExecution(
-                    crate::execution::transaction::error::TransactionExecutionError::CommitIDError(
-                        ..
-                    )
+                    TransactionExecutionError::CommitIDError(..)
                 ))
             )),
             Reporting => assert!(matches!(

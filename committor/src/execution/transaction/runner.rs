@@ -1,7 +1,6 @@
-use std::{mem, time::Duration};
+use std::time::Duration;
 
 use mbv_core::traits::ActionError;
-use metrics::metrics::settlement::Repair;
 use program::outbox::PendingTransaction;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -12,10 +11,7 @@ use tracing::{info, warn};
 
 use super::{
     error::TransactionExecutionError,
-    utils::{
-        Submission, handle_actions_result, recovery_commit_nonces, resolve_pending_signature,
-        split_for_follow_up,
-    },
+    utils::{Submission, handle_actions_result, recovery_commit_nonces, resolve_pending_signature},
 };
 use crate::{
     execution::{
@@ -29,10 +25,7 @@ use crate::{
     },
     shared::{
         outbox::progress::PendingExecution,
-        tasks::{
-            Task,
-            task_strategist::{TransactionPlan, TransactionStrategy},
-        },
+        tasks::task_strategist::{TransactionPlan, TransactionStrategy},
     },
 };
 
@@ -201,19 +194,6 @@ impl<'a> TransactionExecutor<'a> {
                 }
             }
             if self.recover(&execution_err, retry).await?.is_break() {
-                if self.is_combined()
-                    && !self.committed_pubkeys.is_empty()
-                    && self.has_tasks_after_commit()
-                    && execution_err.is_recoverable_by_splitting()
-                {
-                    self.record_repair(Repair::Split, &execution_err, None);
-                    let (current, follow_up) =
-                        split_for_follow_up(&ctx.signer().pubkey(), mem::take(&mut self.current));
-                    self.current = current;
-                    self.follow_up = Some(follow_up);
-                    self.report.add_patched_error(execution_err);
-                    continue;
-                }
                 return Err(execution_err.into());
             }
             if let Some(commit_signature) = confirmed_commit
@@ -365,13 +345,5 @@ impl<'a> TransactionExecutor<'a> {
 
     fn is_combined(&self) -> bool {
         self.follow_up.is_none() && self.report.progress.confirmed_commit.is_none()
-    }
-
-    fn has_tasks_after_commit(&self) -> bool {
-        self.current
-            .tasks
-            .iter()
-            .rposition(|task| matches!(task, Task::CommitFinalize(_)))
-            .is_some_and(|index| index + 1 < self.current.tasks.len())
     }
 }

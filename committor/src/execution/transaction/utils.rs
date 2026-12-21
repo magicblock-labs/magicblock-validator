@@ -15,10 +15,7 @@ use crate::{
         error::IntentExecutorResult,
         worker::Retry,
     },
-    shared::tasks::{
-        Task,
-        task_strategist::{TaskStrategist, TransactionStrategy},
-    },
+    shared::tasks::{Task, task_strategist::TransactionStrategy},
 };
 
 pub(in crate::execution) fn recovery_commit_nonces(tasks: &[Task]) -> Vec<(Pubkey, u64)> {
@@ -165,56 +162,6 @@ pub(in crate::execution) fn requires_uniqueness_nonce(commit_tasks: &[Task]) -> 
         Task::CommitFinalize(task) => task.commit_id <= 1,
         _ => false,
     })
-}
-
-/// Splits a transaction at its last commit, retaining later tasks in the follow-up.
-pub(in crate::execution) fn split_for_follow_up(
-    authority: &Pubkey,
-    strategy: TransactionStrategy,
-) -> (TransactionStrategy, TransactionStrategy) {
-    // Keep tasks through the last commit together; the remaining tasks form the follow-up.
-    let last_commit_ind =
-        strategy.tasks.iter().rposition(|el| matches!(el, Task::CommitFinalize(_)));
-    let (mut commit_tasks, mut follow_up_tasks) = (vec![], vec![]);
-    for (i, el) in strategy.tasks.into_iter().enumerate() {
-        if Some(i) <= last_commit_ind {
-            commit_tasks.push(el);
-        } else {
-            follow_up_tasks.push(el);
-        }
-    }
-
-    let commit_alt_pubkeys = if strategy.lookup_tables_keys.is_empty() {
-        vec![]
-    } else {
-        TaskStrategist::collect_lookup_table_keys(
-            authority,
-            &commit_tasks,
-            strategy.uniqueness_nonce,
-        )
-    };
-    let commit_strategy = TransactionStrategy {
-        tasks: commit_tasks,
-        lookup_tables_keys: commit_alt_pubkeys,
-        uniqueness_nonce: strategy.uniqueness_nonce,
-    };
-
-    let follow_up_alt_pubkeys = if strategy.lookup_tables_keys.is_empty() {
-        vec![]
-    } else {
-        TaskStrategist::collect_lookup_table_keys(
-            authority,
-            &follow_up_tasks,
-            strategy.uniqueness_nonce,
-        )
-    };
-    let follow_up_strategy = TransactionStrategy {
-        tasks: follow_up_tasks,
-        lookup_tables_keys: follow_up_alt_pubkeys,
-        uniqueness_nonce: strategy.uniqueness_nonce,
-    };
-
-    (commit_strategy, follow_up_strategy)
 }
 
 /// Handles undelegation error, stripping away actions

@@ -298,8 +298,8 @@ mod tests {
     use crate::execution::test_utils::send_transaction_error;
 
     #[test]
-    fn send_errors_preserve_split_recovery() {
-        for (error, splits) in [
+    fn send_errors_distinguish_oversized_transactions() {
+        for (error, too_large) in [
             (send_transaction_error("base64 encoded too large"), true),
             (
                 send_transaction_error(
@@ -316,8 +316,11 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                map_send_error(error, None).is_recoverable_by_splitting(),
-                splits
+                matches!(
+                    map_send_error(error, None),
+                    TransactionExecutionError::TransactionTooLargeError(_)
+                ),
+                too_large
             );
         }
     }
