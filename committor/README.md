@@ -77,15 +77,14 @@ Commit-bearing work uses on-chain deduplication, while action-only retries are
 restricted to failures before sending. Outbox progress supports recovery, but
 does not make the outbox, base chain, and callbacks one atomic operation.
 
-Before replacing an unresolved transaction, the committor waits for finalized
-Base height to exceed the last valid block height. A history read at or beyond
-that finalized slot must also show no match.
+When the last valid block height is known, the committor waits for finalized
+Base height to exceed it. After restart the outbox provides only the signature
+and blockhash. If the height is unavailable, recovery trusts Base RPC to report
+the hash invalid at the signing commitment, even on the first check.
 
-The outbox stores the signature and blockhash. If the original height is
-unavailable after restart, recovery must first see the hash as valid at a
-finalized slot and then invalid at a newer finalized slot. If the hash has
-already expired and Base has no signature, the intent and its account queues
-stay pending. A lagging node can give the same replies for a live transaction.
+In both cases, a replacement requires a fresh finalized history lookup at or
+beyond the observed slot that finds no signature. A lagging RPC that misses
+both a live hash and its signature can cause duplicate execution after restart.
 
 Shutdown stops intake and new attempts, then allows active execution and cleanup
 up to three seconds to finish. Remaining work is cancelled; unfinished outbox

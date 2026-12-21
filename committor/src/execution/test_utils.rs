@@ -272,21 +272,26 @@ pub(super) fn mock_response(
 pub(super) const LANDED: &str =
     r#"[{"slot":1100,"confirmations":1,"status":{"Ok":null},"confirmationStatus":"confirmed"}]"#;
 
-/// A lagging replica sees neither the original blockhash nor its signature.
+/// A stale history miss precedes the first response covering the expiry slot.
 pub(super) fn mock_expiry(mocks: &mut MocksMap, final_status: &str, restart: bool) {
     use RpcRequest::{GetEpochInfo, GetSignatureStatuses, IsBlockhashValid};
 
     let miss = |slot| json::json!({"context":{"slot":slot},"value":[null]});
     let validity = |slot, valid| json::json!({"context":{"slot":slot},"value":valid});
     if restart {
-        // An unreadable reply and a lagging negative prove nothing.
         mocks.insert(GetSignatureStatuses, miss(400));
         mocks.insert(IsBlockhashValid, json::Value::Null);
-        // Only a negative reply newer than a positive observation proves expiry.
-        for (slot, valid) in [(400, false), (1000, true), (600, false), (1151, false)] {
-            mocks.insert(GetSignatureStatuses, miss(slot));
-            mocks.insert(IsBlockhashValid, validity(slot, valid));
+        if final_status == LANDED {
+            // A lagging negative cannot override a newer valid observation.
+            for (slot, valid) in [(1000, true), (600, false)] {
+                mocks.insert(GetSignatureStatuses, miss(slot));
+                mocks.insert(IsBlockhashValid, validity(slot, valid));
+            }
         }
+        // In the expired case, recovery never sees the hash as valid.
+        mocks.insert(GetSignatureStatuses, miss(1151));
+        mocks.insert(IsBlockhashValid, validity(1151, false));
+        mocks.insert(GetSignatureStatuses, json::Value::Null);
     } else {
         // The signed hash is valid through height 999, even if an older
         // replica could already prove expiry of its own hash at height 600.

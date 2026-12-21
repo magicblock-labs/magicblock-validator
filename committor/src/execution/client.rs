@@ -16,7 +16,7 @@ use solana_keypair::Keypair;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::{
-    config::{RpcSignatureStatusConfig, RpcTransactionConfig},
+    config::{RpcContextConfig, RpcSignatureStatusConfig, RpcTransactionConfig},
     request::RpcRequest,
     response::Response,
 };
@@ -39,7 +39,7 @@ use crate::{
 pub(super) enum BlockhashExpiry {
     LastValidHeight(u64),
     UnknownHeight { valid_at: Option<u64> },
-    FinalizedAt(u64),
+    AwaitingHistory(u64),
 }
 
 #[derive(Clone)]
@@ -162,7 +162,7 @@ impl IntentExecutionClient {
             ..Default::default()
         };
         // Only finalized history reports the highest complete root for a miss.
-        if let BlockhashExpiry::FinalizedAt(slot) = *expiry {
+        if let BlockhashExpiry::AwaitingHistory(slot) = *expiry {
             config.commitment = Some(CommitmentConfig::finalized());
             config.min_context_slot = Some(slot);
         }
@@ -184,13 +184,13 @@ impl IntentExecutionClient {
         }
     }
 
-    /// An invalid hash may be unknown to a replica behind the signing bank.
+    /// A negative hash check still needs a fresh signature history lookup.
     pub(super) async fn check_blockhash(
         &self,
         hash: &Hash,
         expiry: &mut BlockhashExpiry,
     ) -> MagicBlockRpcClientResult<bool> {
-        use BlockhashExpiry::{FinalizedAt, LastValidHeight, UnknownHeight};
+        use BlockhashExpiry::{AwaitingHistory, LastValidHeight, UnknownHeight};
 
         let rpc = self.rpc_client.get_inner();
         match *expiry {
@@ -201,27 +201,34 @@ impl IntentExecutionClient {
                 let bank =
                     rpc.get_epoch_info_with_commitment(CommitmentConfig::finalized()).await?;
                 if bank.block_height > height {
-                    *expiry = FinalizedAt(bank.absolute_slot);
+                    *expiry = AwaitingHistory(bank.absolute_slot);
                 }
             }
             UnknownHeight { valid_at } => {
-                // Outboxes store only the hash. Only a finalized bank that recognized
-                // this hash can establish a lower bound for a later negative reply.
-                let valid: Response<bool> = rpc.send(
-                    RpcRequest::IsBlockhashValid,
-                    json::json!([hash.to_string(), {"commitment":"finalized","minContextSlot":valid_at}]),
-                ).await?;
-                if valid.value {
-                    *expiry = UnknownHeight {
-                        valid_at: valid_at.or(Some(valid.context.slot)),
+                // Match the signing commitment. A finalized bank may predate a fresh hash.
+                let config = RpcContextConfig {
+                    commitment: Some(self.commitment()),
+                    min_context_slot: valid_at,
+                };
+                let valid: Response<bool> = rpc
+                    .send(
+                        RpcRequest::IsBlockhashValid,
+                        json::json!([hash.to_string(), config]),
+                    )
+                    .await?;
+                // The hash may have expired before restart. A previous valid
+                // observation only rules out stale replies.
+                let slot = valid.context.slot;
+                if valid_at.is_none_or(|last| slot > last) {
+                    *expiry = if valid.value {
+                        UnknownHeight { valid_at: Some(slot) }
+                    } else {
+                        AwaitingHistory(slot)
                     };
-                    return Ok(true);
                 }
-                if valid_at.is_some_and(|slot| valid.context.slot > slot) {
-                    *expiry = FinalizedAt(valid.context.slot);
-                }
+                return Ok(valid.value);
             }
-            FinalizedAt(_) => {}
+            AwaitingHistory(_) => {}
         }
         Ok(false)
     }

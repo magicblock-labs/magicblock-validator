@@ -141,6 +141,13 @@ async fn intent_execution_preserves_recovery_and_completion() {
         (&following, Confirmed, None, &[], CommitAndUndelegate),
         (
             &following,
+            Expired,
+            None,
+            follow_up_tasks,
+            CommitAndUndelegate,
+        ),
+        (
+            &following,
             Rejected,
             None,
             follow_up_tasks,

@@ -76,8 +76,7 @@ pub(in crate::execution) enum PendingSignatureStatus {
     /// window, or found below the client's commitment - its outcome may
     /// still change. Callers must not resend.
     Pending,
-    /// The transaction landed and failed, or its blockhash has expired
-    /// without landing - guaranteed dead, safe to send a new transaction.
+    /// Base reported failure, or finalized history missed the signature after expiry.
     Rejected,
     /// The RPC returned no entry at all for the single signature we asked
     /// about - a contract violation, not a normal "not found yet" response.
@@ -109,9 +108,9 @@ async fn check_pending_signature(
             info!(pending_signature = %pending.signature, error = ?err, "Pending settlement transaction failed on chain");
             Ok(PendingSignatureStatus::Rejected)
         }
-        // A miss before expiry cannot rule out a later landing. Require a new
-        // history read at or beyond the first finalized slot that proved expiry.
-        [None] if let BlockhashExpiry::FinalizedAt(slot) = *expiry => {
+        // The initial miss can predate a landing. Require finalized history
+        // covering the slot where we observed expiry.
+        [None] if let BlockhashExpiry::AwaitingHistory(slot) = *expiry => {
             if statuses.context.slot < slot {
                 return Ok(PendingSignatureStatus::Pending);
             }
@@ -136,7 +135,7 @@ async fn check_pending_signature(
 }
 
 /// Return true for a confirmed success, false for a confirmed failure
-/// or a signature that is still absent after finalized expiry.
+/// or a signature that is still absent in finalized history after expiry.
 pub(in crate::execution) async fn resolve_pending_signature(
     client: &IntentExecutionClient,
     pending: &PendingTransaction,
