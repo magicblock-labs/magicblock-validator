@@ -2358,12 +2358,29 @@ where
                 });
                 self.resolve_subscription_snapshot(snapshot, companion_fetch_log_context).await
             }
-            Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound { .. }) => {
+            Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound {
+                companion_found: true,
+                ..
+            }) => {
                 error!(
                     primary_pubkey = %pubkey,
                     companion_pubkey = %record_pubkey,
                     context_slot = min_context_slot,
                     "Primary account missing from delegation snapshot after subscription update"
+                );
+                None
+            }
+            Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound {
+                companion_found: false,
+                ..
+            }) => {
+                // The account and its delegation record were both closed after the
+                // update, which is a normal undelegation and close.
+                debug!(
+                    primary_pubkey = %pubkey,
+                    companion_pubkey = %record_pubkey,
+                    context_slot = min_context_slot,
+                    "Account and delegation record closed after subscription update"
                 );
                 None
             }
