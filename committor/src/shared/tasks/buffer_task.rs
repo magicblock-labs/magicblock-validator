@@ -153,29 +153,18 @@ impl BufferCleanup {
 
 #[cfg(test)]
 mod tests {
-    use solana_hash::Hash;
-    use solana_keypair::Keypair;
-    use solana_message::{VersionedMessage, v0::Message};
+    use mbv_core::intent::limits::wire_size;
     use solana_pubkey::Pubkey;
-    use solana_signer::Signer;
-    use solana_transaction::versioned::VersionedTransaction;
-    use tracing::info;
 
     use super::*;
     use crate::{
         ComputeBudgetConfig,
-        shared::{
-            tasks::utils::TransactionUtils,
-            transaction::{MAX_TRANSACTION_WIRE_SIZE, serialized_transaction_size},
-        },
-        test_utils,
+        shared::{tasks::utils::TransactionUtils, transaction::MAX_TRANSACTION_V1_WIRE_SIZE},
     };
 
     #[test]
     fn test_max_write_with_uniqueness_nonce_fits() {
-        test_utils::init_test_logger();
-
-        let authority = Keypair::new();
+        let authority = Pubkey::new_unique();
         let data = vec![0; MAX_WRITE_CHUNK_SIZE as usize];
         let preparation_task = BufferPreparation {
             commit_id: 1,
@@ -184,24 +173,19 @@ mod tests {
             buffer_data: data,
         };
         let write_instruction = preparation_task
-            .write_instructions(&authority.pubkey())
+            .write_instructions(&authority)
             .into_iter()
             .next()
             .expect("write instruction");
-        let mut instructions = ComputeBudgetConfig::new(1_000_000)
+        let config = ComputeBudgetConfig::new(1_000_000)
             .buffer_write
-            .instructions(write_instruction.data.len());
-        instructions.push(write_instruction);
-        instructions.push(TransactionUtils::uniqueness_noop_instruction(42));
-
-        let message =
-            Message::try_compile(&authority.pubkey(), &instructions, &[], Hash::new_unique())
-                .expect("compile write transaction");
-        let transaction =
-            VersionedTransaction::try_new(VersionedMessage::V0(message), &[&authority])
-                .expect("sign write transaction");
-        let transaction_size = serialized_transaction_size(&transaction);
-        info!(transaction_size, "Buffer write transaction size");
-        assert!(transaction_size <= MAX_TRANSACTION_WIRE_SIZE);
+            .config(write_instruction.data.len());
+        let message = TransactionUtils::message(
+            &authority,
+            &[write_instruction, TransactionUtils::uniqueness_noop_instruction(42)],
+            config,
+        )
+        .expect("compile write transaction");
+        assert!(wire_size(message) <= MAX_TRANSACTION_V1_WIRE_SIZE);
     }
 }

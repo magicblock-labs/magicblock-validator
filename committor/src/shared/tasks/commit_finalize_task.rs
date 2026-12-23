@@ -1,9 +1,4 @@
-use delegation_program_api::{
-    AccountSizeClass,
-    args::CommitFinalizeArgs,
-    diff::compute_diff,
-    instruction_builder::{commit_finalize_from_buffer_size_budget, commit_finalize_size_budget},
-};
+use delegation_program_api::{args::CommitFinalizeArgs, diff::compute_diff};
 use mbv_core::intent::types::CommittedAccount;
 use solana_account::{Account, ReadableAccount};
 use solana_instruction::Instruction;
@@ -132,19 +127,6 @@ impl CommitFinalizeTask {
             // Inline diffs are bounded by the transaction size.
             CommitDelivery::DiffInBuffer { .. } => 300_000,
             _ => 120_000,
-        }
-    }
-
-    pub fn accounts_size_budget(&self) -> u32 {
-        match &self.delivery {
-            CommitDelivery::StateInArgs | CommitDelivery::DiffInArgs { .. } => {
-                commit_finalize_size_budget(AccountSizeClass::Dynamic(
-                    self.committed_account.account.data.len() as u32,
-                ))
-            }
-            CommitDelivery::StateInBuffer | CommitDelivery::DiffInBuffer { .. } => {
-                commit_finalize_from_buffer_size_budget(AccountSizeClass::Huge)
-            }
         }
     }
 }

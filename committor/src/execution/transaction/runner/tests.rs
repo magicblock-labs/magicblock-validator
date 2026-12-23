@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use mbv_core::intent::types::CommittedAccount;
 use program::outbox::{ExecutionStage, TwoStageProgress};
@@ -19,7 +19,7 @@ use crate::{
     shared::tasks::{
         Task, UndelegateTask,
         commit_delivery::CommitDelivery,
-        utils::{TransactionUtils, create_action_tasks, create_commit_finalize_task},
+        utils::{create_action_tasks, create_commit_finalize_task},
     },
 };
 
@@ -56,11 +56,7 @@ fn action() -> Task {
 }
 
 fn strategy(tasks: Vec<Task>) -> TransactionStrategy {
-    TransactionStrategy {
-        tasks,
-        lookup_tables_keys: vec![RESERVED_ALT_KEY],
-        ..Default::default()
-    }
+    TransactionStrategy { tasks, uniqueness_nonce: None }
 }
 
 fn split(follow_up: Vec<Task>) -> TransactionPlan {
@@ -339,8 +335,7 @@ async fn unconfirmed_commit_is_resolved_before_it_is_resent() {
 #[tokio::test]
 async fn recovery_preserves_progress_and_resources() {
     let nonce_error = format!(
-        r#"{{"InstructionError":[{},{{"Custom":{}}}]}}"#,
-        TransactionUtils::COMPUTE_BUDGET_INSTRUCTION_COUNT,
+        r#"{{"InstructionError":[0,{{"Custom":{}}}]}}"#,
         delegation_program_api::error::DlpError::NonceOutOfOrder as u32
     );
     // A rejected reserved ID must stop execution without renumbering or rebuilding.
@@ -394,30 +389,7 @@ async fn recovery_preserves_progress_and_resources() {
             assert_eq!(report.cleanup.len(), expected_preparations);
             assert_eq!(report.cleanup[0].buffers[0].pubkey, ACCOUNT);
             assert_eq!(report.cleanup[0].buffers[0].commit_id, 2);
-            assert!(
-                report
-                    .cleanup
-                    .iter()
-                    .all(|resources| resources.alt_reservation.contains(&RESERVED_ALT_KEY))
-            );
         }
-        clean(
-            executor.signer(),
-            &executor.transaction_preparator,
-            report.cleanup,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(
-            executor
-                .transaction_preparator
-                .cleaned
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|(_, close_buffers)| !close_buffers)
-        );
     }
 
     // Rejected actions and undelegations can leave commits or follow-up work.
@@ -456,8 +428,7 @@ async fn recovery_preserves_progress_and_resources() {
             })
             .collect();
         let undelegation_failed = matches!(tasks[failed_task], Task::Undelegate(_));
-        let instruction = TransactionUtils::COMPUTE_BUDGET_INSTRUCTION_COUNT as usize + failed_task;
-        let error = format!(r#"{{"InstructionError":[{instruction},{{"Custom":1}}]}}"#);
+        let error = format!(r#"{{"InstructionError":[{failed_task},{{"Custom":1}}]}}"#);
         let mut ctx = executor(vec![], Some(&error)).await;
         let has_commits = tasks.iter().any(|task| matches!(task, Task::CommitFinalize(_)));
         if !has_commits {
@@ -524,87 +495,12 @@ async fn recovery_preserves_progress_and_resources() {
             }
             assert_eq!(report.cleanup.len(), prepared.len());
         }
-        clean(
-            ctx.signer(),
-            &ctx.transaction_preparator,
-            report.cleanup,
-            succeeds,
-        )
-        .await
-        .unwrap();
+        clean(ctx.signer(), &ctx.transaction_preparator, report.cleanup).await.unwrap();
         let cleaned = ctx.transaction_preparator.cleaned.lock().unwrap();
-        assert!(cleaned.iter().all(|(resources, close_buffers)| {
-            *close_buffers == succeeds
-                && resources.uniqueness_nonce == Some(42)
-                && resources.alt_reservation.contains(&RESERVED_ALT_KEY)
-        }));
+        assert!(cleaned.iter().all(|resources| resources.uniqueness_nonce == Some(42)));
         assert_eq!(
-            cleaned.iter().map(|(resources, _)| resources.buffers.len()).sum::<usize>(),
+            cleaned.iter().map(|resources| resources.buffers.len()).sum::<usize>(),
             usize::from(has_commits)
         );
     }
-
-    // Exercise real reservation counts: failed and cancelled preparation must
-    // release only what it acquired, without consuming another intent's hold.
-    use crate::execution::preparation::{Preparator, cleanup_resources::CleanupResources};
-    let authority = solana_keypair::Keypair::new();
-    let rpc = MagicblockRpcClient::from(RpcClient::new_mock("succeeds".to_owned()));
-    let tables = table_mania::TableMania::new(rpc.clone(), authority.pubkey());
-    let shared = HashSet::from([RESERVED_ALT_KEY]);
-    let mut other_intent = HashSet::new();
-    tables.reserve_pubkeys(&authority, &shared, &mut other_intent).await.unwrap();
-
-    let mut resources = Vec::new();
-    for _ in 0..2 {
-        let cleanup = resources.push_mut(CleanupResources::default());
-        tables
-            .reserve_pubkeys(&authority, &shared, &mut cleanup.alt_reservation)
-            .await
-            .unwrap();
-    }
-    let requested = HashSet::from([RESERVED_ALT_KEY, Pubkey::new_unique()]);
-    let failed = resources.push_mut(CleanupResources::default());
-    assert!(
-        tables
-            .reserve_pubkeys(
-                &solana_keypair::Keypair::new(),
-                &requested,
-                &mut failed.alt_reservation
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(failed.alt_reservation, shared);
-
-    let cancelled = resources.push_mut(CleanupResources::default());
-    let locked_tables = tables.active_tables.read().await;
-    // Existing keys can be reserved under the read lock. Adding the missing key
-    // waits for the write lock, giving cancellation a deterministic boundary.
-    assert!(
-        timeout(
-            Duration::from_millis(1),
-            tables.reserve_pubkeys(&authority, &requested, &mut cancelled.alt_reservation),
-        )
-        .await
-        .is_err()
-    );
-    // A timed-out release must not consume the other intent's reservation
-    // when the same keys are released again during final cleanup.
-    assert!(
-        timeout(Duration::from_millis(1), tables.release_pubkeys(&shared))
-            .await
-            .is_err()
-    );
-    drop(locked_tables);
-    assert_eq!(cancelled.alt_reservation, shared);
-    assert_eq!(tables.get_pubkey_refcount(&RESERVED_ALT_KEY).await, Some(5));
-
-    let preparator = Preparator::new(rpc, tables.clone(), crate::ComputeBudgetConfig::new(0));
-    clean(&authority, &preparator, resources, false).await.unwrap();
-    assert_eq!(tables.get_pubkey_refcount(&RESERVED_ALT_KEY).await, Some(1));
-    assert_eq!(tables.released_tables_count().await, 0);
-    let active = tables.active_table_addresses().await;
-    tables.release_pubkeys(&other_intent).await;
-    assert_eq!(tables.active_tables_count().await, 0);
-    assert_eq!(tables.released_table_addresses().await, active);
 }

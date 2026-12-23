@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use metrics::metrics;
 use solana_keypair::Keypair;
 use solana_message::VersionedMessage;
+use solana_signer::Signer;
 
 use crate::{
     execution::preparation::{
@@ -29,13 +30,11 @@ pub(crate) trait TransactionPreparator: Send + Sync + 'static {
         cleanup: &mut CleanupResources,
     ) -> PreparatorResult<VersionedMessage>;
 
-    /// Releases the resources acquired by one preparation attempt.
-    /// `close_buffers`: if false, only ALT reservations are released.
+    /// Closes the buffers created by one preparation attempt.
     async fn cleanup_resources(
         &self,
         authority: &Keypair,
         resources: &CleanupResources,
-        close_buffers: bool,
     ) -> DeliveryPreparatorResult<(), BufferExecutionError>;
 }
 
@@ -47,53 +46,25 @@ impl TransactionPreparator for Preparator {
         tx_strategy: &TransactionStrategy,
         cleanup: &mut CleanupResources,
     ) -> PreparatorResult<VersionedMessage> {
-        let uses_alts = tx_strategy.uses_alts();
-        metrics::inc_committor_settlement_preparation_attempts(uses_alts);
+        metrics::inc_committor_settlement_preparation_attempts();
 
-        // Check that the transaction fits before creating buffers or reserving tables.
-        let native_message = if uses_alts {
-            let dummy_lookup_tables =
-                TransactionUtils::dummy_lookup_table(&tx_strategy.lookup_tables_keys);
-            TransactionUtils::assemble_tasks_tx_with_uniqueness_nonce(
-                authority,
-                &tx_strategy.tasks,
-                self.compute_budget_config.compute_unit_price,
-                &dummy_lookup_tables,
-                tx_strategy.uniqueness_nonce,
-            )?;
-            None
-        } else {
-            let transaction = TransactionUtils::assemble_tasks_v1_tx_with_uniqueness_nonce(
-                authority,
-                &tx_strategy.tasks,
-                self.compute_budget_config.compute_unit_price,
-                tx_strategy.uniqueness_nonce,
-            )?;
-            Some(transaction.message)
-        };
-
-        let lookup_tables = self.prepare_for_delivery(authority, tx_strategy, cleanup).await?;
-        metrics::observe_committor_intent_alt_count(lookup_tables.len());
-        if let Some(message) = native_message {
-            return Ok(message);
-        }
-
-        let transaction = TransactionUtils::assemble_tasks_tx_with_uniqueness_nonce(
-            authority,
+        // Check that the transaction fits before creating buffers.
+        let message = TransactionUtils::tasks_message(
+            &authority.pubkey(),
             &tx_strategy.tasks,
             self.compute_budget_config.compute_unit_price,
-            &lookup_tables,
             tx_strategy.uniqueness_nonce,
         )?;
-        Ok(transaction.message)
+        self.prepare_for_delivery(authority, tx_strategy, cleanup).await?;
+        Ok(message)
     }
 
     async fn cleanup_resources(
         &self,
         authority: &Keypair,
         resources: &CleanupResources,
-        close_buffers: bool,
     ) -> DeliveryPreparatorResult<(), BufferExecutionError> {
-        self.cleanup(authority, resources, close_buffers).await
+        self.cleanup_buffers(authority, &resources.buffers, resources.uniqueness_nonce)
+            .await
     }
 }

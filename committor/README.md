@@ -28,9 +28,9 @@ accepted intents enter execution. Startup queues recoverable outbox work before
 accepting fresh intents. The shared [size estimate](../core/src/intent/limits.rs) cannot calculate the
 actual base-account diff, so scheduling is not an execution guarantee.
 
-Large payloads use [commit buffers](../programs/committor-interface/README.md)
-and [address lookup tables](../table-mania/README.md). Work affecting the same
-accounts is ordered while independent work can proceed concurrently.
+Large payloads use [commit buffers](../programs/committor-interface/README.md).
+Work affecting the same accounts is ordered while independent work can proceed
+concurrently.
 
 Scheduling reserves a commit ID in each committed account and captures it in the
 intent. Fees use those IDs, and retries never allocate replacements. When the

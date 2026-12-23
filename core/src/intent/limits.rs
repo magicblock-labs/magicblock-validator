@@ -1,6 +1,6 @@
 //! Deterministic scheduling estimate. Base-chain state and account diffs are
-//! unavailable here, so large accounts use buffers and v0 assumes full ALT
-//! coverage. Passing this check does not guarantee successful settlement.
+//! unavailable here, so large accounts use buffers. Passing this check does not
+//! guarantee successful settlement.
 use std::{collections::BTreeSet, fmt};
 
 use delegation_program_api::{
@@ -8,10 +8,9 @@ use delegation_program_api::{
     instruction_builder as dlp,
 };
 use solana_compute_budget::compute_budget_limits::ComputeBudgetLimits;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_hash::Hash;
 use solana_instruction::{AccountMeta, Instruction};
-use solana_message::{AddressLookupTableAccount, CompileError, VersionedMessage, v0, v1};
+use solana_message::{CompileError, VersionedMessage, v1};
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_transaction::versioned::VersionedTransaction;
@@ -46,10 +45,9 @@ pub enum IntentLimitError {
         estimated: u32,
         limit: u32,
     },
-    NoSupportedFormatFits {
+    DoesNotFit {
         stage: IntentLimitStage,
-        v1: FormatFitError,
-        v0_with_alts: FormatFitError,
+        reason: FormatFitError,
     },
     FitCheckFailed {
         stage: IntentLimitStage,
@@ -96,10 +94,9 @@ impl fmt::Display for IntentLimitError {
                 f,
                 "{stage} stage compute estimate {estimated} CU exceeds limit {limit} CU"
             ),
-            Self::NoSupportedFormatFits { stage, v1, v0_with_alts } => write!(
-                f,
-                "{stage} stage fits neither transaction format (v1: {v1}; v0+ALT: {v0_with_alts})"
-            ),
+            Self::DoesNotFit { stage, reason } => {
+                write!(f, "{stage} stage does not fit a v1 transaction: {reason}")
+            }
             Self::FitCheckFailed { stage, reason } => {
                 write!(f, "{stage} stage fit check failed: {reason}")
             }
@@ -108,18 +105,6 @@ impl fmt::Display for IntentLimitError {
 }
 
 impl std::error::Error for IntentLimitError {}
-
-/// Counts account keys represented by a compiled transaction, including
-/// read-only addresses loaded through v0 lookup tables.
-pub fn resolved_account_lock_count(message: &VersionedMessage) -> usize {
-    message.static_account_keys().len()
-        + message.address_table_lookups().map_or(0, |lookups| {
-            lookups
-                .iter()
-                .map(|lookup| lookup.writable_indexes.len() + lookup.readonly_indexes.len())
-                .sum()
-        })
-}
 
 /// Checks both settlement transactions without RPC, randomness, or signing.
 /// `authority` is the effective validator identity, also available during replay.
@@ -287,25 +272,9 @@ fn fits(
         data: 0u64.to_le_bytes().to_vec(),
     });
 
-    let v1_failure = match fits_v1(&instructions, authority, compute_units) {
-        Ok(()) => return Ok(()),
-        Err(CandidateFitError::DoesNotFit(error)) => error,
-        Err(CandidateFitError::Internal(reason)) => {
-            return Err(IntentLimitError::FitCheckFailed { stage, reason });
-        }
-    };
-    let v0_with_alts_failure = match fits_v0_with_alts(&instructions, authority, compute_units) {
-        Ok(()) => return Ok(()),
-        Err(CandidateFitError::DoesNotFit(error)) => error,
-        Err(CandidateFitError::Internal(reason)) => {
-            return Err(IntentLimitError::FitCheckFailed { stage, reason });
-        }
-    };
-
-    Err(IntentLimitError::NoSupportedFormatFits {
-        stage,
-        v1: v1_failure,
-        v0_with_alts: v0_with_alts_failure,
+    fits_v1(&instructions, authority, compute_units).map_err(|error| match error {
+        CandidateFitError::DoesNotFit(reason) => IntentLimitError::DoesNotFit { stage, reason },
+        CandidateFitError::Internal(reason) => IntentLimitError::FitCheckFailed { stage, reason },
     })
 }
 
@@ -356,73 +325,9 @@ fn fits_v1(
     Ok(())
 }
 
-fn fits_v0_with_alts(
-    instructions: &[Instruction],
-    authority: &Pubkey,
-    compute_units: u32,
-) -> Result<(), CandidateFitError> {
-    let mut instructions = instructions.to_vec();
-    instructions.splice(
-        0..0,
-        [
-            ComputeBudgetInstruction::set_compute_unit_limit(compute_units),
-            ComputeBudgetInstruction::set_compute_unit_price(0),
-        ],
-    );
-
-    if let Some(actual) = instructions.iter().map(|ix| ix.data.len()).max()
-        && actual > u16::MAX as usize
-    {
-        return Err(CandidateFitError::DoesNotFit(
-            FormatFitError::InstructionDataLimitExceeded { actual, limit: u16::MAX as usize },
-        ));
-    }
-
-    let keys: BTreeSet<_> = instructions
-        .iter()
-        .flat_map(|ix| ix.accounts.iter().map(|a| a.pubkey))
-        .collect();
-    let keys: Vec<_> = keys.into_iter().collect();
-    let tables: Vec<_> = keys
-        .chunks(256)
-        .enumerate()
-        .map(|(i, addresses)| {
-            let mut bytes = [0; 32];
-            bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
-            AddressLookupTableAccount {
-                key: Pubkey::new_from_array(bytes),
-                addresses: addresses.to_vec(),
-            }
-        })
-        .collect();
-    let message = v0::Message::try_compile(authority, &instructions, &tables, Hash::default())
-        .map_err(candidate_compile_error)?;
-    let message = VersionedMessage::V0(message);
-    let lock_count = resolved_account_lock_count(&message);
-    if lock_count > MAX_BASE_LAYER_TX_ACCOUNT_LOCKS {
-        return Err(CandidateFitError::DoesNotFit(
-            FormatFitError::AccountLockLimitExceeded {
-                actual: lock_count,
-                limit: MAX_BASE_LAYER_TX_ACCOUNT_LOCKS,
-            },
-        ));
-    }
-
-    let actual_size = wire_size(message);
-    if actual_size > solana_packet::PACKET_DATA_SIZE {
-        return Err(CandidateFitError::DoesNotFit(
-            FormatFitError::WireSizeExceeded {
-                actual: actual_size,
-                limit: solana_packet::PACKET_DATA_SIZE,
-            },
-        ));
-    }
-    Ok(())
-}
-
 fn candidate_compile_error(error: CompileError) -> CandidateFitError {
     match error {
-        CompileError::AccountIndexOverflow | CompileError::AddressTableLookupIndexOverflow => {
+        CompileError::AccountIndexOverflow => {
             CandidateFitError::DoesNotFit(FormatFitError::MessageCannotBeCompiled)
         }
         CompileError::UnknownInstructionKey(key) => {
@@ -437,7 +342,7 @@ enum CandidateFitError {
     Internal(String),
 }
 
-fn wire_size(message: VersionedMessage) -> usize {
+pub fn wire_size(message: VersionedMessage) -> usize {
     let transaction = VersionedTransaction {
         signatures: vec![Signature::default(); message.header().num_required_signatures as usize],
         message,
@@ -556,38 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_account_lock_count_includes_readonly_alt_loaded_keys() {
-        let lookup = v0::MessageAddressTableLookup {
-            account_key: Pubkey::new_unique(),
-            writable_indexes: (0..32).collect(),
-            readonly_indexes: (32..63).collect(),
-        };
-        let message = VersionedMessage::V0(v0::Message {
-            account_keys: vec![Pubkey::new_unique()],
-            address_table_lookups: vec![lookup.clone()],
-            ..Default::default()
-        });
-        assert_eq!(
-            resolved_account_lock_count(&message),
-            MAX_BASE_LAYER_TX_ACCOUNT_LOCKS
-        );
-
-        let over_limit = VersionedMessage::V0(v0::Message {
-            account_keys: vec![Pubkey::new_unique()],
-            address_table_lookups: vec![v0::MessageAddressTableLookup {
-                readonly_indexes: (32..64).collect(),
-                ..lookup
-            }],
-            ..Default::default()
-        });
-        assert_eq!(
-            resolved_account_lock_count(&over_limit),
-            MAX_BASE_LAYER_TX_ACCOUNT_LOCKS + 1
-        );
-    }
-
-    #[test]
-    fn oversized_finalize_reports_account_lock_count_for_both_formats() {
+    fn oversized_finalize_reports_account_lock_count() {
         let intent = MagicIntentBundle {
             commit_finalize_and_undelegate: Some(CommitAndUndelegate {
                 commit_action: CommitType::Standalone(
@@ -601,13 +475,9 @@ mod tests {
         let error = validate_intent_within_limits(&intent, &Pubkey::new_unique()).unwrap_err();
         assert!(matches!(
             error,
-            IntentLimitError::NoSupportedFormatFits {
+            IntentLimitError::DoesNotFit {
                 stage: IntentLimitStage::Finalize,
-                v1: FormatFitError::AccountLockLimitExceeded {
-                    limit: MAX_BASE_LAYER_TX_ACCOUNT_LOCKS,
-                    ..
-                },
-                v0_with_alts: FormatFitError::AccountLockLimitExceeded {
+                reason: FormatFitError::AccountLockLimitExceeded {
                     limit: MAX_BASE_LAYER_TX_ACCOUNT_LOCKS,
                     ..
                 },

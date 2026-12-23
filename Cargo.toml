@@ -25,7 +25,6 @@ members = [
     "rpc-client",
     "runtime",
     "services",
-    "table-mania",
     "task-scheduler"
 ]
 
@@ -75,7 +74,6 @@ program = { package = "magicblock-program", path = "programs/magic-program" }
 rpc-client = { package = "magicblock-rpc-client", path = "rpc-client" }
 runtime = { package = "magicblock-runtime", path = "runtime" }
 services = { package = "magicblock-services", path = "services" }
-table-mania = { package = "magicblock-table-mania", path = "table-mania" }
 task-scheduler = { package = "magicblock-task-scheduler", path = "task-scheduler" }
 
 accountsdb = { package = "magicblock-accountsdb", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.1" }
@@ -130,7 +128,6 @@ scc = "3.9.6"
 serde = "1.0.230"
 serde_with = { version = "3.25.0", default-features = false, features = ["macros"] }
 serial_test = "4.0.1"
-sha3 = "0.10.9"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = "1.54.2"
@@ -152,7 +149,6 @@ solana-account-decoder = { version = "=4.5.0" }
 solana-account-decoder-client-types = { version = "=4.5.0" }
 solana-account-info = { version = "3.2.0" }
 solana-address = { version = "2.9.0" }
-solana-address-lookup-table-interface = { version = "4.0" }
 solana-clock = { version = "4.0.0" }
 solana-commitment-config = { version = "3.1" }
 solana-compute-budget = { version = "=4.5.0", features = ["agave-unstable-api"] }
@@ -171,7 +167,6 @@ solana-log-collector = { package = "solana-svm-log-collector", version = "=4.5.0
 ] }
 solana-message = { version = "6.0.0" }
 solana-native-token = { version = "3.0.0" }
-solana-packet = { version = "4.5.0" }
 solana-program = "4.0"
 solana-program-pack = { version = "3.0" }
 solana-program-runtime = { version = "=4.5.0", features = ["agave-unstable-api"] }
@@ -185,7 +180,6 @@ solana-seed-derivable = { version = "3.0" }
 solana-sha256-hasher = { version = "3.1" }
 solana-signature = { version = "3.6.0" }
 solana-signer = { version = "4.0.0" }
-solana-slot-hashes = { version = "4.0.0" }
 solana-svm = { version = "=4.5.0", features = ["agave-unstable-api"] }
 solana-system-interface = { version = "3.3.0" }
 solana-transaction = { version = "6.0.0" }

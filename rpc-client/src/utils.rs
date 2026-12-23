@@ -159,8 +159,7 @@ where
                 Err(original) => MagicBlockRpcClientError::SendTransaction(original).into(),
             }
         }
-        err @ (MagicBlockRpcClientError::GetSlot(_)
-        | MagicBlockRpcClientError::LookupTableDeserialize(_)) => {
+        err @ MagicBlockRpcClientError::GetSlot(_) => {
             error!(error = ?err, "Unexpected error during send transaction");
             err.into()
         }
@@ -204,7 +203,6 @@ pub fn decide_rpc_error_flow(error: &MagicBlockRpcClientError) -> ControlFlow<()
         MagicBlockRpcClientError::RpcClientError(err)
         | MagicBlockRpcClientError::SendTransaction(err) => decide_rpc_native_flow(err),
         MagicBlockRpcClientError::GetSlot(_)
-        | MagicBlockRpcClientError::LookupTableDeserialize(_)
         | MagicBlockRpcClientError::SentTransactionError(_, _) => {
             // This wasn't mapped to any user defined error - break
             // Unexpected error - break

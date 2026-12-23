@@ -119,7 +119,6 @@ impl From<TaskStrategistError> for IntentExecutorError {
         match value {
             TaskStrategistError::FailedToFit => Self::FailedToFitError,
             TaskStrategistError::Compile(err) => Self::CompileError(err),
-            TaskStrategistError::Signer(err) => Self::SignerError(err),
         }
     }
 }
@@ -200,9 +199,13 @@ mod tests {
             }))
         }
         fn transient_delivery_error() -> TransactionPreparatorError {
-            TransactionPreparatorError::from(DeliveryPreparatorError::FailedToCreateALTError(
-                DeliveryInternalError::MagicBlockRpcClient(Box::new(transient_rpc_client_error())),
-            ))
+            TransactionPreparatorError::from(
+                DeliveryPreparatorError::FailedToPrepareBufferAccounts(
+                    DeliveryInternalError::MagicBlockRpcClient(Box::new(
+                        transient_rpc_client_error(),
+                    )),
+                ),
+            )
         }
 
         // RPC-side commit-id fetch failures are transient

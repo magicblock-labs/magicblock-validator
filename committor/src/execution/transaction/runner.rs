@@ -6,7 +6,6 @@ use program::outbox::PendingTransaction;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
-use solana_signer::Signer;
 use tokio::time::timeout;
 use tracing::{info, warn};
 
@@ -226,8 +225,6 @@ impl<'a> TransactionExecutor<'a> {
                     retry.warn(Backoff::Preparation, |intent_id| {
                         warn!(intent_id, error = ?err, "Retrying transaction preparation")
                     });
-                    let _ = preparator.cleanup_resources(signer, cleanup, false).await;
-                    cleanup.alt_reservation.clear();
                     retry.wait(Backoff::Preparation).await?;
                 }
                 result => return result.map_err(Into::into),
@@ -331,7 +328,6 @@ impl<'a> TransactionExecutor<'a> {
 
     fn execute_callbacks(&mut self, signature: Option<Signature>, result: Result<(), ActionError>) {
         handle_actions_result(
-            &self.ctx.signer().pubkey(),
             self.ctx.actions_callback_executor.as_ref(),
             self.report,
             &mut self.current,
@@ -340,7 +336,6 @@ impl<'a> TransactionExecutor<'a> {
         );
         if let (Err(_), Some(follow_up)) = (&result, &mut self.follow_up) {
             handle_actions_result(
-                &self.ctx.signer().pubkey(),
                 self.ctx.actions_callback_executor.as_ref(),
                 self.report,
                 follow_up,

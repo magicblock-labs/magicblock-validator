@@ -51,7 +51,6 @@ impl From<TaskStrategistError> for TransactionPreparatorError {
         match value {
             TaskStrategistError::FailedToFit => Self::FailedToFit,
             TaskStrategistError::Compile(err) => Self::Compile(err),
-            TaskStrategistError::Signer(err) => Self::Signer(err),
         }
     }
 }

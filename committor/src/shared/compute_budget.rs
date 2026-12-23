@@ -1,5 +1,5 @@
-use solana_compute_budget_interface::ComputeBudgetInstruction;
-use solana_instruction::Instruction;
+use solana_compute_budget::compute_budget_limits::ComputeBudgetLimits;
+use solana_message::v1::TransactionConfig;
 
 #[derive(Debug, Clone)]
 pub struct BufferWithReallocBudget {
@@ -13,10 +13,10 @@ impl BufferWithReallocBudget {
         self.base_budget + (self.per_realloc_ix * realloc_ixs_count)
     }
 
-    pub fn instructions(&self, realloc_ixs_count: usize) -> Vec<Instruction> {
+    pub fn config(&self, realloc_ixs_count: usize) -> TransactionConfig {
         let realloc_ixs_count = u32::try_from(realloc_ixs_count).unwrap_or(u32::MAX);
 
-        instructions(
+        transaction_config(
             self.total_budget(realloc_ixs_count),
             self.compute_unit_price,
         )
@@ -37,8 +37,8 @@ impl BufferWriteChunkBudget {
             .saturating_add(self.base_budget)
     }
 
-    pub fn instructions(&self, bytes_count: usize) -> Vec<Instruction> {
-        instructions(self.total_budget(bytes_count), self.compute_unit_price)
+    pub fn config(&self, bytes_count: usize) -> TransactionConfig {
+        transaction_config(self.total_budget(bytes_count), self.compute_unit_price)
     }
 }
 
@@ -73,9 +73,18 @@ impl ComputeBudgetConfig {
     }
 }
 
-fn instructions(compute_budget: u32, compute_unit_price: u64) -> Vec<Instruction> {
-    let compute_budget_ix = ComputeBudgetInstruction::set_compute_unit_limit(compute_budget);
-    let compute_unit_price_ix =
-        ComputeBudgetInstruction::set_compute_unit_price(compute_unit_price);
-    vec![compute_budget_ix, compute_unit_price_ix]
+pub(crate) fn transaction_config(compute_units: u32, compute_unit_price: u64) -> TransactionConfig {
+    let limits = ComputeBudgetLimits {
+        compute_unit_limit: compute_units,
+        compute_unit_price,
+        ..ComputeBudgetLimits::default()
+    };
+    // Task estimates don't know actual base-chain account or program sizes.
+    // Use the runtime default explicitly; omitting the v1 limit means zero.
+    // TODO: Use a better estimate of loaded account and program data, with
+    // headroom, instead of the maximum to reduce scheduler cost.
+    TransactionConfig::empty()
+        .with_priority_fee(limits.get_prioritization_fee())
+        .with_compute_unit_limit(compute_units)
+        .with_loaded_accounts_data_size_limit(limits.loaded_accounts_bytes.get())
 }

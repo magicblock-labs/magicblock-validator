@@ -19,11 +19,9 @@ use serde::de::DeserializeOwned;
 use signature_confirmer::{SignatureConfirmer, SignatureConfirmerConfig};
 use solana_account::Account;
 use solana_account_decoder_client_types::UiAccountEncoding;
-use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta};
 use solana_clock::Slot;
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
 use solana_hash::Hash;
-use solana_instruction_error::InstructionError;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::{nonblocking::rpc_client::RpcClient, rpc_client::SerializableTransaction};
 use solana_rpc_client_api::{
@@ -65,9 +63,6 @@ pub enum MagicBlockRpcClientError {
 
     #[error("Error getting slot: {0} ({0:?})")]
     GetSlot(Box<solana_rpc_client_api::client_error::Error>),
-
-    #[error("Error deserializing lookup table: {0}")]
-    LookupTableDeserialize(InstructionError),
 
     #[error("Error sending transaction: {0} ({0:?})")]
     SendTransaction(Box<solana_rpc_client_api::client_error::Error>),
@@ -132,7 +127,7 @@ impl MagicBlockRpcClientError {
         };
 
         let err = match self {
-            Self::LookupTableDeserialize(_) | Self::SentTransactionError(..) => return false,
+            Self::SentTransactionError(..) => return false,
             Self::CannotGetTransactionSignatureStatus(..)
             | Self::CannotConfirmTransactionSignatureStatus(..) => return true,
             Self::RpcClientError(err)
@@ -642,30 +637,6 @@ impl MagicblockRpcClient {
             }
         });
         Ok(try_join_all(futs).await?.into_iter().flatten().collect())
-    }
-
-    pub async fn get_lookup_table_meta(
-        &self,
-        pubkey: &Pubkey,
-    ) -> MagicBlockRpcClientResult<Option<LookupTableMeta>> {
-        let acc = self.get_account(pubkey).await?;
-        let Some(acc) = acc else { return Ok(None) };
-
-        let table = AddressLookupTable::deserialize(&acc.data)
-            .map_err(MagicBlockRpcClientError::LookupTableDeserialize)?;
-        Ok(Some(table.meta))
-    }
-
-    pub async fn get_lookup_table_addresses(
-        &self,
-        pubkey: &Pubkey,
-    ) -> MagicBlockRpcClientResult<Option<Vec<Pubkey>>> {
-        let acc = self.get_account(pubkey).await?;
-        let Some(acc) = acc else { return Ok(None) };
-
-        let table = AddressLookupTable::deserialize(&acc.data)
-            .map_err(MagicBlockRpcClientError::LookupTableDeserialize)?;
-        Ok(Some(table.addresses.to_vec()))
     }
 
     pub async fn request_airdrop(

@@ -47,10 +47,6 @@ impl TransactionExecutionError {
         }
     }
 
-    pub fn task_index(&self, task_instruction_offset: u8) -> Option<u8> {
-        self.instruction_index()?.checked_sub(task_instruction_offset)
-    }
-
     pub(super) fn instruction_index(&self) -> Option<u8> {
         match self {
             Self::CommitIDError(TransactionError::InstructionError(index, _), _)
@@ -83,7 +79,6 @@ impl TransactionExecutionError {
         err: TransactionError,
         signature: Option<Signature>,
         tasks: &[Task],
-        task_instruction_offset: u8,
     ) -> Result<Self, TransactionError> {
         // Commit Nonce order error
         const NONCE_OUT_OF_ORDER: u32 =
@@ -118,11 +113,7 @@ impl TransactionExecutionError {
                 let tx_err_helper = |instruction_err| -> TransactionError {
                     TransactionError::InstructionError(index, instruction_err)
                 };
-                let Some(action_index) = index.checked_sub(task_instruction_offset) else {
-                    return Err(tx_err_helper(instruction_err));
-                };
-
-                let Some(task) = tasks.get(action_index as usize) else {
+                let Some(task) = tasks.get(index as usize) else {
                     return Err(tx_err_helper(instruction_err));
                 };
 
@@ -192,7 +183,6 @@ impl metrics::LabelValue for TransactionExecutionError {
 
 pub(crate) struct IntentTransactionErrorMapper<'a> {
     pub tasks: &'a [Task],
-    pub task_instruction_offset: u8,
 }
 
 impl TransactionErrorMapper for IntentTransactionErrorMapper<'_> {
@@ -202,12 +192,7 @@ impl TransactionErrorMapper for IntentTransactionErrorMapper<'_> {
         error: TransactionError,
         signature: Option<Signature>,
     ) -> Result<Self::ExecutionError, TransactionError> {
-        TransactionExecutionError::try_from_transaction_error(
-            error,
-            signature,
-            self.tasks,
-            self.task_instruction_offset,
-        )
+        TransactionExecutionError::try_from_transaction_error(error, signature, self.tasks)
     }
 }
 

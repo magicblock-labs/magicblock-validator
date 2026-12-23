@@ -12,17 +12,15 @@ pub(super) async fn clean(
     authority: &Keypair,
     transaction_preparator: &dyn TransactionPreparator,
     mut resources: Vec<CleanupResources>,
-    close_buffers: bool,
 ) -> Result<(), BufferExecutionError> {
-    // Retries can prepare the same buffer again. Close it once, but release
-    // every ALT reservation, even when separate attempts used identical keys.
+    // Retries can prepare the same buffer again. Close it once.
     let mut buffers = HashSet::new();
     for resources in &mut resources {
         resources.buffers.retain(|task| buffers.insert((task.pubkey, task.commit_id)));
     }
-    let cleanup_futs = resources.iter().map(|to_cleanup| {
-        transaction_preparator.cleanup_resources(authority, to_cleanup, close_buffers)
-    });
+    let cleanup_futs = resources
+        .iter()
+        .map(|to_cleanup| transaction_preparator.cleanup_resources(authority, to_cleanup));
 
     join_all(cleanup_futs)
         .await

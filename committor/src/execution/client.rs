@@ -32,7 +32,10 @@ use crate::{
         },
         worker::Retry,
     },
-    shared::tasks::{Task, utils::TransactionUtils},
+    shared::{
+        compute_budget::transaction_config,
+        tasks::{Task, utils::TransactionUtils},
+    },
 };
 
 pub(super) struct SignedTransaction {
@@ -76,9 +79,11 @@ impl IntentExecutionClient {
     ) -> IntentExecutorResult<()> {
         let instruction =
             delegation_program_api::instruction_builder::finalize(authority.pubkey(), account);
-        let budgets = TransactionUtils::budget_instructions(120_000, self.compute_unit_price, 0);
-        let mut message =
-            TransactionUtils::assemble_tx_raw(authority, &[instruction], &budgets, &[])?.message;
+        let mut message = TransactionUtils::message(
+            &authority.pubkey(),
+            &[instruction],
+            transaction_config(120_000, self.compute_unit_price),
+        )?;
         retry.reset();
         loop {
             let signed = self.sign(authority, message, retry).await?;
@@ -281,17 +286,8 @@ pub(super) fn map_send_error(
     if err.is_transaction_too_large() {
         return TransactionExecutionError::TransactionTooLargeError(err.into());
     }
-    let (tasks, task_instruction_offset) = match signed {
-        Some((tx, tasks)) if !matches!(tx.message, VersionedMessage::V1(_)) => {
-            (tasks, TransactionUtils::COMPUTE_BUDGET_INSTRUCTION_COUNT)
-        }
-        Some((_, tasks)) => (tasks, 0),
-        None => (&[][..], 0),
-    };
-    map_magicblock_client_error(
-        &IntentTransactionErrorMapper { tasks, task_instruction_offset },
-        err,
-    )
+    let tasks = signed.map_or(&[][..], |(_, tasks)| tasks);
+    map_magicblock_client_error(&IntentTransactionErrorMapper { tasks }, err)
 }
 
 #[cfg(test)]
@@ -310,12 +306,6 @@ mod tests {
                 true,
             ),
             (send_transaction_error("connection reset"), false),
-            (
-                MagicBlockRpcClientError::LookupTableDeserialize(
-                    solana_instruction_error::InstructionError::GenericError,
-                ),
-                false,
-            ),
         ] {
             assert_eq!(
                 matches!(

@@ -1,5 +1,5 @@
 use ::metrics::metrics::LabelValue;
-use delegation_program_api::{AccountSizeClass, args::CallHandlerArgs};
+use delegation_program_api::args::CallHandlerArgs;
 use mbv_core::intent::{BaseAction, BaseActionCallback};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
@@ -20,10 +20,6 @@ pub enum Task {
 }
 
 impl Task {
-    pub fn involved_accounts(&self, validator: &Pubkey) -> Vec<Pubkey> {
-        self.instruction(validator).accounts.iter().map(|meta| meta.pubkey).collect()
-    }
-
     pub fn instruction(&self, validator: &Pubkey) -> Instruction {
         match self {
             Self::CommitFinalize(value) => value.instruction(validator),
@@ -45,24 +41,6 @@ impl Task {
             Self::CommitFinalize(value) => value.compute_units(),
             Self::BaseAction(value) => value.compute_units(),
             Self::Undelegate(_) => 120_000,
-        }
-    }
-
-    pub fn accounts_size_budget(&self) -> u32 {
-        match self {
-            Self::CommitFinalize(value) => value.accounts_size_budget(),
-            Self::BaseAction(value) => value.accounts_size_budget(),
-            Self::Undelegate(value) => {
-                if value.include_undelegation_request {
-                    delegation_program_api::instruction_builder::undelegate_with_request_size_budget(
-                        AccountSizeClass::Huge,
-                    )
-                } else {
-                    delegation_program_api::instruction_builder::undelegate_size_budget(
-                        AccountSizeClass::Huge,
-                    )
-                }
-            }
         }
     }
 }
@@ -170,27 +148,6 @@ impl BaseActionTask {
             BaseActionTask::V2(value) => value.action.callback.is_some(),
         }
     }
-
-    pub fn accounts_size_budget(&self) -> u32 {
-        let action = self.action();
-        // assume all other accounts are Small accounts.
-        let other_accounts_budget =
-            action.account_metas_per_program.len() as u32 * AccountSizeClass::Small.size_budget();
-
-        match self {
-            Self::V1(_) => delegation_program_api::instruction_builder::call_handler_size_budget(
-                AccountSizeClass::Medium,
-                other_accounts_budget,
-            ),
-            Self::V2(_) => {
-                delegation_program_api::instruction_builder::call_handler_v2_size_budget(
-                    AccountSizeClass::Medium,
-                    AccountSizeClass::Medium,
-                    other_accounts_budget,
-                )
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -282,23 +239,19 @@ mod tests {
     use delegation_program_api::{
         discriminator::DlpDiscriminator, pda::undelegation_request_pda_from_delegated_account,
     };
-    use mbv_core::intent::ProgramArgs;
-    use solana_compute_budget_interface::ComputeBudgetInstruction;
-    use solana_keypair::Keypair;
-    use solana_signer::Signer;
-    use solana_transaction::Transaction;
-    use tracing::info;
+    use mbv_core::intent::{
+        ProgramArgs,
+        limits::{MAX_BASE_LAYER_TX_ACCOUNT_LOCKS, wire_size},
+    };
 
     use super::*;
-    use crate::{
-        shared::{
-            tasks::{
-                buffer_task::BufferCleanup, task_strategist::TransactionStrategy,
-                utils::TransactionUtils,
-            },
-            transaction::{MAX_TRANSACTION_WIRE_SIZE, serialized_transaction_size},
+    use crate::shared::{
+        compute_budget::transaction_config,
+        tasks::{
+            buffer_task::BufferCleanup, task_strategist::TransactionStrategy,
+            utils::TransactionUtils,
         },
-        test_utils,
+        transaction::MAX_TRANSACTION_V1_WIRE_SIZE,
     };
 
     /// Only A-to-A responses reach the signing scheduler, even for persisted
@@ -374,43 +327,20 @@ mod tests {
 
     #[test]
     fn test_close_buffer_limit() {
-        test_utils::init_test_logger();
-
-        let authority = Keypair::new();
-
-        // Budget ixs (fixed)
-        let compute_budget_ix = ComputeBudgetInstruction::set_compute_unit_limit(30_000);
-        let compute_unit_price_ix = ComputeBudgetInstruction::set_compute_unit_price(101);
-
-        // Each task unique: commit_id increments; pubkey is new_unique each time
-        let base_commit_id = 101u64;
-        let ixs_iter = (0..BufferCleanup::MAX_PER_TRANSACTION).map(|i| {
-            let task = BufferCleanup {
-                commit_id: base_commit_id + i as u64,
-                pubkey: Pubkey::new_unique(),
-            };
-            task.instruction(&authority.pubkey())
-        });
-
-        let mut ixs: Vec<_> =
-            [compute_budget_ix, compute_unit_price_ix].into_iter().chain(ixs_iter).collect();
-        ixs.push(TransactionUtils::uniqueness_noop_instruction(42));
-
-        let tx = Transaction::new_with_payer(&ixs, Some(&authority.pubkey()));
-        let tx_size = serialized_transaction_size(&tx);
-        info!(transaction_size = tx_size, "Cleanup task transaction size");
-        assert!(tx_size <= MAX_TRANSACTION_WIRE_SIZE);
-
-        // One more unique task should overflow
-        let overflow_task = BufferCleanup {
-            commit_id: base_commit_id + BufferCleanup::MAX_PER_TRANSACTION as u64,
-            pubkey: Pubkey::new_unique(),
-        };
-        let uniqueness_noop = ixs.pop().expect("uniqueness noop");
-        ixs.push(overflow_task.instruction(&authority.pubkey()));
-        ixs.push(uniqueness_noop);
-
-        let tx = Transaction::new_with_payer(&ixs, Some(&authority.pubkey()));
-        assert!(serialized_transaction_size(&tx) > MAX_TRANSACTION_WIRE_SIZE);
+        let authority = Pubkey::new_unique();
+        let mut instructions: Vec<_> = (0..BufferCleanup::MAX_PER_TRANSACTION as u64)
+            .map(|commit_id| {
+                BufferCleanup {
+                    commit_id,
+                    pubkey: Pubkey::new_unique(),
+                }
+                .instruction(&authority)
+            })
+            .collect();
+        instructions.push(TransactionUtils::uniqueness_noop_instruction(42));
+        let message =
+            TransactionUtils::message(&authority, &instructions, transaction_config(0, 0)).unwrap();
+        assert!(message.static_account_keys().len() <= MAX_BASE_LAYER_TX_ACCOUNT_LOCKS);
+        assert!(wire_size(message) <= MAX_TRANSACTION_V1_WIRE_SIZE);
     }
 }

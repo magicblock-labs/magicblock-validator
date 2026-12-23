@@ -2,50 +2,24 @@ use std::collections::{BinaryHeap, HashSet};
 
 use mbv_core::intent::{
     BaseActionCallback,
-    limits::{MAX_BASE_LAYER_TX_ACCOUNT_LOCKS, resolved_account_lock_count},
+    limits::{MAX_BASE_LAYER_TX_ACCOUNT_LOCKS, wire_size},
 };
-use solana_keypair::Keypair;
 use solana_message::CompileError;
 use solana_pubkey::Pubkey;
-use solana_signer::{Signer, SignerError};
 
 use crate::shared::{
     tasks::{BaseActionTask, Task, utils::TransactionUtils},
-    transaction::{
-        MAX_TRANSACTION_V1_WIRE_SIZE, MAX_TRANSACTION_WIRE_SIZE, serialized_transaction_size,
-    },
+    transaction::MAX_TRANSACTION_V1_WIRE_SIZE,
 };
 
 #[derive(Default, Clone)]
 pub(crate) struct TransactionStrategy {
     pub tasks: Vec<Task>,
-    pub lookup_tables_keys: Vec<Pubkey>,
     // TODO(edwin): remove this
     pub uniqueness_nonce: Option<u64>,
 }
 
 impl TransactionStrategy {
-    pub(crate) fn task_instruction_offset(&self) -> u8 {
-        if self.uses_alts() {
-            TransactionUtils::COMPUTE_BUDGET_INSTRUCTION_COUNT
-        } else {
-            0
-        }
-    }
-
-    /// In case old strategy used ALTs recalculate old value
-    /// NOTE: this can be used when full revaluation is unnecessary, like:
-    /// some tasks were reset, number of tasks didn't increase
-    pub(crate) fn refresh_lookup_table_keys(&mut self, authority: &Pubkey) {
-        if self.uses_alts() {
-            self.lookup_tables_keys = TaskStrategist::collect_lookup_table_keys(
-                authority,
-                &self.tasks,
-                self.uniqueness_nonce,
-            );
-        }
-    }
-
     /// Extracts callbacks from actions
     pub(crate) fn extract_action_callbacks(&mut self) -> Vec<BaseActionCallback> {
         self.tasks
@@ -60,10 +34,9 @@ impl TransactionStrategy {
     }
 
     /// Removes failed actions and returns their callbacks.
-    pub(crate) fn remove_actions(&mut self, authority: &Pubkey) -> Vec<BaseActionCallback> {
+    pub(crate) fn remove_actions(&mut self) -> Vec<BaseActionCallback> {
         let callbacks = self.extract_action_callbacks();
         self.tasks.retain(|task| !matches!(task, Task::BaseAction(_)));
-        self.refresh_lookup_table_keys(authority);
         callbacks
     }
 
@@ -77,22 +50,11 @@ impl TransactionStrategy {
             )
             .any(BaseActionTask::has_callback)
     }
-
-    pub(crate) fn uses_alts(&self) -> bool {
-        !self.lookup_tables_keys.is_empty()
-    }
 }
 
 pub(crate) struct TransactionPlan {
     pub current: TransactionStrategy,
     pub follow_up: Option<TransactionStrategy>,
-}
-
-impl TransactionPlan {
-    pub(crate) fn uses_alts(&self) -> bool {
-        self.current.uses_alts()
-            || self.follow_up.as_ref().is_some_and(TransactionStrategy::uses_alts)
-    }
 }
 
 impl From<TransactionStrategy> for TransactionPlan {
@@ -133,33 +95,12 @@ impl TaskStrategist {
 
         // Keep the original groups available if the combined transaction won't fit.
         let combined_tasks = [commit_tasks.as_slice(), follow_up_tasks.as_slice()].concat();
-        let combined_plan =
-            match TaskStrategist::build_strategy(combined_tasks, authority, uniqueness_nonce) {
-                Ok(strategy) => TransactionPlan::from(strategy),
-                Err(TaskStrategistError::FailedToFit) => {
-                    // Split the tasks when they do not fit together.
-                    return Self::build_split_plan(
-                        commit_tasks,
-                        follow_up_tasks,
-                        authority,
-                        uniqueness_nonce,
-                    );
-                }
-                Err(TaskStrategistError::Signer(err)) => {
-                    return Err(err.into());
-                }
-                Err(err @ TaskStrategistError::Compile(_)) => return Err(err),
-            };
-
-        // If ALTs aren't used then we sure this will be optimal - return
-        if !combined_plan.uses_alts() {
-            return Ok(combined_plan);
+        match Self::build_strategy(combined_tasks, authority, uniqueness_nonce) {
+            Err(TaskStrategistError::FailedToFit) => {
+                Self::build_split_plan(commit_tasks, follow_up_tasks, authority, uniqueness_nonce)
+            }
+            result => result.map(Into::into),
         }
-
-        // Prefer splitting when it avoids waiting for ALT activation.
-        let split_plan =
-            Self::build_split_plan(commit_tasks, follow_up_tasks, authority, uniqueness_nonce)?;
-        if split_plan.uses_alts() { Ok(combined_plan) } else { Ok(split_plan) }
     }
 
     pub(crate) fn build_split_plan(
@@ -185,80 +126,18 @@ impl TaskStrategist {
     /// Returns [`TransactionStrategy`] for tasks
     /// Returns Error if all optimizations weren't enough
     pub(crate) fn build_strategy(
-        tasks: Vec<Task>,
+        mut tasks: Vec<Task>,
         validator: &Pubkey,
         uniqueness_nonce: Option<u64>,
     ) -> TaskStrategistResult<TransactionStrategy> {
-        let mut optimized_tasks = tasks.clone();
-        let optimized_tx_size =
-            Self::try_optimize_tx_size_if_needed(&mut optimized_tasks, uniqueness_nonce)?;
-        if optimized_tx_size <= MAX_TRANSACTION_V1_WIRE_SIZE
-            && Self::v1_account_lock_count(&optimized_tasks, validator, uniqueness_nonce)
-                <= MAX_BASE_LAYER_TX_ACCOUNT_LOCKS
+        let tx_size = Self::try_optimize_tx_size_if_needed(&mut tasks, validator, uniqueness_nonce);
+        if tx_size > MAX_TRANSACTION_V1_WIRE_SIZE
+            || Self::v1_account_lock_count(&tasks, validator, uniqueness_nonce)
+                > MAX_BASE_LAYER_TX_ACCOUNT_LOCKS
         {
-            return Ok(TransactionStrategy {
-                tasks: optimized_tasks,
-                lookup_tables_keys: vec![],
-                uniqueness_nonce,
-            });
-        }
-        let optimized_tasks = if Self::attempt_lookup_tables(&tasks, uniqueness_nonce) {
-            tasks
-        } else if Self::attempt_lookup_tables(&optimized_tasks, uniqueness_nonce) {
-            optimized_tasks
-        } else {
             return Err(TaskStrategistError::FailedToFit);
-        };
-        let lookup_tables_keys =
-            Self::collect_lookup_table_keys(validator, &optimized_tasks, uniqueness_nonce);
-        Ok(TransactionStrategy {
-            tasks: optimized_tasks,
-            lookup_tables_keys,
-            uniqueness_nonce,
-        })
-    }
-
-    /// Attempt to use ALTs for ALL keys in tx
-    /// Returns `true` if ALTs make tx fit, otherwise `false`
-    /// TODO(edwin): optimize to use only necessary amount of pubkeys
-    pub(crate) fn attempt_lookup_tables(tasks: &[Task], uniqueness_nonce: Option<u64>) -> bool {
-        let placeholder = Keypair::new();
-        let dummy_lookup_tables = TransactionUtils::dummy_lookup_table(
-            &Self::collect_lookup_table_keys(&placeholder.pubkey(), tasks, uniqueness_nonce),
-        );
-
-        // Assemble through the same path used for the real transaction so
-        // fit decisions cannot diverge from the assembled message.
-        match TransactionUtils::assemble_tasks_tx_with_uniqueness_nonce(
-            &placeholder,
-            tasks,
-            u64::default(),
-            &dummy_lookup_tables,
-            uniqueness_nonce,
-        ) {
-            Ok(tx) => {
-                resolved_account_lock_count(&tx.message) <= MAX_BASE_LAYER_TX_ACCOUNT_LOCKS
-                    && serialized_transaction_size(&tx) <= MAX_TRANSACTION_WIRE_SIZE
-            }
-            // Transaction doesn't fit, see CompileError
-            Err(_) => false,
         }
-    }
-
-    pub(crate) fn collect_lookup_table_keys(
-        authority: &Pubkey,
-        tasks: &[Task],
-        uniqueness_nonce: Option<u64>,
-    ) -> Vec<Pubkey> {
-        let budgets = TransactionUtils::tasks_compute_units(tasks, uniqueness_nonce);
-        let size_budgets = TransactionUtils::tasks_accounts_size_budget(tasks);
-        let mut service_instructions =
-            TransactionUtils::budget_instructions(budgets, u64::default(), size_budgets).to_vec();
-        if let Some(nonce) = uniqueness_nonce {
-            service_instructions.push(TransactionUtils::uniqueness_noop_instruction(nonce));
-        }
-
-        TransactionUtils::unique_involved_pubkeys(tasks, authority, &service_instructions)
+        Ok(TransactionStrategy { tasks, uniqueness_nonce })
     }
 
     fn v1_account_lock_count(
@@ -280,39 +159,30 @@ impl TaskStrategist {
     }
 
     /// Optimizes tasks to fit the v1 wire limit.
-    /// Returns Ok(size of tx after optimizations) else Err(SignerError).
+    /// Returns the size of the tx after optimizations.
     /// Note that the returned size, though possibly optimized one, may still not be under
     /// the v1 wire limit. The caller needs to check and make decision accordingly.
     fn try_optimize_tx_size_if_needed(
         tasks: &mut [Task],
+        authority: &Pubkey,
         uniqueness_nonce: Option<u64>,
-    ) -> Result<usize, SignerError> {
-        // Get initial transaction size
+    ) -> usize {
+        // Include the constant-size uniqueness noop so fit decisions
+        // match the assembled transaction.
         let calculate_tx_length = |tasks: &[Task]| {
-            // Include the constant-size uniqueness noop so fit decisions
-            // match the assembled transaction.
-            match TransactionUtils::assemble_tasks_v1_tx_with_uniqueness_nonce(
-                &Keypair::new(), // placeholder
-                tasks,
-                u64::default(), // placeholder
-                uniqueness_nonce,
-            ) {
-                Ok(tx) => Ok(serialized_transaction_size(&tx)),
-                Err(TaskStrategistError::FailedToFit) => Ok(usize::MAX),
-                Err(TaskStrategistError::Compile(_)) => Ok(usize::MAX),
-                Err(TaskStrategistError::Signer(err)) => Err(err),
-            }
+            TransactionUtils::tasks_message(authority, tasks, 0, uniqueness_nonce)
+                .map_or(usize::MAX, wire_size)
         };
 
         // Get initial transaction size
-        let mut current_tx_length = calculate_tx_length(tasks)?;
+        let mut current_tx_length = calculate_tx_length(tasks);
 
         if current_tx_length <= MAX_TRANSACTION_V1_WIRE_SIZE {
-            return Ok(current_tx_length);
+            return current_tx_length;
         }
 
         // Create heap size -> index
-        let ixs = TransactionUtils::tasks_instructions(&Pubkey::new_unique(), tasks);
+        let ixs = TransactionUtils::tasks_instructions(authority, tasks);
         // Possible serialization failures are possible only due to size in our case
         // In that case we set size to max
         let sizes = ixs
@@ -334,11 +204,11 @@ impl TaskStrategist {
 
             if tasks[index].try_use_buffer() {
                 // Buffer delivery is the only conversion, so each task needs one attempt.
-                current_tx_length = calculate_tx_length(tasks)?;
+                current_tx_length = calculate_tx_length(tasks);
             }
         }
 
-        Ok(current_tx_length)
+        current_tx_length
     }
 }
 
@@ -348,8 +218,6 @@ pub enum TaskStrategistError {
     FailedToFit,
     #[error("Failed to compile transaction: {0}")]
     Compile(#[from] CompileError),
-    #[error("SignerError: {0}")]
-    Signer(#[from] SignerError),
 }
 
 pub(crate) type TaskStrategistResult<T, E = TaskStrategistError> = Result<T, E>;
@@ -366,6 +234,7 @@ mod tests {
     };
     use program::args::ShortAccountMeta;
     use solana_account::Account;
+    use solana_message::VersionedMessage;
     use solana_pubkey::Pubkey;
 
     use super::*;
@@ -460,7 +329,6 @@ mod tests {
             TaskStrategist::build_strategy(tasks, &validator, None).expect("Should build strategy");
 
         assert_eq!(strategy.tasks.len(), 1);
-        assert!(strategy.lookup_tables_keys.is_empty());
     }
 
     #[test]
@@ -494,7 +362,6 @@ mod tests {
             commit_delivery(&strategy.tasks[0]),
             CommitDelivery::StateInBuffer
         ));
-        assert!(strategy.lookup_tables_keys.is_empty());
     }
 
     #[test]
@@ -576,7 +443,7 @@ mod tests {
 
     #[test]
     fn test_build_strategy_creates_multiple_buffers() {
-        // TODO: ALSO MAX NUM WITH PURE BUFFER commits, no alts
+        // TODO: ALSO MAX NUM WITH PURE BUFFER commits
         const NUM_COMMITS: u64 = 3;
 
         let validator = Pubkey::new_unique();
@@ -597,7 +464,6 @@ mod tests {
                 CommitDelivery::StateInBuffer
             ));
         }
-        assert!(strategy.lookup_tables_keys.is_empty());
     }
 
     #[test]
@@ -661,32 +527,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_strategy_rejects_v0_alts_over_account_lock_limit() {
-        let validator = Pubkey::new_unique();
-        let action: BaseActionTask = BaseActionTaskV1 {
-            action: BaseAction {
-                id: 0,
-                destination_program: Pubkey::new_unique(),
-                source_program: None,
-                escrow_authority: Pubkey::new_unique(),
-                account_metas_per_program: (0..65)
-                    .map(|_| ShortAccountMeta {
-                        pubkey: Pubkey::new_unique(),
-                        is_writable: false,
-                    })
-                    .collect(),
-                data_per_program: ProgramArgs { data: vec![], escrow_index: 0 },
-                compute_units: 30_000,
-                callback: None,
-            },
-        }
-        .into();
-
-        let result = TaskStrategist::build_strategy(vec![action.into()], &validator, None);
-        assert!(matches!(result, Err(TaskStrategistError::FailedToFit)));
-    }
-
-    #[test]
     fn test_build_strategy_fails_when_cant_fit() {
         const NUM_COMMITS: u64 = 23;
 
@@ -707,29 +547,26 @@ mod tests {
     /// Proves uniqueness no-ops have distinct data and a budget even without settlement tasks.
     #[test]
     fn test_uniqueness_nonce_renders_distinct_noop_instruction() {
-        use solana_transaction::versioned::VersionedTransaction;
-
         let noop_program = solana_pubkey::pubkey!("noopb9bkMVfRPU8AsbpTUg8AQkHtKwMYZiFUjNRtMmV");
-        let authority = Keypair::new();
+        let authority = Pubkey::new_unique();
         assert_eq!(TransactionUtils::tasks_compute_units(&[], None), 0);
         assert!(TransactionUtils::tasks_compute_units(&[], Some(1)) > 0);
         let assemble = |nonce: Option<u64>| {
-            TransactionUtils::assemble_tasks_tx_with_uniqueness_nonce(
+            TransactionUtils::tasks_message(
                 &authority,
                 &[create_test_commit_task(1, 100, 0).into()],
                 u64::default(),
-                &[],
                 nonce,
             )
             .expect("assembles")
         };
 
         let without_nonce = assemble(None);
-        assert!(!without_nonce.message.static_account_keys().contains(&noop_program));
+        assert!(!without_nonce.static_account_keys().contains(&noop_program));
 
-        let extract_noop_data = |tx: &VersionedTransaction| {
-            let keys = tx.message.static_account_keys();
-            tx.message
+        let extract_noop_data = |message: &VersionedMessage| {
+            let keys = message.static_account_keys();
+            message
                 .instructions()
                 .iter()
                 .find(|ix| keys[ix.program_id_index as usize] == noop_program)
@@ -749,7 +586,8 @@ mod tests {
             create_test_commit_task(3, 5000, 0).into(), // Larger task
         ];
 
-        let _ = TaskStrategist::try_optimize_tx_size_if_needed(&mut tasks, None);
+        let _ =
+            TaskStrategist::try_optimize_tx_size_if_needed(&mut tasks, &Pubkey::new_unique(), None);
         // The larger task should have been optimized first
         assert!(matches!(
             commit_delivery(&tasks[0]),
@@ -785,7 +623,6 @@ mod tests {
                 Task::Undelegate(_),
             ] if matches!(task.delivery, CommitDelivery::StateInBuffer)
         ));
-        assert!(strategy.lookup_tables_keys.is_empty());
     }
 
     #[tokio::test]
@@ -935,7 +772,6 @@ mod tests {
                     .unwrap();
             assert!(plan.follow_up.is_none());
             let strategy = plan.current;
-            assert!(!strategy.uses_alts());
             let Task::CommitFinalize(task) = &strategy.tasks[1] else {
                 panic!("format fallback must retain CommitFinalize");
             };

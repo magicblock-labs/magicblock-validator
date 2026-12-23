@@ -10,8 +10,6 @@ use nucleus::shutdown::{ShutdownHandle, ShutdownReason};
 use parking_lot::Mutex;
 use rpc_client::MagicblockRpcClient;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
-use solana_signer::Signer;
-use table_mania::{GarbageCollectorConfig, TableMania};
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -39,7 +37,6 @@ pub struct CommittorService {
     intake: IntentIntake,
     executor: IntentExecutor,
     context: Arc<ExecutionContext>,
-    tables: TableMania,
 }
 
 impl CommittorService {
@@ -58,7 +55,6 @@ impl CommittorService {
             chain_slot,
             config.websocket_uri,
         );
-        let tables = TableMania::new(rpc.clone(), engine.signer().pubkey());
         let task_info_provider = Arc::new(RpcTaskInfoProvider::new(rpc.clone()));
         let outbox = Arc::new(InternalOutboxClient::new(engine.clone()));
         let backlog = Arc::new(Mutex::new(AccountsDbIntentBacklog::new(engine.clone())));
@@ -70,11 +66,7 @@ impl CommittorService {
                 rpc.clone(),
                 config.compute_budget_config.compute_unit_price,
             ),
-            transaction_preparator: Arc::new(Preparator::new(
-                rpc,
-                tables.clone(),
-                config.compute_budget_config,
-            )),
+            transaction_preparator: Arc::new(Preparator::new(rpc, config.compute_budget_config)),
             task_info_provider: task_info_provider.clone(),
             outbox_client: outbox.clone(),
             actions_callback_executor: callbacks,
@@ -97,25 +89,13 @@ impl CommittorService {
             }),
             slot_interval: config.slot_interval,
         };
-        Self {
-            intake,
-            executor,
-            context,
-            tables,
-        }
+        Self { intake, executor, context }
     }
 
     pub async fn run(self, shutdown: ShutdownHandle) -> ShutdownReason {
         let stop = shutdown.child();
         let _cancel_on_drop = self.context.cancel.clone().drop_guard();
         let _stop_on_drop = stop.clone().drop_guard();
-        let tables = self.tables.clone();
-        let engine = self.context.engine.clone();
-        let mut gc = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-            tables
-                .run_garbage_collector(engine.signer(), GarbageCollectorConfig::default())
-                .await;
-        }));
         let mut workers = JoinSet::new();
         let executor_stop = stop.clone();
         workers.spawn(async move {
@@ -133,26 +113,20 @@ impl CommittorService {
                 } => result,
             }
         });
-        let mut reason = tokio::select! {
+        let reason = tokio::select! {
             biased;
             _ = stop.cancelled() => ShutdownReason::Signalled,
             result = workers.join_next() => worker_reason(result),
-            result = &mut gc => worker_reason(Some(result.map(|_| Ok(())))),
         };
         stop.cancel();
-        reason = reason.combine(
+        reason.combine(
             drain_workers(
                 &mut workers,
                 &self.context.maintenance,
                 &self.context.cancel,
             )
             .await,
-        );
-        if !gc.is_finished() {
-            gc.abort();
-            let _ = gc.await;
-        }
-        reason
+        )
     }
 }
 

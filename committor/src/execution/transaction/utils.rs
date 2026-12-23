@@ -175,24 +175,20 @@ pub(in crate::execution) fn requires_uniqueness_nonce(commit_tasks: &[Task]) -> 
 
 /// Handles undelegation error, stripping away actions
 pub(in crate::execution) fn handle_undelegation_error(
-    authority: &Pubkey,
     strategy: &mut TransactionStrategy,
     position: usize,
 ) -> Vec<BaseActionCallback> {
-    let callbacks = strategy
+    strategy
         .tasks
         .drain(position..)
         .filter_map(|task| match task {
             Task::BaseAction(mut action) => action.extract_callback(),
             _ => None,
         })
-        .collect();
-    strategy.refresh_lookup_table_keys(authority);
-    callbacks
+        .collect()
 }
 
 pub(in crate::execution) fn handle_actions_result<A>(
-    authority: &Pubkey,
     callback_scheduler: &A,
     execution_report: &mut IntentExecutionReport,
     transaction_strategy: &mut TransactionStrategy,
@@ -207,7 +203,7 @@ pub(in crate::execution) fn handle_actions_result<A>(
         // It could also be triggered prior
         // In order to give simple contract to user we keep actions in both cases
         Ok(()) | Err(ActionError::TimeoutError) => transaction_strategy.extract_action_callbacks(),
-        _ => transaction_strategy.remove_actions(authority),
+        _ => transaction_strategy.remove_actions(),
     };
     if !callbacks.is_empty() {
         let result = callback_scheduler.schedule(callbacks, signature, result);

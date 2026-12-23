@@ -48,7 +48,6 @@ use crate::{
 };
 
 pub(super) const ACCOUNT: Pubkey = Pubkey::new_from_array([7; 32]);
-pub(super) const RESERVED_ALT_KEY: Pubkey = Pubkey::new_from_array([9; 32]);
 
 pub(super) fn send_transaction_error(message: &str) -> MagicBlockRpcClientError {
     MagicBlockRpcClientError::SendTransaction(Box::new(RpcClientError {
@@ -149,7 +148,7 @@ pub(super) struct RecordingPreparator {
     pub steps: Arc<Mutex<VecDeque<Preparation>>>,
     pub prepared: Arc<Mutex<Vec<Vec<Task>>>>,
     pub uniqueness_nonces: Arc<Mutex<Vec<Option<u64>>>>,
-    pub cleaned: Arc<Mutex<Vec<(CleanupResources, bool)>>>,
+    pub cleaned: Arc<Mutex<Vec<CleanupResources>>>,
 }
 
 #[async_trait]
@@ -162,8 +161,6 @@ impl TransactionPreparator for RecordingPreparator {
     ) -> PreparatorResult<VersionedMessage> {
         self.prepared.lock().unwrap().push(strategy.tasks.clone());
         self.uniqueness_nonces.lock().unwrap().push(strategy.uniqueness_nonce);
-        // Represent a reservation made before preparation succeeds or fails.
-        cleanup.alt_reservation.insert(RESERVED_ALT_KEY);
         cleanup.uniqueness_nonce = strategy.uniqueness_nonce;
         cleanup.buffers = strategy
             .tasks
@@ -178,21 +175,9 @@ impl TransactionPreparator for RecordingPreparator {
             Preparation::Fail => Err(TransactionPreparatorError::FailedToFit),
             Preparation::Wait => futures_util::future::pending().await,
             Preparation::Ready => {
-                let mut instructions = TransactionUtils::budget_instructions(
-                    TransactionUtils::tasks_compute_units(
-                        &strategy.tasks,
-                        strategy.uniqueness_nonce,
-                    ),
-                    0,
-                    TransactionUtils::tasks_accounts_size_budget(&strategy.tasks),
-                )
-                .to_vec();
-                instructions.extend(TransactionUtils::tasks_instructions(
-                    &authority.pubkey(),
-                    &strategy.tasks,
-                ));
-                // The RPC mock decodes legacy messages. Keep the same budget
-                // instruction offset used by production versioned messages.
+                let instructions =
+                    TransactionUtils::tasks_instructions(&authority.pubkey(), &strategy.tasks);
+                // The RPC mock decodes legacy messages.
                 Ok(VersionedMessage::Legacy(Message::new(
                     &instructions,
                     Some(&authority.pubkey()),
@@ -205,9 +190,8 @@ impl TransactionPreparator for RecordingPreparator {
         &self,
         _: &Keypair,
         resources: &CleanupResources,
-        close_buffers: bool,
     ) -> DeliveryPreparatorResult<(), BufferExecutionError> {
-        self.cleaned.lock().unwrap().push((resources.clone(), close_buffers));
+        self.cleaned.lock().unwrap().push(resources.clone());
         Ok(())
     }
 }

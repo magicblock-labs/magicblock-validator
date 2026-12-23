@@ -167,7 +167,7 @@ impl IntentRunner for ExecutionContext {
                 _ = ctx.cancel.cancelled() => {},
                 _ = async {
                     let cleanup = async {
-                        if let Err(err) = cleanup::clean(ctx.signer(), ctx.transaction_preparator.as_ref(), resources, close_buffers).await {
+                        if close_buffers && let Err(err) = cleanup::clean(ctx.signer(), ctx.transaction_preparator.as_ref(), resources).await {
                             tracing::error!(error = ?err, "Failed to clean up intent resources");
                         }
                     };

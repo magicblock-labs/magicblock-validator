@@ -36,7 +36,6 @@ impl super::runner::TransactionExecutor<'_> {
             TransactionExecutionError::ActionsError(error, signature) => {
                 self.record_repair(Repair::DropActions, err, None);
                 handle_actions_result(
-                    &self.ctx.signer().pubkey(),
                     self.ctx.actions_callback_executor.as_ref(),
                     self.report,
                     &mut self.current,
@@ -47,7 +46,7 @@ impl super::runner::TransactionExecutor<'_> {
             // Reserved IDs cannot be renumbered. A rejected commit stays pending;
             // recorded signatures are resolved by the normal resume path.
             TransactionExecutionError::UnfinalizedAccountError(_, _) if can_repair_commits => {
-                let task_index = err.task_index(self.current.task_instruction_offset());
+                let task_index = err.instruction_index();
                 let Some(Task::CommitFinalize(task)) =
                     task_index.and_then(|index| self.current.tasks.get(index as usize))
                 else {
@@ -79,11 +78,7 @@ impl super::runner::TransactionExecutor<'_> {
                 };
                 self.record_repair(Repair::TruncateUndelegation, err, Some(first_undelegation));
                 // Report only discarded actions; retained actions still need to execute.
-                let callbacks = handle_undelegation_error(
-                    &self.ctx.signer().pubkey(),
-                    &mut self.current,
-                    first_undelegation,
-                );
+                let callbacks = handle_undelegation_error(&mut self.current, first_undelegation);
                 if !callbacks.is_empty() {
                     self.report.add_callback_report(
                         self.ctx.actions_callback_executor.as_ref().schedule(
@@ -106,7 +101,7 @@ impl super::runner::TransactionExecutor<'_> {
         truncate_at: Option<usize>,
     ) {
         settlement::repair(repair);
-        let task_index = error.task_index(self.current.task_instruction_offset());
+        let task_index = error.instruction_index();
         let task = task_index.and_then(|index| self.current.tasks.get(usize::from(index)));
         let (action_id, account, program, nonce) = match task {
             Some(Task::BaseAction(task)) => {

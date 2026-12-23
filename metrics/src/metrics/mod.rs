@@ -34,9 +34,6 @@ const MILLIS_10_90: [f64; 9] = [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 
 const MILLIS_100_900: [f64; 9] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
 const SECONDS_1_9: [f64; 9] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
 
-const SETTLEMENT_PATH_NATIVE: &str = "native";
-const SETTLEMENT_PATH_ALT: &str = "alt";
-
 lazy_static::lazy_static! {
     pub (crate) static ref REGISTRY: Registry = Registry::new_custom(Some("mbv".to_string()), None).unwrap();
 
@@ -377,12 +374,9 @@ lazy_static::lazy_static! {
         "committor_intent_cu_usage_gauge", "Compute units used for Intent"
     ).unwrap();
 
-    static ref COMMITTOR_SETTLEMENT_PREPARATION_ATTEMPTS: IntCounterVec = IntCounterVec::new(
-        Opts::new(
-            "committor_settlement_preparation_attempts_total",
-            "Settlement transaction preparation attempts started by path",
-        ),
-        &["path"],
+    static ref COMMITTOR_SETTLEMENT_PREPARATION_ATTEMPTS: IntCounter = IntCounter::new(
+        "committor_settlement_preparation_attempts_total",
+        "Settlement transaction preparation attempts started",
     ).unwrap();
 
     static ref COMMITTOR_INTENT_TASK_PREPARATION_TIME: HistogramVec = HistogramVec::new(
@@ -396,24 +390,6 @@ lazy_static::lazy_static! {
         &["task_type"],
     ).unwrap();
 
-    static ref COMMITTOR_INTENT_ALT_PREPARATION_TIME: Histogram = Histogram::with_opts(
-        HistogramOpts::new(
-            "committor_intent_alt_preparation_time",
-            "Time in seconds spent on ALTs preparation"
-        )
-        .buckets(
-            vec![1.0, 3.0, 5.0, 10.0, 15.0, 17.0, 20.0]
-        ),
-    ).unwrap();
-
-    static ref COMMITTOR_INTENT_ALT_COUNT: Histogram = Histogram::with_opts(
-        HistogramOpts::new(
-            "committor_intent_alt_count",
-            "Number of address lookup tables used per intent transaction (only recorded when ALTs are present)"
-        )
-        .buckets(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0])
-    ).unwrap();
-
 
 
     // GetMultiplAccount investigation
@@ -425,15 +401,6 @@ lazy_static::lazy_static! {
         "task_info_fetcher_a_count", "Get mupltiple account count"
     ).unwrap();
 
-
-
-    static ref TABLE_MANIA_A_COUNT: IntCounter =  IntCounter::new(
-        "table_mania_a_count", "Get mupltiple account count"
-    ).unwrap();
-
-    static ref TABLE_MANIA_CLOSED_A_COUNT: IntCounter = IntCounter::new(
-        "table_mania_closed_a_count", "Get account counter"
-    ).unwrap();
 
     static ref RPC_CLIENT_SIGNATURE_WS_SUBSCRIBE_COUNT: IntCounter = IntCounter::new(
         "rpc_client_signature_ws_subscribe_count",
@@ -619,13 +586,8 @@ pub(crate) fn register() {
         register!(COMMITTOR_INTENT_EXECUTION_TIME_HISTOGRAM);
         register!(COMMITTOR_INTENT_CU_USAGE);
         // Export both paths even before the first settlement attempt.
-        for path in [SETTLEMENT_PATH_NATIVE, SETTLEMENT_PATH_ALT] {
-            COMMITTOR_SETTLEMENT_PREPARATION_ATTEMPTS.with_label_values(&[path]);
-        }
         register!(COMMITTOR_SETTLEMENT_PREPARATION_ATTEMPTS);
         register!(COMMITTOR_INTENT_TASK_PREPARATION_TIME);
-        register!(COMMITTOR_INTENT_ALT_PREPARATION_TIME);
-        register!(COMMITTOR_INTENT_ALT_COUNT);
         register!(ENSURE_ACCOUNTS_TIME);
         register!(RPC_REQUEST_HANDLING_TIME);
         register!(TRANSACTION_PROCESSING_TIME);
@@ -646,8 +608,6 @@ pub(crate) fn register() {
         register!(UNSTUCK_UNDELEGATION_COUNT);
         register!(REMOTE_ACCOUNT_PROVIDER_A_COUNT);
         register!(TASK_INFO_FETCHER_A_COUNT);
-        register!(TABLE_MANIA_A_COUNT);
-        register!(TABLE_MANIA_CLOSED_A_COUNT);
         register!(RPC_CLIENT_SIGNATURE_WS_SUBSCRIBE_COUNT);
         register!(RPC_CLIENT_SIGNATURE_WS_NOTIFICATION_COUNT);
         register!(RPC_CLIENT_SIGNATURE_WS_FALLBACK_COUNT);
@@ -800,9 +760,8 @@ pub fn set_commmittor_intent_cu_usage(value: i64) {
     COMMITTOR_INTENT_CU_USAGE.set(value)
 }
 
-pub fn inc_committor_settlement_preparation_attempts(uses_alts: bool) {
-    let path = if uses_alts { SETTLEMENT_PATH_ALT } else { SETTLEMENT_PATH_NATIVE };
-    COMMITTOR_SETTLEMENT_PREPARATION_ATTEMPTS.with_label_values(&[path]).inc();
+pub fn inc_committor_settlement_preparation_attempts() {
+    COMMITTOR_SETTLEMENT_PREPARATION_ATTEMPTS.inc();
 }
 
 pub fn observe_committor_intent_task_preparation_time<L: LabelValue + ?Sized>(
@@ -811,14 +770,6 @@ pub fn observe_committor_intent_task_preparation_time<L: LabelValue + ?Sized>(
     COMMITTOR_INTENT_TASK_PREPARATION_TIME
         .with_label_values(&[task_type.value()])
         .start_timer()
-}
-
-pub fn observe_committor_intent_alt_preparation_time() -> HistogramTimer {
-    COMMITTOR_INTENT_ALT_PREPARATION_TIME.start_timer()
-}
-
-pub fn observe_committor_intent_alt_count(count: usize) {
-    COMMITTOR_INTENT_ALT_COUNT.observe(count as f64);
 }
 
 pub fn inc_account_fetches_success(count: u64) {
@@ -1033,14 +984,6 @@ pub fn inc_remote_account_provider_a_count() {
 
 pub fn inc_task_info_fetcher_a_count() {
     TASK_INFO_FETCHER_A_COUNT.inc()
-}
-
-pub fn inc_table_mania_a_count() {
-    TABLE_MANIA_A_COUNT.inc()
-}
-
-pub fn inc_table_mania_close_a_count() {
-    TABLE_MANIA_CLOSED_A_COUNT.inc()
 }
 
 pub fn inc_rpc_client_signature_ws_subscribe_count() {

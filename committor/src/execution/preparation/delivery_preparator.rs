@@ -1,7 +1,7 @@
-use std::{collections::HashSet, ops::ControlFlow, time::Duration};
+use std::{ops::ControlFlow, time::Duration};
 
 use committor_interface::instruction_chunks::chunk_realloc_ixs;
-use futures_util::future::{join, join_all, try_join_all};
+use futures_util::future::{join_all, try_join_all};
 use metrics::metrics;
 use rpc_client::{
     MagicBlockRpcClientError, MagicBlockSendTransactionConfig, MagicBlockSendTransactionOutcome,
@@ -11,33 +11,33 @@ use rpc_client::{
         map_magicblock_client_error, send_transaction_with_retries,
     },
 };
-use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::Instruction;
 use solana_instruction_error::InstructionError;
 use solana_keypair::Keypair;
-use solana_message::{AddressLookupTableAccount, CompileError, VersionedMessage, v0::Message};
+use solana_message::v1::TransactionConfig;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
 use solana_signer::{Signer, SignerError};
 use solana_transaction::versioned::VersionedTransaction;
 use solana_transaction_error::TransactionError;
-use table_mania::{TableMania, error::TableManiaError};
 use tracing::{error, info};
 
 use crate::{
     ComputeBudgetConfig,
     execution::preparation::cleanup_resources::CleanupResources,
-    shared::tasks::{
-        Task,
-        buffer_task::{BufferCleanup, BufferPreparation},
-        task_strategist::TransactionStrategy,
-        utils::TransactionUtils,
+    shared::{
+        compute_budget::transaction_config,
+        tasks::{
+            Task,
+            buffer_task::{BufferCleanup, BufferPreparation},
+            task_strategist::{TaskStrategistError, TransactionStrategy},
+            utils::TransactionUtils,
+        },
     },
 };
 
 pub(crate) struct Preparator {
     rpc_client: MagicblockRpcClient,
-    table_mania: TableMania,
     pub(super) compute_budget_config: ComputeBudgetConfig,
 }
 
@@ -46,12 +46,10 @@ const MAX_PARALLEL_BUFFER_SENDS: usize = 8;
 impl Preparator {
     pub(crate) fn new(
         rpc_client: MagicblockRpcClient,
-        table_mania: TableMania,
         compute_budget_config: ComputeBudgetConfig,
     ) -> Self {
         Self {
             rpc_client,
-            table_mania,
             compute_budget_config,
         }
     }
@@ -62,7 +60,7 @@ impl Preparator {
         authority: &Keypair,
         strategy: &TransactionStrategy,
         cleanup: &mut CleanupResources,
-    ) -> DeliveryPreparatorResult<Vec<AddressLookupTableAccount>> {
+    ) -> DeliveryPreparatorResult<()> {
         cleanup.uniqueness_nonce = strategy.uniqueness_nonce;
         // Record identities before preparation can be cancelled. Only successful
         // intent execution may close these buffers, including partial writes.
@@ -78,18 +76,11 @@ impl Preparator {
             .tasks
             .iter()
             .map(|task| self.prepare_task(authority, task, strategy.uniqueness_nonce));
-        let tables = self.prepare_lookup_tables(
-            authority,
-            &strategy.lookup_tables_keys,
-            &mut cleanup.alt_reservation,
-        );
-
-        let (tasks, tables) = join(join_all(tasks), tables).await;
-        tasks
+        join_all(tasks)
+            .await
             .into_iter()
             .collect::<Result<(), _>>()
-            .map_err(|err| DeliveryPreparatorError::FailedToPrepareBufferAccounts(err.into()))?;
-        tables.map_err(DeliveryPreparatorError::FailedToCreateALTError)
+            .map_err(|err| DeliveryPreparatorError::FailedToPrepareBufferAccounts(err.into()))
     }
 
     async fn prepare_task(
@@ -136,29 +127,24 @@ impl Preparator {
             .into_iter()
             .enumerate()
             .map(|(i, ixs)| {
-                let mut ixs_with_budget = if i == 0 {
-                    self.compute_budget_config.buffer_init.instructions(ixs.len())
+                let budget = if i == 0 {
+                    &self.compute_budget_config.buffer_init
                 } else {
-                    self.compute_budget_config.buffer_realloc.instructions(ixs.len())
+                    &self.compute_budget_config.buffer_realloc
                 };
-                ixs_with_budget.extend(ixs);
-                ixs_with_budget
+                (budget.config(ixs.len()), ixs)
             })
             .collect::<Vec<_>>();
 
         // Initialization
-        self.send_ixs_with_retry(
-            &mut preparation_instructions[0],
-            authority,
-            5,
-            uniqueness_nonce,
-        )
-        .await?;
+        let (config, instructions) = &mut preparation_instructions[0];
+        self.send_ixs_with_retry(instructions, *config, authority, 5, uniqueness_nonce)
+            .await?;
 
         // Reallocs can be performed in parallel
         for batch in preparation_instructions[1..].chunks_mut(MAX_PARALLEL_BUFFER_SENDS) {
-            let preparation_futs = batch.iter_mut().map(|instructions| {
-                self.send_ixs_with_retry(instructions, authority, 5, uniqueness_nonce)
+            let preparation_futs = batch.iter_mut().map(|(config, instructions)| {
+                self.send_ixs_with_retry(instructions, *config, authority, 5, uniqueness_nonce)
             });
             try_join_all(preparation_futs).await?;
         }
@@ -181,16 +167,14 @@ impl Preparator {
             .into_iter()
             .map(|index| {
                 let instruction = write_instructions[index].clone();
-                let mut instructions =
-                    self.compute_budget_config.buffer_write.instructions(instruction.data.len());
-                instructions.push(instruction);
-                instructions
+                let config = self.compute_budget_config.buffer_write.config(instruction.data.len());
+                (config, vec![instruction])
             })
             .collect::<Vec<_>>();
 
         for batch in writes.chunks_mut(MAX_PARALLEL_BUFFER_SENDS) {
-            let sends = batch.iter_mut().map(|instructions| {
-                self.send_ixs_with_retry(instructions, authority, 5, uniqueness_nonce)
+            let sends = batch.iter_mut().map(|(config, instructions)| {
+                self.send_ixs_with_retry(instructions, *config, authority, 5, uniqueness_nonce)
             });
             try_join_all(sends).await?;
         }
@@ -202,6 +186,7 @@ impl Preparator {
     async fn send_ixs_with_retry(
         &self,
         instructions: &mut Vec<Instruction>,
+        config: TransactionConfig,
         authority: &Keypair,
         max_attempts: usize,
         uniqueness_nonce: Option<u64>,
@@ -262,7 +247,7 @@ impl Preparator {
             transaction_error_mapper: IntentTransactionErrorMapper,
         };
         let instructions = instructions.as_slice();
-        let attempt = || self.try_send_ixs(instructions, authority);
+        let attempt = || self.try_send_ixs(instructions, config, authority);
 
         send_transaction_with_retries(attempt, default_error_mapper, |i, _| i >= max_attempts)
             .await?;
@@ -272,13 +257,13 @@ impl Preparator {
     async fn try_send_ixs(
         &self,
         instructions: &[Instruction],
+        config: TransactionConfig,
         authority: &Keypair,
     ) -> DeliveryPreparatorResult<MagicBlockSendTransactionOutcome, TransactionSendError> {
         let latest_block_hash = self.rpc_client.get_latest_blockhash().await?;
-        let message =
-            Message::try_compile(&authority.pubkey(), instructions, &[], latest_block_hash)?;
-        let transaction =
-            VersionedTransaction::try_new(VersionedMessage::V0(message), &[authority])?;
+        let mut message = TransactionUtils::message(&authority.pubkey(), instructions, config)?;
+        message.set_recent_blockhash(latest_block_hash);
+        let transaction = VersionedTransaction::try_new(message, &[authority])?;
 
         let outcome = self
             .rpc_client
@@ -290,34 +275,7 @@ impl Preparator {
         Ok(outcome)
     }
 
-    /// Prepares ALTs for pubkeys participating in tx
-    async fn prepare_lookup_tables(
-        &self,
-        authority: &Keypair,
-        lookup_table_keys: &[Pubkey],
-        reserved: &mut HashSet<Pubkey>,
-    ) -> DeliveryPreparatorResult<Vec<AddressLookupTableAccount>, InternalError> {
-        let _timer = metrics::observe_committor_intent_alt_preparation_time();
-        if lookup_table_keys.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let pubkeys = HashSet::from_iter(lookup_table_keys.iter().copied());
-        self.table_mania.reserve_pubkeys(authority, &pubkeys, reserved).await?;
-
-        let alts = self
-            .table_mania
-            .try_get_active_address_lookup_table_accounts(
-                &pubkeys, // enough time for init/extend lookup table transaction to complete
-                Duration::from_secs(50),
-                // enough time for lookup table to finalize
-                Duration::from_secs(50),
-            )
-            .await?;
-        Ok(alts)
-    }
-
-    /// Releases pubkeys from TableMania and cleans up after buffer tasks.
+    /// Cleans up after buffer tasks.
     //
     // Cleaning buffers on failure isn't safe due to potential race condition:
     // Assume pubkey set A being committed
@@ -327,32 +285,7 @@ impl Preparator {
     //
     // To avoid this race on buffers we cleanup only succesfully executed intents
     // With intent retries all buffers will be eventually closed once intent succeeds
-    pub(crate) async fn cleanup(
-        &self,
-        authority: &Keypair,
-        resources: &CleanupResources,
-        close_buffers: bool,
-    ) -> DeliveryPreparatorResult<(), BufferExecutionError> {
-        let release_alts = async {
-            if !resources.alt_reservation.is_empty() {
-                self.table_mania.release_pubkeys(&resources.alt_reservation).await;
-            }
-        };
-
-        if close_buffers {
-            let (res, ()) = join(
-                self.cleanup_buffers(authority, &resources.buffers, resources.uniqueness_nonce),
-                release_alts,
-            )
-            .await;
-            res
-        } else {
-            release_alts.await;
-            Ok(())
-        }
-    }
-
-    async fn cleanup_buffers(
+    pub(super) async fn cleanup_buffers(
         &self,
         authority: &Keypair,
         cleanup_tasks: &[BufferCleanup],
@@ -365,20 +298,26 @@ impl Preparator {
         let close_futs =
             cleanup_tasks.chunks(BufferCleanup::MAX_PER_TRANSACTION).map(|cleanup_tasks| {
                 let compute_units = BufferCleanup::COMPUTE_UNITS * cleanup_tasks.len() as u32;
-                let mut instructions = vec![
-                    ComputeBudgetInstruction::set_compute_unit_limit(compute_units),
-                    ComputeBudgetInstruction::set_compute_unit_price(
-                        self.compute_budget_config.compute_unit_price,
-                    ),
-                ];
-                instructions
-                    .extend(cleanup_tasks.iter().map(|task| task.instruction(&authority.pubkey())));
+                let config = transaction_config(
+                    compute_units,
+                    self.compute_budget_config.compute_unit_price,
+                );
+                let mut instructions = cleanup_tasks
+                    .iter()
+                    .map(|task| task.instruction(&authority.pubkey()))
+                    .collect();
 
                 async move {
                     (
                         cleanup_tasks,
-                        self.send_ixs_with_retry(&mut instructions, authority, 1, uniqueness_nonce)
-                            .await,
+                        self.send_ixs_with_retry(
+                            &mut instructions,
+                            config,
+                            authority,
+                            1,
+                            uniqueness_nonce,
+                        )
+                        .await,
                     )
                 }
             });
@@ -398,7 +337,7 @@ impl Preparator {
 #[derive(thiserror::Error, Debug)]
 pub enum TransactionSendError {
     #[error("CompileError: {0}")]
-    Compile(#[from] CompileError),
+    Compile(#[from] TaskStrategistError),
     #[error("SignerError: {0}")]
     Signer(#[from] SignerError),
     #[error("MagicBlockRpcClientError: {0}")]
@@ -467,8 +406,6 @@ pub enum InternalError {
     ChunksPDAMissing(Pubkey),
     #[error("BorshError: {0}")]
     Borsh(#[from] std::io::Error),
-    #[error("TableManiaError: {0}")]
-    TableMania(#[from] TableManiaError),
     #[error("MagicBlockRpcClientError: {0}")]
     MagicBlockRpcClient(Box<MagicBlockRpcClientError>),
     #[error("BufferExecutionError: {0}")]
@@ -477,12 +414,11 @@ pub enum InternalError {
 
 impl InternalError {
     /// A from-scratch re-preparation recreates missing chunk PDAs, so those
-    /// count as transient alongside RPC and table-sync failures.
+    /// count as transient alongside RPC failures.
     pub fn is_transient(&self) -> bool {
         match self {
             Self::ZeroRetriesRequested | Self::Borsh(_) => false,
             Self::ChunksPDAMissing(_) => true,
-            Self::TableMania(err) => err.is_transient(),
             Self::MagicBlockRpcClient(err) => err.is_transient(),
             Self::BufferExecution(err) => err.is_transient(),
         }
@@ -509,24 +445,18 @@ impl InternalError {
 pub enum DeliveryPreparatorError {
     #[error("FailedToPrepareBufferAccounts: {0}")]
     FailedToPrepareBufferAccounts(#[source] InternalError),
-    #[error("FailedToCreateALTError: {0}")]
-    FailedToCreateALTError(#[source] InternalError),
 }
 
 impl DeliveryPreparatorError {
     pub fn signature(&self) -> Option<Signature> {
         match self {
-            Self::FailedToCreateALTError(err) | Self::FailedToPrepareBufferAccounts(err) => {
-                err.signature()
-            }
+            Self::FailedToPrepareBufferAccounts(err) => err.signature(),
         }
     }
 
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::FailedToCreateALTError(err) | Self::FailedToPrepareBufferAccounts(err) => {
-                err.is_transient()
-            }
+            Self::FailedToPrepareBufferAccounts(err) => err.is_transient(),
         }
     }
 }
