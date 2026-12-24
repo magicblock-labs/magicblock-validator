@@ -2358,12 +2358,29 @@ where
                 });
                 self.resolve_subscription_snapshot(snapshot, companion_fetch_log_context).await
             }
-            Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound(_)) => {
+            Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound {
+                companion_found: true,
+                ..
+            }) => {
                 error!(
                     primary_pubkey = %pubkey,
                     companion_pubkey = %record_pubkey,
                     context_slot = min_context_slot,
                     "Primary account missing from delegation snapshot after subscription update"
+                );
+                None
+            }
+            Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound {
+                companion_found: false,
+                ..
+            }) => {
+                // The account and its delegation record were both closed after the
+                // update, which is a normal undelegation and close.
+                debug!(
+                    primary_pubkey = %pubkey,
+                    companion_pubkey = %record_pubkey,
+                    context_slot = min_context_slot,
+                    "Account and delegation record closed after subscription update"
                 );
                 None
             }
@@ -3074,9 +3091,10 @@ where
         match (acc, companion) {
             // Account not found even though we found it previously - this is invalid,
             // either way we cannot use it now
-            (NotFound(_), NotFound(_)) | (NotFound(_), Found(_)) => {
-                Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound(pubkey))
-            }
+            (NotFound(_), companion) => Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound {
+                pubkey,
+                companion_found: matches!(companion, Found(_)),
+            }),
             (Found(acc), NotFound(_)) => {
                 // Only account found without a companion
                 // In case of delegation record fetch the account is either invalid

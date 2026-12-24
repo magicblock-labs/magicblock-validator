@@ -40,8 +40,13 @@ pub enum ChainlinkError {
     #[error("Failed to resolve one or more accounts {0} when getting delegation records")]
     DelegatedAccountResolutionsFailed(String),
 
-    #[error("Failed to find account that was just resolved {0}")]
-    ResolvedAccountCouldNoLongerBeFound(Pubkey),
+    #[error("Failed to find account that was just resolved {pubkey}")]
+    ResolvedAccountCouldNoLongerBeFound {
+        pubkey: Pubkey,
+        /// Whether the companion account (such as the delegation record)
+        /// still exists. When both are gone the account was closed.
+        companion_found: bool,
+    },
 
     #[error("Failed to subscribe to account {0}: {1:?}")]
     FailedToSubscribeToAccount(Pubkey, Box<RemoteAccountProviderError>),

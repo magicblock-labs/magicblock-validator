@@ -942,3 +942,33 @@ async fn released_collision_candidate_settles_after_successful_clone() {
     assert_eq!(fetches, 3, "expected a single clone attempt");
     assert_eq!(fetch.dlp_collision_tracker.lock().parked.len(), 0);
 }
+
+/// A missing primary keeps whether its companion still exists, so the
+/// subscription path can tell a closed account from a broken delegation.
+#[test]
+fn missing_primary_reports_whether_companion_exists() {
+    let pubkey = Pubkey::new_unique();
+    let record = Pubkey::new_unique();
+    let missing = RemoteAccount::NotFound(101);
+    let found = RemoteAccount::from_fresh_account_builder(
+        account().slot(101),
+        RemoteAccountUpdateSource::Fetch,
+    );
+
+    let companion_found =
+        |companion: &RemoteAccount| match TestFetchCloner::resolve_account_with_companion(
+            pubkey, record, &missing, companion,
+        ) {
+            Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound {
+                pubkey: missing_pubkey,
+                companion_found,
+            }) => {
+                assert_eq!(missing_pubkey, pubkey);
+                companion_found
+            }
+            _ => panic!("expected ResolvedAccountCouldNoLongerBeFound"),
+        };
+
+    assert!(!companion_found(&missing));
+    assert!(companion_found(&found));
+}
