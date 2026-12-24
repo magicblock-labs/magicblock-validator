@@ -7,8 +7,13 @@ use solana_hash::Hash as BlockHash;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
-use solana_rpc_client_api::config::{
-    RpcSendTransactionConfig, RpcSimulateTransactionAccountsConfig, RpcSimulateTransactionConfig,
+use solana_rpc_client_api::{
+    client_error::ErrorKind,
+    config::{
+        RpcSendTransactionConfig, RpcSimulateTransactionAccountsConfig,
+        RpcSimulateTransactionConfig,
+    },
+    request::RpcError,
 };
 use solana_signature::Signature;
 use solana_transaction_error::TransactionError;
@@ -692,6 +697,44 @@ async fn test_get_signatures_for_address_pagination() {
     assert_eq!(result_until[0].signature, signatures[4].to_string()); // 5th tx
     assert_eq!(result_until[1].signature, signatures[3].to_string()); // 4th tx
     assert_eq!(result_until[2].signature, signatures[2].to_string()); // 3rd tx
+}
+
+/// Verifies `get_signatures_for_address` rejects limits outside `1..=1000` like Agave.
+#[tokio::test]
+async fn test_get_signatures_for_address_invalid_limit() {
+    let env = RpcTestEnv::new().await;
+    env.execute_write().await;
+    env.engine.sync().await;
+
+    for limit in [0, 1_001] {
+        let config = GetConfirmedSignaturesForAddress2Config {
+            limit: Some(limit),
+            ..Default::default()
+        };
+        let error = env
+            .rpc
+            .get_signatures_for_address_with_config(&PROGRAM_ID, config)
+            .await
+            .unwrap_err();
+        match error.kind() {
+            ErrorKind::RpcError(RpcError::RpcResponseError { code, message, .. }) => {
+                assert_eq!(*code, -32602);
+                assert!(message.ends_with("Invalid limit; max 1000"), "{message}");
+            }
+            other => panic!("unexpected error for limit {limit}: {other:?}"),
+        }
+    }
+
+    let config = GetConfirmedSignaturesForAddress2Config {
+        limit: Some(1_000),
+        ..Default::default()
+    };
+    let signatures = env
+        .rpc
+        .get_signatures_for_address_with_config(&PROGRAM_ID, config)
+        .await
+        .unwrap();
+    assert!(!signatures.is_empty());
 }
 
 /// Verifies `get_transaction` for both successful and failed transactions.
