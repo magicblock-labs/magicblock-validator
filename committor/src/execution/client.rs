@@ -1,14 +1,9 @@
-use std::{ops::ControlFlow, time::Duration};
-
-use ::metrics::metrics::{self, settlement};
 use delegation_program_api::pda::commit_record_pda_from_delegated_account;
+use metrics::metrics;
+use program::outbox::PendingTransaction;
 use rpc_client::{
     MagicBlockRpcClientError, MagicBlockRpcClientResult, MagicBlockSendTransactionConfig,
-    MagicblockRpcClient,
-    utils::{
-        SendErrorMapper, TransactionErrorMapper, decide_rpc_error_flow, get_with_retries,
-        map_magicblock_client_error, native_send_retry, send_transaction_with_retries,
-    },
+    MagicblockRpcClient, utils::map_magicblock_client_error,
 };
 use solana_commitment_config::CommitmentConfig;
 use solana_hash::Hash;
@@ -29,12 +24,30 @@ use tracing::warn;
 use crate::{
     execution::{
         ExecutionOutput,
-        error::{IntentExecutorError, IntentExecutorResult, InternalError},
+        error::{IntentExecutorError, IntentExecutorResult},
         preparation::error::TransactionPreparatorError,
-        transaction::error::{IntentTransactionErrorMapper, TransactionExecutionError},
+        transaction::{
+            error::{IntentTransactionErrorMapper, TransactionExecutionError},
+            utils::{Submission, resolve_pending_signature},
+        },
+        worker::Retry,
     },
     shared::tasks::{Task, utils::TransactionUtils},
 };
+
+pub(super) struct SignedTransaction {
+    pub(super) tx: VersionedTransaction,
+    pub(super) last_valid_block_height: u64,
+}
+
+impl SignedTransaction {
+    pub(super) fn pending(&self) -> PendingTransaction {
+        PendingTransaction {
+            signature: self.tx.signatures[0],
+            blockhash: *self.tx.message.recent_blockhash(),
+        }
+    }
+}
 
 pub(super) enum BlockhashExpiry {
     LastValidHeight(u64),
@@ -53,29 +66,33 @@ impl IntentExecutionClient {
         IntentExecutionClient { rpc_client, compute_unit_price }
     }
 
-    // Temporary compatibility for commit-only transactions; remove with #1801.
-    /// Repairs a pre-upgrade commit without restoring the removed Finalize task.
-    /// Retry the same signed transaction, never a fresh signature after an uncertain send.
+    /// Temporary compatibility for pre-upgrade commits until #1801.
     pub(in crate::execution) async fn finalize_legacy_commit(
         &self,
         authority: &Keypair,
         account: Pubkey,
-    ) -> Result<Result<Signature, TransactionExecutionError>, TransactionPreparatorError> {
+        retry: &mut Retry,
+        in_flight: &mut Option<(Pubkey, SignedTransaction)>,
+    ) -> IntentExecutorResult<()> {
         let instruction =
             delegation_program_api::instruction_builder::finalize(authority.pubkey(), account);
         let budgets = TransactionUtils::budget_instructions(120_000, self.compute_unit_price, 0);
-        let mut transaction =
-            TransactionUtils::assemble_tx_raw(authority, &[instruction], &budgets, &[])?;
-        let (blockhash, _) = self
-            .get_latest_blockhash()
-            .await
-            .map_err(TransactionPreparatorError::GetLatestBlockhash)?;
-        transaction.message.set_recent_blockhash(blockhash);
-        let transaction = VersionedTransaction::try_new(transaction.message, &[authority])?;
-        Ok(self
-            .send_signed_tx_with_retries(&transaction, &[])
-            .await
-            .map(|()| transaction.signatures[0]))
+        let mut message =
+            TransactionUtils::assemble_tx_raw(authority, &[instruction], &budgets, &[])?.message;
+        retry.reset();
+        loop {
+            let signed = self.sign(authority, message, retry).await?;
+            let (_, signed) = in_flight.insert((account, signed));
+            let pending = signed.pending();
+            let confirmed =
+                resolve_pending_signature(self, &pending, Submission::New(signed, &[]), retry)
+                    .await;
+            message = std::mem::take(&mut signed.tx.message);
+            *in_flight = None;
+            if confirmed? {
+                return Ok(());
+            }
+        }
     }
 
     /// On resumed two-stage intents, finalize only accounts with a remaining DLP commit record.
@@ -83,6 +100,7 @@ impl IntentExecutionClient {
         &self,
         authority: &Keypair,
         accounts: &[Pubkey],
+        retry: &mut Retry,
     ) -> IntentExecutorResult<()> {
         if accounts.is_empty() {
             return Ok(());
@@ -101,10 +119,7 @@ impl IntentExecutionClient {
             if record.is_none_or(|record| record.owner != delegation_program_api::id()) {
                 continue;
             }
-            self.finalize_legacy_commit(authority, pubkey)
-                .await
-                .map_err(IntentExecutorError::FailedPreparation)?
-                .map_err(IntentExecutorError::FailedExecution)?;
+            self.finalize_legacy_commit(authority, pubkey, retry, &mut None).await?;
         }
         Ok(())
     }
@@ -113,42 +128,15 @@ impl IntentExecutionClient {
         self.rpc_client.invalidate_cached_blockhash().await;
     }
 
-    // Sends signed tx
-    // Returns success on successfully sent tx, signature can be extracted from tx itself
-    pub(in crate::execution) async fn send_signed_tx_with_retries(
+    pub(super) async fn send_and_confirm(
         &self,
-        transaction: &VersionedTransaction,
-        tasks: &[Task],
-    ) -> Result<(), TransactionExecutionError> {
-        const RETRY_FOR: Duration = Duration::from_secs(2 * 60);
-        const MIN_ATTEMPTS: usize = 3;
-
-        // Send with retries
-        let send_error_mapper = IntentErrorMapper {
-            transaction_error_mapper: IntentTransactionErrorMapper {
-                tasks,
-                task_instruction_offset: if matches!(transaction.message, VersionedMessage::V1(_)) {
-                    0
-                } else {
-                    TransactionUtils::COMPUTE_BUDGET_INSTRUCTION_COUNT
-                },
-            },
-        };
-        // Retries send identical signed bytes, so actions cannot execute twice.
-        let attempt = || async {
-            self.rpc_client
-                .send_transaction(
-                    transaction,
-                    &MagicBlockSendTransactionConfig::ensure_committed(),
-                )
-                .await
-        };
-
-        send_transaction_with_retries(attempt, send_error_mapper, |i, elapsed| {
-            !(elapsed < RETRY_FOR || i < MIN_ATTEMPTS)
-        })
-        .await?;
-        Ok(())
+        tx: &VersionedTransaction,
+    ) -> MagicBlockRpcClientResult<()> {
+        self.rpc_client
+            .send_transaction(tx, &MagicBlockSendTransactionConfig::ensure_committed())
+            .await?
+            .into_result()
+            .map(|_| ())
     }
 
     pub(super) async fn get_signature_statuses_with_history(
@@ -177,8 +165,8 @@ impl IntentExecutionClient {
         self.rpc_client.commitment()
     }
 
-    pub(super) fn blockhash_expiry(&self, hash: &Hash, height: Option<u64>) -> BlockhashExpiry {
-        match height.or_else(|| self.rpc_client.cached_last_valid_block_height(hash)) {
+    pub(super) fn blockhash_expiry(&self, hash: &Hash) -> BlockhashExpiry {
+        match self.rpc_client.cached_last_valid_block_height(hash) {
             Some(height) => BlockhashExpiry::LastValidHeight(height),
             None => BlockhashExpiry::UnknownHeight { valid_at: None },
         }
@@ -233,17 +221,34 @@ impl IntentExecutionClient {
         Ok(false)
     }
 
-    pub(in crate::execution) async fn get_latest_blockhash(
+    pub(super) async fn sign(
         &self,
-    ) -> MagicBlockRpcClientResult<(Hash, u64)> {
-        const RETRY_FOR: Duration = Duration::from_secs(60);
-        const MIN_ATTEMPTS: usize = 5;
-
-        let attempt = || async { self.rpc_client.get_latest_blockhash_with_expiry().await };
-        get_with_retries(attempt, DefaultGetErrorMapper, |i, elapsed| {
-            !(elapsed < RETRY_FOR || i < MIN_ATTEMPTS)
-        })
-        .await
+        authority: &Keypair,
+        mut message: VersionedMessage,
+        retry: &mut Retry,
+    ) -> IntentExecutorResult<SignedTransaction> {
+        let (blockhash, last_valid_block_height) = loop {
+            match self.rpc_client.get_latest_blockhash_with_expiry().await {
+                Ok((hash, height)) if &hash != message.recent_blockhash() => break (hash, height),
+                Ok((hash, _)) => {
+                    retry.warn(
+                        |intent_id| warn!(intent_id, %hash, "Waiting for a new Base blockhash"),
+                    );
+                    self.invalidate_cached_blockhash().await;
+                }
+                Err(err) if !err.is_transient() => {
+                    return Err(TransactionPreparatorError::GetLatestBlockhash(err).into());
+                }
+                Err(err) => retry.warn(
+                    |intent_id| warn!(intent_id, error = ?err, "Retrying Base blockhash fetch"),
+                ),
+            }
+            retry.wait().await?;
+        };
+        message.set_recent_blockhash(blockhash);
+        let tx = VersionedTransaction::try_new(message, &[authority])
+            .map_err(TransactionPreparatorError::Signer)?;
+        Ok(SignedTransaction { tx, last_valid_block_height })
     }
 
     pub(crate) async fn intent_metrics(&self, execution_outcome: ExecutionOutput) {
@@ -267,56 +272,24 @@ impl IntentExecutionClient {
     }
 }
 
-struct IntentErrorMapper<TxMap> {
-    transaction_error_mapper: TxMap,
-}
-
-impl<TxMap> SendErrorMapper<MagicBlockRpcClientError> for IntentErrorMapper<TxMap>
-where
-    TxMap: TransactionErrorMapper<ExecutionError = TransactionExecutionError>,
-{
-    type ExecutionError = TransactionExecutionError;
-    fn map(&self, error: MagicBlockRpcClientError) -> Self::ExecutionError {
-        if error.is_transaction_too_large() {
-            TransactionExecutionError::TransactionTooLargeError(error.into())
-        } else {
-            map_magicblock_client_error(&self.transaction_error_mapper, error)
+pub(super) fn map_send_error(
+    err: MagicBlockRpcClientError,
+    signed: Option<(&VersionedTransaction, &[Task])>,
+) -> TransactionExecutionError {
+    if err.is_transaction_too_large() {
+        return TransactionExecutionError::TransactionTooLargeError(err.into());
+    }
+    let (tasks, task_instruction_offset) = match signed {
+        Some((tx, tasks)) if !matches!(tx.message, VersionedMessage::V1(_)) => {
+            (tasks, TransactionUtils::COMPUTE_BUDGET_INSTRUCTION_COUNT)
         }
-    }
-
-    fn decide_flow(&self, err: &Self::ExecutionError) -> ControlFlow<(), Duration> {
-        match err {
-            TransactionExecutionError::InternalError(InternalError::MagicBlockRpcClientError(
-                err,
-            )) => decide_rpc_error_flow(err),
-            _ => ControlFlow::Break(()),
-        }
-    }
-
-    fn on_retry(&self, err: &Self::ExecutionError) {
-        if let TransactionExecutionError::InternalError(InternalError::MagicBlockRpcClientError(
-            error,
-        )) = err
-            && let MagicBlockRpcClientError::RpcClientError(error)
-            | MagicBlockRpcClientError::SendTransaction(error) = error.as_ref()
-            && let Some(reason) = native_send_retry(error)
-        {
-            settlement::send_retry(reason);
-        }
-    }
-}
-
-struct DefaultGetErrorMapper;
-impl SendErrorMapper<MagicBlockRpcClientError> for DefaultGetErrorMapper {
-    type ExecutionError = MagicBlockRpcClientError;
-
-    fn map(&self, error: MagicBlockRpcClientError) -> Self::ExecutionError {
-        error
-    }
-
-    fn decide_flow(&self, mapped_error: &Self::ExecutionError) -> ControlFlow<(), Duration> {
-        decide_rpc_error_flow(mapped_error)
-    }
+        Some((_, tasks)) => (tasks, 0),
+        None => (&[][..], 0),
+    };
+    map_magicblock_client_error(
+        &IntentTransactionErrorMapper { tasks, task_instruction_offset },
+        err,
+    )
 }
 
 #[cfg(test)]
@@ -326,12 +299,6 @@ mod tests {
 
     #[test]
     fn send_errors_preserve_split_recovery() {
-        let mapper = IntentErrorMapper {
-            transaction_error_mapper: IntentTransactionErrorMapper {
-                tasks: &[],
-                task_instruction_offset: 0,
-            },
-        };
         for (error, splits) in [
             (send_transaction_error("base64 encoded too large"), true),
             (
@@ -348,7 +315,10 @@ mod tests {
                 false,
             ),
         ] {
-            assert_eq!(mapper.map(error).is_recoverable_by_splitting(), splits);
+            assert_eq!(
+                map_send_error(error, None).is_recoverable_by_splitting(),
+                splits
+            );
         }
     }
 }

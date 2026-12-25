@@ -119,11 +119,13 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
                 ),
             };
             if has_pending_transaction {
-                runner.pending_transaction = Some((pending, None));
+                runner.in_flight = Some(InFlight::Saved(pending));
             }
             let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
             let result = runner
-                .execute(|| deadline.checked_duration_since(tokio::time::Instant::now()))
+                .execute(&mut Retry::default(), || {
+                    deadline.checked_duration_since(tokio::time::Instant::now())
+                })
                 .await
                 .unwrap();
             let callbacks = ctx.actions_callback_executor.0.lock().unwrap();
@@ -187,7 +189,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
         commit_signature,
         strategy(vec![]),
     )
-    .execute(|| Some(Duration::from_secs(1)))
+    .execute(&mut Retry::default(), || Some(Duration::from_secs(1)))
     .await;
     assert!(result.is_ok());
     assert!(ctx.transaction_preparator.prepared.lock().unwrap().is_empty());
@@ -203,21 +205,32 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
     assert_eq!(receipt.chain_signatures, vec![commit_signature]);
 }
 
-/// Shows no status for a transaction until its blockhash is reported expired.
-struct UnconfirmedRpc(MockSender, std::sync::Mutex<bool>);
+struct UnconfirmedRpc {
+    sender: MockSender,
+    checked: std::sync::Mutex<bool>,
+    lost_replies: usize,
+    sends: Arc<std::sync::Mutex<Vec<json::Value>>>,
+}
 
 #[async_trait::async_trait]
 impl RpcSender for UnconfirmedRpc {
     async fn send(&self, request: RpcRequest, params: json::Value) -> RpcResult<json::Value> {
         match request {
+            RpcRequest::SendTransaction if self.lost_replies > 0 => {
+                let mut sends = self.sends.lock().unwrap();
+                sends.push(params[0].clone());
+                if sends.len() <= self.lost_replies {
+                    return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+                }
+            }
             RpcRequest::GetLatestBlockhash => {
                 return Ok(json::json!({"context":{"slot":1000},"value":{
                     "blockhash":solana_hash::Hash::new_unique().to_string(), "lastValidBlockHeight":999
                 }}));
             }
-            RpcRequest::IsBlockhashValid => *self.1.lock().unwrap() = true,
+            RpcRequest::IsBlockhashValid => *self.checked.lock().unwrap() = true,
             RpcRequest::GetSignatureStatuses if params[1]["searchTransactionHistory"] == true => {
-                let response = self.0.send(request, params.clone()).await?;
+                let response = self.sender.send(request, params.clone()).await?;
                 // A processed slot of 1200 alone cannot prove absence through slot 1151.
                 if response["context"]["slot"] == 1200 {
                     assert_eq!(params[1]["commitment"], "finalized");
@@ -226,70 +239,101 @@ impl RpcSender for UnconfirmedRpc {
                 return Ok(response);
             }
             RpcRequest::GetSignatureStatuses
-                if params[1]["searchTransactionHistory"] != true && !*self.1.lock().unwrap() =>
+                if params[1]["searchTransactionHistory"] != true
+                    && !*self.checked.lock().unwrap() =>
             {
                 return Ok(json::json!({ "context": { "slot": 1 }, "value": [null] }));
             }
             _ => {}
         }
-        self.0.send(request, params).await
+        self.sender.send(request, params).await
     }
 
     fn get_transport_stats(&self) -> RpcTransportStats {
-        self.0.get_transport_stats()
+        self.sender.get_transport_stats()
     }
 
     fn url(&self) -> String {
-        self.0.url()
+        self.sender.url()
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn unconfirmed_commit_is_resolved_before_it_is_resent() {
-    for status in [LANDED, "[null]"] {
+    // 70 missing replies exceed the old two-minute limit at the capped backoff.
+    for (status, lost_replies, timeout) in [
+        (LANDED, 0, false),
+        ("[null]", 0, false),
+        (LANDED, 1, false),
+        ("[null]", 70, false),
+        (LANDED, 1, true),
+        ("[null]", 1, true),
+    ] {
         let mut ctx = executor(vec![], None).await;
         let mut mocks = MocksMap::default();
-        // The shared confirmer checks expiry before the runner reconciles.
-        mock_response(&mut mocks, RpcRequest::IsBlockhashValid, false);
-        mock_expiry(&mut mocks, status, false);
-        let sender = MockSender::new_with_mocks_map("succeeds", mocks);
+        let expired = lost_replies == 0;
+        if expired {
+            // The shared confirmer checks expiry before the runner reconciles.
+            mock_response(&mut mocks, RpcRequest::IsBlockhashValid, false);
+            mock_expiry(&mut mocks, status, false);
+        } else {
+            for _ in 0..lost_replies {
+                mock_response(&mut mocks, RpcRequest::IsBlockhashValid, true);
+                mock_response(&mut mocks, RpcRequest::GetSignatureStatuses, status);
+            }
+        }
+        let sends = Arc::default();
+        let sender = UnconfirmedRpc {
+            sender: MockSender::new_with_mocks_map("succeeds", mocks),
+            checked: Default::default(),
+            lost_replies,
+            sends: Arc::clone(&sends),
+        };
         let config = RpcClientConfig::with_commitment(CommitmentConfig::confirmed());
-        let rpc = RpcClient::new_sender(UnconfirmedRpc(sender, Default::default()), config);
+        let rpc = RpcClient::new_sender(sender, config);
         ctx.intent_client = crate::execution::client::IntentExecutionClient::new(rpc.into(), 0);
         let mut report = IntentExecutionReport::default();
-        let plan = strategy(vec![commit()]).into();
+        // Interrupt the first backoff after a lost reply.
+        let tasks = if timeout { vec![commit(), action()] } else { vec![commit()] };
+        let plan = strategy(tasks).into();
         TransactionExecutor::new(&ctx, &mut report, 42, &[ACCOUNT], plan)
-            .execute(|| None)
+            .execute(&mut Retry::default(), || {
+                timeout.then_some(Duration::from_millis(10))
+            })
             .await
             .unwrap();
+        if timeout {
+            assert!(matches!(
+                ctx.actions_callback_executor.0.lock().unwrap().as_slice(),
+                [(None, Err(ActionError::TimeoutError), _)]
+            ));
+        }
 
         // A landed transaction is not resent; an expired one reuses its reserved ID.
         let prepared = ctx.transaction_preparator.prepared.lock().unwrap();
-        assert_eq!(prepared.len(), if status == LANDED { 1 } else { 2 });
-        assert!(prepared.iter().all(
-            |tasks| matches!(tasks.as_slice(), [Task::CommitFinalize(task)] if task.commit_id == 2)
-        ));
+        assert_eq!(prepared.len(), 1);
+        let stages = ctx.outbox_client.stages.lock().unwrap();
+        let replaced = expired && status != LANDED;
+        assert_eq!(stages.len(), if replaced { 2 } else { 1 });
+        if !expired {
+            let sends = sends.lock().unwrap();
+            assert_eq!(
+                sends.len(),
+                if status == LANDED { 1 } else { lost_replies + 1 }
+            );
+            assert!(sends.iter().all(|bytes| bytes == &sends[0]));
+        }
+        if replaced {
+            use program::outbox::ExecutionStage::SingleStage;
+            let [SingleStage(first), SingleStage(second)] = stages.as_slice() else {
+                panic!()
+            };
+            assert_ne!(first.blockhash, second.blockhash);
+            assert_ne!(first.signature, second.signature);
+        }
+        assert_eq!(prepared[0].len(), if timeout { 2 } else { 1 });
+        assert!(matches!(&prepared[0][0], Task::CommitFinalize(task) if task.commit_id == 2));
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn timeout_keeps_attempts_already_spent_on_current_transaction() {
-    let executor = executor(vec![Preparation::Wait], None).await;
-    let mut report = IntentExecutionReport::default();
-    let mut runner = TransactionExecutor::new(
-        &executor,
-        &mut report,
-        42,
-        &[ACCOUNT],
-        strategy(vec![commit(), action()]).into(),
-    );
-    runner.current_attempt = 8;
-    runner
-        .execute_with_timeout(Some(Duration::from_millis(10)))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(runner.current_attempt, 10);
 }
 
 #[tokio::test]
@@ -315,7 +359,7 @@ async fn recovery_preserves_progress_and_resources() {
             &[ACCOUNT],
             split(vec![undelegate(), action()]),
         )
-        .execute(|| Some(Duration::from_secs(60)))
+        .execute(&mut Retry::default(), || Some(Duration::from_secs(60)))
         .await;
         if error.is_some() {
             assert!(
@@ -345,7 +389,8 @@ async fn recovery_preserves_progress_and_resources() {
                     [Task::Undelegate(_), Task::BaseAction(_)]
                 ));
             }
-            assert!(executor.actions_callback_executor.0.lock().unwrap().is_empty());
+            let callbacks = executor.actions_callback_executor.0.lock().unwrap();
+            assert_eq!(callbacks.len(), usize::from(expected_preparations == 2));
             assert_eq!(report.cleanup.len(), expected_preparations);
             assert_eq!(report.cleanup[0].buffers[0].pubkey, ACCOUNT);
             assert_eq!(report.cleanup[0].buffers[0].commit_id, 2);
@@ -435,7 +480,7 @@ async fn recovery_preserves_progress_and_resources() {
                 strategy.into(),
             )
         };
-        let result = runner.execute(|| Some(Duration::from_secs(60))).await;
+        let result = runner.execute(&mut Retry::default(), || Some(Duration::from_secs(60))).await;
         assert_eq!(
             result.is_ok(),
             succeeds,
@@ -543,6 +588,13 @@ async fn recovery_preserves_progress_and_resources() {
         .await
         .is_err()
     );
+    // A timed-out release must not consume the other intent's reservation
+    // when the same keys are released again during final cleanup.
+    assert!(
+        timeout(Duration::from_millis(1), tables.release_pubkeys(&shared))
+            .await
+            .is_err()
+    );
     drop(locked_tables);
     assert_eq!(cancelled.alt_reservation, shared);
     assert_eq!(tables.get_pubkey_refcount(&RESERVED_ALT_KEY).await, Some(5));
@@ -550,6 +602,9 @@ async fn recovery_preserves_progress_and_resources() {
     let preparator = Preparator::new(rpc, tables.clone(), crate::ComputeBudgetConfig::new(0));
     clean(&authority, &preparator, resources, false).await.unwrap();
     assert_eq!(tables.get_pubkey_refcount(&RESERVED_ALT_KEY).await, Some(1));
+    assert_eq!(tables.released_tables_count().await, 0);
+    let active = tables.active_table_addresses().await;
     tables.release_pubkeys(&other_intent).await;
     assert_eq!(tables.active_tables_count().await, 0);
+    assert_eq!(tables.released_table_addresses().await, active);
 }
