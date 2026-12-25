@@ -2,6 +2,7 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use metrics::metrics::settlement::Backoff;
 use program::{
     magic_scheduled_base_intent::ScheduledIntentBundle,
     outbox_intent_bundles::OutboxIntentBundleStatus,
@@ -83,8 +84,10 @@ impl ExecutionContext {
             let strategy = loop {
                 match self.build_follow_up(intent, retry).await {
                     Err(err) if err.is_transient() => {
-                        retry.warn(|intent_id| tracing::warn!(intent_id, error = ?err, "Retrying follow-up planning"));
-                        retry.wait().await?;
+                        retry.warn(Backoff::FollowUp, |intent_id| {
+                            tracing::warn!(intent_id, error = ?err, "Retrying follow-up planning")
+                        });
+                        retry.wait(Backoff::FollowUp).await?;
                     }
                     result => break result?,
                 }
@@ -101,8 +104,10 @@ impl ExecutionContext {
             let strategy = loop {
                 match self.build_strategy(status, intent, &committed_pubkeys).await {
                     Err(err) if report.previous_blockhash.is_some() && err.is_transient() => {
-                        retry.warn(|intent_id| tracing::warn!(intent_id, error = ?err, "Retrying intent planning"));
-                        retry.wait().await?;
+                        retry.warn(Backoff::Intent, |intent_id| {
+                            tracing::warn!(intent_id, error = ?err, "Retrying intent planning")
+                        });
+                        retry.wait(Backoff::Intent).await?;
                     }
                     result => break result?,
                 }

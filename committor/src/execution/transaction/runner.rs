@@ -1,7 +1,7 @@
 use std::{mem, time::Duration};
 
 use mbv_core::traits::ActionError;
-use metrics::metrics::settlement::Repair;
+use metrics::metrics::settlement::{Backoff, Repair};
 use program::outbox::PendingTransaction;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -259,10 +259,12 @@ impl<'a> TransactionExecutor<'a> {
         loop {
             match preparator.prepare_for_strategy(signer, &self.current, cleanup).await {
                 Err(err) if err.is_transient() => {
-                    retry.warn(|intent_id| warn!(intent_id, error = ?err, "Retrying transaction preparation"));
+                    retry.warn(Backoff::Preparation, |intent_id| {
+                        warn!(intent_id, error = ?err, "Retrying transaction preparation")
+                    });
                     let _ = preparator.cleanup_resources(signer, cleanup, false).await;
                     cleanup.alt_reservation.clear();
-                    retry.wait().await?;
+                    retry.wait(Backoff::Preparation).await?;
                 }
                 result => return result.map_err(Into::into),
             }
@@ -320,7 +322,11 @@ impl<'a> TransactionExecutor<'a> {
                         if !has_commit || !error.can_retry_stage_write() {
                             return Err(error.into());
                         }
-                        retry.wait().await?;
+                        retry.warn(
+                            Backoff::StageWrite,
+                            |intent_id| warn!(intent_id, %error, "Retrying outbox stage write"),
+                        );
+                        retry.wait(Backoff::StageWrite).await?;
                     }
                     self.report.previous_blockhash = None;
                     *recorded = true;

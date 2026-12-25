@@ -1,4 +1,4 @@
-use metrics::metrics::settlement;
+use metrics::metrics::settlement::{self, Backoff};
 use tracing::warn;
 
 use crate::{
@@ -37,10 +37,13 @@ pub(in crate::execution) async fn report_and_close_intent(
     let mut payload = crate::execution::report::build_sent_commit(meta, &result, execution_report);
     let intent_id = payload.intent_id;
     let base_confirmed = result.is_ok() || follow_up;
-    let notify = |receipt| async move {
+    let notify = async |receipt, retry: &mut Retry| {
         outbox_client.notify_commit_sent(receipt).await.inspect_err(|error| {
             settlement::receipt_write_failed(base_confirmed);
-            warn!(intent_id, base_confirmed, %error, "Settlement receipt write failed");
+            retry.warn(
+                Backoff::Receipt,
+                |_| warn!(intent_id, base_confirmed, %error, "Settlement receipt write failed"),
+            );
         })
     };
 
@@ -51,7 +54,7 @@ pub(in crate::execution) async fn report_and_close_intent(
     {
         // Retry only the receipt, checking for a lost acknowledgement first.
         retry.reset();
-        while let Err(error) = notify(payload.clone()).await {
+        while let Err(error) = notify(payload.clone(), retry).await {
             if matches!(outbox_client.fetch_outbox_intent(intent_id).await, Ok(None)) {
                 break;
             }
@@ -61,10 +64,10 @@ pub(in crate::execution) async fn report_and_close_intent(
             {
                 message.truncate(message.floor_char_boundary(512));
             }
-            retry.wait().await?;
+            retry.wait(Backoff::Receipt).await?;
         }
     } else {
-        notify(payload).await?;
+        notify(payload, retry).await?;
     }
     result
 }
