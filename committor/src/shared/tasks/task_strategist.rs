@@ -120,11 +120,8 @@ impl TaskStrategist {
             return Self::build_strategy(commit_tasks, authority, uniqueness_nonce).map(Into::into);
         }
 
-        // We can unite in 1 tx a lot of commits
-        // but then there's a possibility of hitting CPI limit, aka
-        // MaxInstructionTraceLengthExceeded error.
-        // So we limit tasks len with 22 total tasks
-        // The runner can also split a combined transaction after a recoverable limit error.
+        // Bound the risk of exceeding the CPI instruction trace limit before sending.
+        // The runner cannot change stage boundaries once the outbox records the plan.
         if commit_tasks.len() + follow_up_tasks.len() > MAX_UNITED_TASKS_LEN {
             return Self::build_split_plan(
                 commit_tasks,
@@ -134,9 +131,8 @@ impl TaskStrategist {
             );
         }
 
-        // Clone tasks since strategies applied to united case maybe suboptimal for regular one
-        // Unite tasks to attempt running as single tx
-        let combined_tasks = [commit_tasks.clone(), follow_up_tasks.clone()].concat();
+        // Keep the original groups available if the combined transaction won't fit.
+        let combined_tasks = [commit_tasks.as_slice(), follow_up_tasks.as_slice()].concat();
         let combined_plan =
             match TaskStrategist::build_strategy(combined_tasks, authority, uniqueness_nonce) {
                 Ok(strategy) => TransactionPlan::from(strategy),
@@ -874,7 +870,8 @@ mod tests {
                         TaskBuilder::commit_tasks(&info_provider, &intent).await.unwrap();
                     let follow_ups =
                         TaskBuilder::follow_up_tasks(&info_provider, &intent).await.unwrap();
-                    assert_eq!(commits.len(), 1 + usize::from(combined));
+                    let inline_action = combined && undelegate;
+                    assert_eq!(commits.len(), 1 + usize::from(inline_action));
                     let Task::CommitFinalize(task) = &mut commits[0] else {
                         panic!("all commit intents must use CommitFinalize");
                     };
@@ -898,10 +895,10 @@ mod tests {
                     assert_eq!(buffer_ix.program_id, delegation_program_api::id());
                     assert_eq!(
                         follow_ups.len(),
-                        usize::from(!combined) + 2 * usize::from(undelegate)
+                        usize::from(!inline_action) + 2 * usize::from(undelegate)
                     );
                     let mut tail = follow_ups.iter();
-                    if !combined {
+                    if !inline_action {
                         assert!(matches!(tail.next(), Some(Task::BaseAction(_))));
                     }
                     if undelegate {

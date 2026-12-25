@@ -17,7 +17,7 @@ use super::*;
 use crate::{
     execution::{cleanup::clean, test_utils::*},
     shared::tasks::{
-        UndelegateTask,
+        Task, UndelegateTask,
         commit_delivery::CommitDelivery,
         utils::{TransactionUtils, create_action_tasks, create_commit_finalize_task},
     },

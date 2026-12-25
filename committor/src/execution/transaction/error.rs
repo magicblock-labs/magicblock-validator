@@ -47,15 +47,6 @@ impl TransactionExecutionError {
         }
     }
 
-    pub fn is_recoverable_by_splitting(&self) -> bool {
-        matches!(
-            self,
-            Self::CpiLimitError(_, _)
-                | Self::LoadedAccountsDataSizeExceeded(_, _)
-                | Self::TransactionTooLargeError(_)
-        )
-    }
-
     pub fn task_index(&self, task_instruction_offset: u8) -> Option<u8> {
         self.instruction_index()?.checked_sub(task_instruction_offset)
     }
@@ -108,7 +99,7 @@ impl TransactionExecutionError {
             delegation_program_api::error::DlpError::CommitRecordAlreadyInitialized as u32;
 
         match err {
-            // Some tx may use too much CPIs and we can handle it in certain cases
+            // Report the instruction trace limit even if an action hit it.
             transaction_err @ TransactionError::InstructionError(
                 _,
                 InstructionError::MaxInstructionTraceLengthExceeded,
