@@ -65,12 +65,6 @@ impl RecordedResult {
             inner: result.inner.map_err(Arc::new),
         }
     }
-    fn poisoned(id: u64) -> Self {
-        Self {
-            id,
-            inner: Err(Arc::new(IntentExecutorError::PoisonedIntentError)),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -271,51 +265,20 @@ impl IntentExecutor {
             return;
         };
 
-        // Report
-        let is_err = result.inner.as_ref().inspect_err(|err| {
+        if let Err(err) = &result.inner {
             error!(intent_id = intent.intent_id, error = ?err, "Failed to execute intent bundle");
-        }).is_err();
-        Self::execution_metrics(instant.elapsed(), &intent, &result.inner);
-        let mut scheduler = scheduler.lock();
-        if is_err {
-            // Poison this intent's pubkeys and evict any successor that's
-            // reachable from them, so a terminal failure can't leave the
-            // scheduler permanently stuck on dead accounts.
-            let pubkeys = intent.get_all_committed_pubkeys();
-            warn!(pubkeys = ?pubkeys, "Intents for following pubkeys are now permanently poisoned for the life of this process.");
-            let poisoned_intents = match scheduler.failed(&intent) {
-                Ok(intents) => intents,
-                Err(err) => {
-                    error!(intent_id = intent.intent_id, error = ?err, "Intent scheduler state is inconsistent");
-                    result.inner = Err(err.into());
-                    Vec::new()
-                }
-            };
-            metrics::set_committor_poisoned_keys_count(scheduler.poisoned_keys_count() as i64);
-            drop(scheduler);
-            #[cfg(test)]
-            Self::broadcast_result(
-                RecordedResult::new(intent.intent_id, result),
-                &result_sender,
-            );
-            Self::report_poisoned_intents(
-                poisoned_intents,
-                #[cfg(test)]
-                &result_sender,
-            );
-        } else {
-            // Remove executed task from Scheduler to unblock other intents
-            if let Err(err) = scheduler.complete(&intent) {
-                error!(intent_id = intent.intent_id, error = ?err, "Intent scheduler state is inconsistent");
-                result.inner = Err(err.into());
-            }
-            drop(scheduler);
-            #[cfg(test)]
-            Self::broadcast_result(
-                RecordedResult::new(intent.intent_id, result),
-                &result_sender,
-            );
         }
+        Self::execution_metrics(instant.elapsed(), &intent, &result.inner);
+        // Release only this intent after its last attempt, regardless of outcome.
+        if let Err(err) = scheduler.lock().complete(&intent) {
+            error!(intent_id = intent.intent_id, error = ?err, "Intent scheduler state is inconsistent");
+            result.inner = Err(err.into());
+        }
+        #[cfg(test)]
+        Self::broadcast_result(
+            RecordedResult::new(intent.intent_id, result),
+            &result_sender,
+        );
 
         // Free worker
         drop(execution_permit);
@@ -331,18 +294,6 @@ impl IntentExecutor {
         {
             warn!(error = ?err, "No result listeners");
         };
-    }
-
-    fn report_poisoned_intents(
-        poisoned_intents: Vec<OutboxIntentBundle>,
-        #[cfg(test)] result_sender: &broadcast::Sender<RecordedResult>,
-    ) {
-        metrics::inc_committor_cascade_voided_intents_count_by(poisoned_intents.len() as u64);
-        for intent in poisoned_intents {
-            warn!(poisoned_intent = ?intent.intent_id, "Intent poisoned");
-            #[cfg(test)]
-            Self::broadcast_result(RecordedResult::poisoned(intent.intent_id), result_sender);
-        }
     }
 
     /// Executes an intent, retrying plausibly-transient failures with a
@@ -723,116 +674,54 @@ mod tests {
         );
     }
 
-    /// A failed head reports its own real error, and every successor
-    /// voided by the poisoning cascade gets its own `PoisonedIntentError`
-    /// report - not silence. Previously the cascaded successors were left
-    /// in `blocked_intents` forever with no report at all, which hung this
-    /// exact test (10 intents sharing one pubkey, waiting for 10 results)
-    /// indefinitely. The bounded `timeout` here turns any regression back
-    /// into a fast failure instead of another indefinite hang.
-    #[tokio::test]
-    async fn test_multiple_failures() {
-        let (sender, worker, _db) = setup_engine(true); // Worker that always fails
-        let result_subscriber = worker.spawn();
-        let mut result_receiver = result_subscriber.subscribe();
-
-        // All intents share one pubkey: the head executes and fails, and
-        // the cascade voids every successor queued behind it.
-        const NUM_FAILURES: usize = 10;
-        let pubkey = pubkey!("1111111111111111111111111111111111111111111");
-        for i in 0..NUM_FAILURES {
-            let msg = create_test_intent_bundle(i as u64, &[pubkey], &[]);
-            sender.try_send(msg).unwrap();
+    #[tokio::test(start_paused = true)]
+    async fn each_queued_intent_reports_its_own_failure_in_order() {
+        let runner = MockRunner::new_failing();
+        let attempts = runner.attempts.clone();
+        let (sender, worker, _db) = setup_engine_with_runner(runner);
+        let mut results = worker.spawn().subscribe();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        for (id, keys) in [(1, vec![a]), (2, vec![a, b]), (3, vec![b])] {
+            sender.try_send(create_test_intent_bundle(id, &keys, &[])).unwrap();
         }
 
-        let mut results = Vec::with_capacity(NUM_FAILURES);
-        for _ in 0..NUM_FAILURES {
-            let result = timeout(Duration::from_secs(5), result_receiver.recv())
-                .await
-                .expect("must not hang waiting for poisoned successors to be reported")
-                .unwrap();
-            results.push(result);
-        }
-
-        // The head (id 0) executed and reports its own real error.
-        let head = results.iter().find(|r| r.id == 0).unwrap();
-        assert!(
-            matches!(
-                head.inner.as_ref().unwrap_err().as_ref(),
+        for id in 1..=3 {
+            let result = timeout(Duration::from_secs(5), results.recv()).await.unwrap().unwrap();
+            assert_eq!(result.id, id);
+            assert!(matches!(
+                result.inner.unwrap_err().as_ref(),
                 ExecutorError::FailedExecution(_)
-            ),
-            "head should report the real executor error, got {:?}",
-            head.inner
-        );
-
-        // Every other intent was queued behind the head, never executed,
-        // and was voided by the cascade instead.
-        for id in 1..NUM_FAILURES as u64 {
-            let voided = results.iter().find(|r| r.id == id).unwrap();
-            assert!(
-                matches!(
-                    voided.inner.as_ref().unwrap_err().as_ref(),
-                    ExecutorError::PoisonedIntentError
-                ),
-                "intent {id} should be reported as poisoned, got {:?}",
-                voided.inner
-            );
+            ));
         }
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
 
-    /// A poisoned pubkey rejects future intents silently (no broadcast -
-    /// they never entered the scheduler), while unrelated pubkeys keep
-    /// executing and reporting normally, proving poisoning doesn't leak
-    /// across unrelated accounts.
-    #[tokio::test]
-    async fn test_poisoned_pubkey_rejects_future_intents_silently() {
-        let (sender, worker, _db) = setup_engine(true); // Worker that always fails
-        let result_subscriber = worker.spawn();
-        let mut result_receiver = result_subscriber.subscribe();
+    #[tokio::test(start_paused = true)]
+    async fn queued_and_new_intents_can_succeed_after_retry_exhaustion() {
+        let runner = MockRunner::new_transient(MAX_INTENT_ATTEMPTS as usize);
+        let attempts = runner.attempts.clone();
+        let (sender, worker, _db) = setup_engine_with_runner(runner);
+        let mut results = worker.spawn().subscribe();
+        let key = Pubkey::new_unique();
+        let send = |id| sender.try_send(create_test_intent_bundle(id, &[key], &[])).unwrap();
+        send(1);
+        send(2);
 
-        let poisoned_pubkey = pubkey!("1111111111111111111111111111111111111111111");
-        let head = create_test_intent_bundle(0, &[poisoned_pubkey], &[]);
-        let successor = create_test_intent_bundle(1, &[poisoned_pubkey], &[]);
-        sender.try_send(head).unwrap();
-        sender.try_send(successor).unwrap();
+        let first = timeout(Duration::from_secs(10), results.recv()).await.unwrap().unwrap();
+        assert_eq!(first.id, 1);
+        assert!(first.is_err());
+        let queued = timeout(Duration::from_secs(5), results.recv()).await.unwrap().unwrap();
+        assert_eq!(queued.id, 2);
+        assert!(queued.is_ok());
 
-        // Head fails for real, successor is voided by the cascade.
-        for _ in 0..2 {
-            let result = timeout(Duration::from_secs(5), result_receiver.recv())
-                .await
-                .expect("must not hang")
-                .unwrap();
-            assert!(result.is_err());
-        }
-
-        // A brand new intent on the now-poisoned pubkey is rejected at
-        // admission - it never reaches an executor, so no broadcast for
-        // it ever arrives.
-        let rejected = create_test_intent_bundle(2, &[poisoned_pubkey], &[]);
-        sender.try_send(rejected).unwrap();
-        let silence = timeout(Duration::from_millis(300), result_receiver.recv()).await;
-        assert!(
-            silence.is_err(),
-            "poisoned pubkey must not produce a broadcast for a rejected intent"
-        );
-
-        // An intent on an unrelated pubkey is unaffected by the poisoning
-        // and still executes (and fails for real, not as poisoned).
-        let unrelated_pubkey = pubkey!("21111111111111111111111111111111111111111111");
-        let unrelated = create_test_intent_bundle(3, &[unrelated_pubkey], &[]);
-        sender.try_send(unrelated).unwrap();
-        let result = timeout(Duration::from_secs(5), result_receiver.recv())
-            .await
-            .expect("must not hang")
-            .unwrap();
-        assert_eq!(result.id, 3);
-        assert!(
-            matches!(
-                result.inner.as_ref().unwrap_err().as_ref(),
-                ExecutorError::FailedExecution(_)
-            ),
-            "unrelated pubkey should fail for real, not as poisoned: {:?}",
-            result.inner
+        send(3);
+        let new = timeout(Duration::from_secs(5), results.recv()).await.unwrap().unwrap();
+        assert_eq!(new.id, 3);
+        assert!(new.is_ok());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            MAX_INTENT_ATTEMPTS as usize + 2
         );
     }
 

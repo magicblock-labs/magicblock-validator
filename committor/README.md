@@ -33,9 +33,10 @@ and [address lookup tables](../table-mania/README.md). Work affecting the same
 accounts is ordered while independent work can proceed concurrently.
 
 Scheduling reserves a commit ID in each committed account and captures it in the
-intent. Fees use those IDs, and retries never allocate replacements. A failed
-unsettled commit keeps its outbox; dependent work stays blocked for the rest of
-the process and can be recovered after restart.
+intent. Fees use those IDs, and retries never allocate replacements. When the
+worker finishes its attempts, the next eligible intent runs in account order
+even if the previous one failed. An unsettled commit keeps its outbox for
+restart recovery. Base can reject later commits if it still expects an earlier ID.
 
 ## Settlement receipts
 
