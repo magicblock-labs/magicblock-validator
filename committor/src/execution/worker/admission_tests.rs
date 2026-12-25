@@ -10,7 +10,6 @@ use futures_util::poll;
 use rpc_client::MagicBlockRpcClientError;
 use solana_pubkey::Pubkey;
 use solana_signature::Signature;
-use solana_transaction_error::TransactionError;
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -66,9 +65,12 @@ impl IntentRunner for ControlledExecutor {
             } else {
                 Err(IntentExecutorError::FailedExecution(
                     TransactionExecutionError::InternalError(InternalError::from(
-                        MagicBlockRpcClientError::SentTransactionError(
-                            TransactionError::BlockhashNotFound,
-                            Signature::default(),
+                        MagicBlockRpcClientError::from(
+                            solana_rpc_client_api::client_error::Error::from(
+                                solana_rpc_client_api::client_error::ErrorKind::Custom(
+                                    "offline".to_owned(),
+                                ),
+                            ),
                         ),
                     )),
                 ))
@@ -209,6 +211,14 @@ async fn admission_respects_normal_and_hard_boundaries() {
             sender.max_capacity() - usize::from(!admitted)
         );
     }
+
+    // At the resident limit only a completion can unblock admission.
+    let (_sender, mut engine, _attempts, _db) = setup();
+    for _ in 0..MAX_RESIDENT_INTENTS {
+        engine.running_executors.spawn(std::future::pending());
+    }
+    engine.execution_capacity_changed.notify_one();
+    assert!(poll!(Box::pin(engine.next_scheduled_intent())).is_pending());
 }
 
 /// Proves independent work can use spare executors beyond normal capacity.
