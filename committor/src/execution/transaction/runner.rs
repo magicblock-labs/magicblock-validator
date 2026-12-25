@@ -47,7 +47,7 @@ pub(in crate::execution) struct TransactionExecutor<'a> {
     pub(super) committed_pubkeys: &'a [Pubkey],
     pub(super) current: TransactionStrategy,
     follow_up: Option<TransactionStrategy>,
-    pending_transaction: Option<PendingTransaction>,
+    pending_transaction: Option<(PendingTransaction, Option<u64>)>,
     current_attempt: u8,
     final_attempt_error: Option<TransactionExecutionError>,
 }
@@ -192,13 +192,14 @@ impl<'a> TransactionExecutor<'a> {
         loop {
             if self.pending_transaction.is_none() && !reconciled_outbox {
                 reconciled_outbox = true;
-                self.pending_transaction = self.recover_pending_from_outbox().await;
+                self.pending_transaction =
+                    self.recover_pending_from_outbox().await.map(|pending| (pending, None));
             }
 
-            if let Some(ref pending) = self.pending_transaction {
+            if let Some((ref pending, height)) = self.pending_transaction {
                 self.report.progress.transaction =
                     TransactionProgress::Submitted(pending.signature);
-                if resolve_pending_signature(&ctx.intent_client, pending).await? {
+                if resolve_pending_signature(&ctx.intent_client, pending, height, None).await? {
                     self.report.progress.transaction =
                         TransactionProgress::Confirmed(pending.signature);
                     break Ok(Ok(pending.signature));
@@ -225,7 +226,7 @@ impl<'a> TransactionExecutor<'a> {
 
             // Keep this attempt's resources outside the cancellable preparation future.
             let cleanup = self.report.cleanup.push_mut(CleanupResources::default());
-            let prepared_transaction = prepare_transaction(
+            let (prepared_transaction, last_valid_block_height) = prepare_transaction(
                 &ctx.intent_client,
                 ctx.signer(),
                 ctx.transaction_preparator.as_ref(),
@@ -257,7 +258,7 @@ impl<'a> TransactionExecutor<'a> {
 
             // Now record locally signature of tx we about to send
             // Precaution for timeout in between
-            self.pending_transaction = Some(pending);
+            self.pending_transaction = Some((pending, Some(last_valid_block_height)));
             self.report.progress.transaction = TransactionProgress::Submitted(pending.signature);
             let signature = &pending.signature;
 

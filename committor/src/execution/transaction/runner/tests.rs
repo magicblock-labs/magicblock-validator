@@ -119,7 +119,7 @@ async fn timeout_preserves_actions_and_resolves_pending_transactions() {
                 ),
             };
             if has_pending_transaction {
-                runner.pending_transaction = Some(pending);
+                runner.pending_transaction = Some((pending, None));
             }
             let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
             let result = runner
@@ -210,8 +210,24 @@ struct UnconfirmedRpc(MockSender, std::sync::Mutex<bool>);
 impl RpcSender for UnconfirmedRpc {
     async fn send(&self, request: RpcRequest, params: json::Value) -> RpcResult<json::Value> {
         match request {
+            RpcRequest::GetLatestBlockhash => {
+                return Ok(json::json!({"context":{"slot":1000},"value":{
+                    "blockhash":solana_hash::Hash::new_unique().to_string(), "lastValidBlockHeight":999
+                }}));
+            }
             RpcRequest::IsBlockhashValid => *self.1.lock().unwrap() = true,
-            RpcRequest::GetSignatureStatuses if !*self.1.lock().unwrap() => {
+            RpcRequest::GetSignatureStatuses if params[1]["searchTransactionHistory"] == true => {
+                let response = self.0.send(request, params.clone()).await?;
+                // A processed slot of 1200 alone cannot prove absence through slot 1151.
+                if response["context"]["slot"] == 1200 {
+                    assert_eq!(params[1]["commitment"], "finalized");
+                    assert_eq!(params[1]["minContextSlot"], 1151);
+                }
+                return Ok(response);
+            }
+            RpcRequest::GetSignatureStatuses
+                if params[1]["searchTransactionHistory"] != true && !*self.1.lock().unwrap() =>
+            {
                 return Ok(json::json!({ "context": { "slot": 1 }, "value": [null] }));
             }
             _ => {}
@@ -230,17 +246,12 @@ impl RpcSender for UnconfirmedRpc {
 
 #[tokio::test(start_paused = true)]
 async fn unconfirmed_commit_is_resolved_before_it_is_resent() {
-    // Once the blockhash has expired the transaction is confirmed, or not found.
-    const LANDED: &str =
-        r#"[{"slot":1,"confirmations":1,"status":{"Ok":null},"confirmationStatus":"confirmed"}]"#;
     for status in [LANDED, "[null]"] {
         let mut ctx = executor(vec![], None).await;
         let mut mocks = MocksMap::default();
-        // The confirmation wait sees expiry, then pending-signature recovery verifies it.
-        for _ in 0..2 {
-            mock_response(&mut mocks, RpcRequest::IsBlockhashValid, false);
-        }
-        mock_response(&mut mocks, RpcRequest::GetSignatureStatuses, status);
+        // The shared confirmer checks expiry before the runner reconciles.
+        mock_response(&mut mocks, RpcRequest::IsBlockhashValid, false);
+        mock_expiry(&mut mocks, status, false);
         let sender = MockSender::new_with_mocks_map("succeeds", mocks);
         let config = RpcClientConfig::with_commitment(CommitmentConfig::confirmed());
         let rpc = RpcClient::new_sender(UnconfirmedRpc(sender, Default::default()), config);

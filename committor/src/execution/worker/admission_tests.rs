@@ -51,7 +51,11 @@ struct ControlledExecutor(mpsc::UnboundedSender<Attempt>);
 
 #[async_trait]
 impl IntentRunner for ControlledExecutor {
-    async fn execute(self: Arc<Self>, intent: &OutboxIntentBundle) -> IntentExecutionResult {
+    async fn execute(
+        self: Arc<Self>,
+        intent: &OutboxIntentBundle,
+        _: &mut Retry,
+    ) -> IntentExecutionResult {
         let (finish, finished) = oneshot::channel();
         self.0.send(Attempt { id: intent.intent_id, finish }).unwrap();
         let success = finished.await.unwrap();

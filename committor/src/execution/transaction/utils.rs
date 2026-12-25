@@ -17,12 +17,13 @@ use tracing::{error, info};
 use crate::{
     execution::{
         IntentExecutionReport,
-        client::IntentExecutionClient,
+        client::{BlockhashExpiry, IntentExecutionClient},
         error::{IntentExecutorError, IntentExecutorResult},
         preparation::{
             TransactionPreparator, cleanup_resources::CleanupResources,
             error::TransactionPreparatorError,
         },
+        worker::Retry,
     },
     shared::tasks::{
         Task,
@@ -50,13 +51,13 @@ pub(crate) async fn prepare_transaction<T: TransactionPreparator + ?Sized>(
     transaction_preparator: &T,
     transaction_strategy: &TransactionStrategy,
     cleanup: &mut CleanupResources,
-) -> Result<VersionedTransaction, TransactionPreparatorError> {
+) -> Result<(VersionedTransaction, u64), TransactionPreparatorError> {
     let mut prepared_message = transaction_preparator
         .prepare_for_strategy(authority, transaction_strategy, cleanup)
         .await?;
 
     // Get latest blockhash(Part of preparation I guess)
-    let blockhash = client
+    let (blockhash, last_valid_block_height) = client
         .get_latest_blockhash()
         .await
         .map_err(TransactionPreparatorError::GetLatestBlockhash)?;
@@ -65,7 +66,7 @@ pub(crate) async fn prepare_transaction<T: TransactionPreparator + ?Sized>(
     // Create and sign transaction(Part of transaction preparation i guess, hence the errors)
     let transaction = VersionedTransaction::try_new(prepared_message, &[&authority])
         .map_err(TransactionPreparatorError::Signer)?;
-    Ok(transaction)
+    Ok((transaction, last_valid_block_height))
 }
 
 pub(in crate::execution) enum PendingSignatureStatus {
@@ -75,8 +76,7 @@ pub(in crate::execution) enum PendingSignatureStatus {
     /// window, or found below the client's commitment - its outcome may
     /// still change. Callers must not resend.
     Pending,
-    /// The transaction landed and failed, or its blockhash has expired
-    /// without landing - guaranteed dead, safe to send a new transaction.
+    /// Base reported failure, or finalized history missed the signature after expiry.
     Rejected,
     /// The RPC returned no entry at all for the single signature we asked
     /// about - a contract violation, not a normal "not found yet" response.
@@ -85,93 +85,77 @@ pub(in crate::execution) enum PendingSignatureStatus {
     Anomalous,
 }
 
-/// Checks a pending signature loaded from the outbox against the full
-/// transaction history. A signature that isn't found on-chain is ambiguous
-/// on its own — Solana's RPC can't tell "never sent" apart from "sent but
-/// not yet landed" — so we additionally check whether its blockhash is
-/// still valid to decide between `Pending` (may still land) and `Rejected`
-/// (guaranteed dead).
-///
-/// Blockhash validity is checked *before* signature status, not after.
-/// Validity is monotonic (once expired, it stays expired), so a
-/// slightly-stale "expired" reading is still safe to act on later. But
-/// "signature not found" is a snapshot that can flip to "found" at any
-/// later instant — if we checked it first and the blockhash-expired check
-/// second, the tx could land in the gap between the two calls and we'd
-/// wrongly conclude `Rejected`, causing a double execution.
-pub(in crate::execution) async fn check_pending_signature(
+async fn check_pending_signature(
     client: &IntentExecutionClient,
     pending: &PendingTransaction,
+    expiry: &mut BlockhashExpiry,
 ) -> IntentExecutorResult<PendingSignatureStatus> {
-    let blockhash_still_valid = client
-        .is_blockhash_valid(&pending.blockhash)
-        .await
-        .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
-
     let statuses = client
-        .get_signature_statuses_with_history(std::slice::from_ref(&pending.signature))
+        .get_signature_statuses_with_history(&[pending.signature], expiry)
         .await
         .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
 
-    match statuses.first() {
-        Some(Some(status)) if !status.satisfies_commitment(client.commitment()) => {
+    match statuses.value.as_slice() {
+        [Some(status)] if !status.satisfies_commitment(client.commitment()) => {
             Ok(PendingSignatureStatus::Pending)
         }
-        Some(Some(TransactionStatus { err: None, .. })) => {
+        [Some(TransactionStatus { err: None, .. })] => {
             settlement::resolution(Resolution::Confirmed);
             Ok(PendingSignatureStatus::Succeeded)
         }
-        Some(Some(TransactionStatus { err: Some(err), .. })) => {
+        [Some(TransactionStatus { err: Some(err), .. })] => {
             settlement::resolution(Resolution::Failed);
             info!(pending_signature = %pending.signature, error = ?err, "Pending settlement transaction failed on chain");
             Ok(PendingSignatureStatus::Rejected)
         }
-        // Not found on-chain (but present in the response): could be
-        // genuinely never sent, or simply not landed yet.
-        Some(None) => {
-            if blockhash_still_valid {
-                Ok(PendingSignatureStatus::Pending)
-            } else {
-                settlement::resolution(Resolution::Expired);
-                info!(pending_signature = %pending.signature, "Pending settlement transaction expired without landing");
-                Ok(PendingSignatureStatus::Rejected)
+        // The initial miss can predate a landing. Require finalized history
+        // covering the slot where we observed expiry.
+        [None] if let BlockhashExpiry::AwaitingHistory(slot) = *expiry => {
+            if statuses.context.slot < slot {
+                return Ok(PendingSignatureStatus::Pending);
             }
+            settlement::resolution(Resolution::Expired);
+            info!(pending_signature = %pending.signature, "Pending settlement transaction expired without landing");
+            client.invalidate_cached_blockhash().await;
+            Ok(PendingSignatureStatus::Rejected)
         }
-        // We requested exactly one signature, so a response with no entry
-        // at all violates the RPC contract - the node is misbehaving. Report
-        // `Anomalous` rather than `Rejected`, since wrongly concluding the tx
-        // is dead risks a double-send/double-execution; callers bound how
-        // many consecutive anomalies they tolerate before giving up.
-        None => {
-            error!(pending_signature = ?pending.signature, "RPC returned no entry for requested signature status");
+        [None] => {
+            client
+                .check_blockhash(&pending.blockhash, expiry)
+                .await
+                .map_err(IntentExecutorError::GetPendingSignatureStatusError)?;
+            Ok(PendingSignatureStatus::Pending)
+        }
+        // Exactly one status is required for our single signature.
+        _ => {
+            error!(pending_signature = ?pending.signature, "RPC returned an unexpected number of signature statuses");
             Ok(PendingSignatureStatus::Anomalous)
         }
     }
 }
 
-/// Waits until a pending signature resolves definitively, sleeping and
-/// re-checking while `Pending` (naturally bounded by the blockhash's own
-/// expiry window). Returns `true` if the transaction landed successfully,
-/// `false` if it's guaranteed dead (failed on-chain or blockhash expired).
-/// Callers that don't already sit inside a retry loop (e.g. resuming after
-/// a restart) should use this instead of calling `check_pending_signature`
-/// directly, to avoid acting on a `Pending` result as if it were safe to
-/// resend.
+/// Return true for a confirmed success, false for a confirmed failure
+/// or a signature that is still absent in finalized history after expiry.
 pub(in crate::execution) async fn resolve_pending_signature(
     client: &IntentExecutionClient,
     pending: &PendingTransaction,
+    last_valid_block_height: Option<u64>,
+    mut retry: Option<&mut Retry>,
 ) -> IntentExecutorResult<bool> {
-    /// Consecutive `Anomalous` responses tolerated before giving up -
-    /// genuine `Pending` is unbounded (it already ends once the blockhash
-    /// expires), this only guards against a misbehaving RPC that never
-    /// returns a usable answer.
+    /// Only malformed responses count toward this limit. A pending signature
+    /// remains unresolved until Base supplies evidence for the original hash.
     const MAX_CONSECUTIVE_ANOMALIES: u8 = 5;
 
+    let mut expiry = client.blockhash_expiry(&pending.blockhash, last_valid_block_height);
     let mut consecutive_anomalies = 0u8;
     loop {
-        let status = check_pending_signature(client, pending)
+        let status = match check_pending_signature(client, pending, &mut expiry)
             .await
-            .inspect_err(|_| settlement::resolution(Resolution::RpcError))?;
+            .inspect_err(|_| settlement::resolution(Resolution::RpcError))
+        {
+            Err(err) if err.is_transient() => PendingSignatureStatus::Pending,
+            result => result?,
+        };
         match status {
             PendingSignatureStatus::Succeeded => return Ok(true),
             PendingSignatureStatus::Rejected => return Ok(false),
@@ -188,9 +172,15 @@ pub(in crate::execution) async fn resolve_pending_signature(
             break Err(IntentExecutorError::PendingSignatureResolutionError(
                 pending.signature,
             ));
+        }
+        if let Some(retry) = &mut retry {
+            // Restart recovery keeps the account queues while yielding the worker slot.
+            retry.wait().await.ok_or(IntentExecutorError::PendingSignatureResolutionError(
+                pending.signature,
+            ))?;
         } else {
             sleep(PENDING_SIGNATURE_POLL_INTERVAL).await;
-        };
+        }
     }
 }
 
