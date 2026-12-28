@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    iter::once,
     mem,
     num::NonZeroUsize,
     pin::Pin,
@@ -520,7 +521,7 @@ where
 
         self.remote_account_provider
             .has_any_subscription_reason(
-                ata_pubkeys.iter().chain(std::iter::once(pubkey)),
+                ata_pubkeys.iter().chain(once(pubkey)),
                 SubscriptionReason::AtaProjection,
             )
             .await
@@ -2331,8 +2332,8 @@ where
                 error!(%pubkey, %error, "Failed to parse delegation record");
             })
             .ok()?;
+        let image = resolved.account.read();
         if resolved.delegation.is_none() {
-            let image = resolved.account.read();
             if let Some(request) =
                 delegation::parse_undelegation_request(pubkey, image.data(), image.slot())
             {
@@ -2340,17 +2341,8 @@ where
             } else if !is_internal_dlp_account_data(image.data()) {
                 return None;
             }
-        }
-        if let Some(owner) = resolved.owner_to_watch() {
-            let provider = self.remote_account_provider.clone();
-            tokio::spawn(async move {
-                if let Err(error) = provider.subscribe_program(owner).await {
-                    warn!(
-                        "Failed to subscribe to owner program {} for account {}: {}",
-                        owner, pubkey, error
-                    );
-                }
-            });
+        } else if image.is(AccountMode::Delegated) {
+            self.watch_owners(once(image.owner()));
         }
         Some(resolved)
     }

@@ -181,7 +181,6 @@ pub(super) async fn resolve_accounts<T: ChainRpcClient, U: ChainPubsubClient>(
 
     let first_target = requests.len();
     let mut missing_delegation_record = Vec::new();
-    let mut owners = HashSet::new();
     for pair in pairs {
         let pubkey = pair.pubkey;
         let record = pair.companion.as_ref().map(|record| (pair.companion_pubkey, record));
@@ -192,9 +191,6 @@ pub(super) async fn resolve_accounts<T: ChainRpcClient, U: ChainPubsubClient>(
                 return Err(error);
             }
         };
-        if let Some(owner) = resolved.owner_to_watch() {
-            owners.insert(owner);
-        }
         let (delegated_to_other, actions) = if let Some((record, actions)) = resolved.delegation {
             let other = delegation::delegated_to_other(&this.validator_pubkey, &record);
             let actions =
@@ -217,10 +213,13 @@ pub(super) async fn resolve_accounts<T: ChainRpcClient, U: ChainPubsubClient>(
     }
 
     // A malformed record must not drop the watches for an earlier pair.
+    let mut owners = HashSet::new();
     for request in &requests[first_target..] {
-        if !request.account.read().is(AccountMode::Delegated) {
+        let account = request.account.read();
+        if !account.is(AccountMode::Delegated) {
             continue;
         }
+        owners.insert(account.owner());
         let pubkey = request.pubkey;
         if this.account_mode(&pubkey).is_some_and(|mode| mode != AccountMode::Delegated) {
             this.cleanup_undelegation_tracking_for_completed_account(pubkey).await;
@@ -228,20 +227,7 @@ pub(super) async fn resolve_accounts<T: ChainRpcClient, U: ChainPubsubClient>(
         this.cleanup_direct_subscription_for_delegated_account(pubkey, None).await;
     }
 
-    if !owners.is_empty() {
-        let provider = provider.clone();
-        tokio::spawn(async move {
-            join_all(owners.into_iter().map(|owner| {
-                let provider = &provider;
-                async move {
-                    if let Err(error) = provider.subscribe_program(owner).await {
-                        warn!(program_id = %owner, %error, "Failed to subscribe to owner program");
-                    }
-                }
-            }))
-            .await;
-        });
-    }
+    this.watch_owners(owners.into_iter());
 
     Ok(ResolvedAccounts {
         requests,
