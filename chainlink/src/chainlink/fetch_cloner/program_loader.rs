@@ -8,7 +8,7 @@ use tracing::*;
 
 use super::{
     CompanionFetchLogContext, FetchCloner, ProgramVerifyState, log_companion_fetch_failure,
-    subscription::release_program_data_subs,
+    subscription::release_subs, types::ResolvedPair,
 };
 use crate::remote_account_provider::{
     ChainPubsubClient, ChainRpcClient, SubscriptionReason,
@@ -42,7 +42,7 @@ fn schedule_deferred_verify<T, U>(
     this: &FetchCloner<T, U>,
     pubkey: Pubkey,
     account: &AccountBuilder,
-    companion_fetch_log_context: &CompanionFetchLogContext,
+    log_context: &CompanionFetchLogContext,
     elapsed: Duration,
 ) where
     T: ChainRpcClient,
@@ -60,7 +60,7 @@ fn schedule_deferred_verify<T, U>(
     }
     let this = this.clone();
     let account = account.clone();
-    let ctx = companion_fetch_log_context.clone();
+    let ctx = log_context.clone();
     let delay = PROGRAM_VERIFY_THROTTLE.saturating_sub(elapsed) + Duration::from_millis(10);
     tokio::task::spawn(async move {
         tokio::time::sleep(delay).await;
@@ -68,9 +68,8 @@ fn schedule_deferred_verify<T, U>(
             state.deferred_verify = false;
         }
         // Box-erased to break the async type cycle with the handler.
-        let fut: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(
-            handle_executable_sub_update_with_context(&this, pubkey, account, &ctx),
-        );
+        let fut: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> =
+            Box::pin(handle_update(&this, pubkey, account, &ctx));
         fut.await;
     });
 }
@@ -87,7 +86,7 @@ async fn resolve_update_for_loaded_program<T, U>(
     pubkey: Pubkey,
     account: &AccountBuilder,
     program_data_pubkey: Pubkey,
-    companion_fetch_log_context: &CompanionFetchLogContext,
+    log_context: &CompanionFetchLogContext,
 ) -> bool
 where
     T: ChainRpcClient,
@@ -134,7 +133,7 @@ where
     if elapsed < PROGRAM_VERIFY_THROTTLE {
         // Suppressed, but never lost: a single verification covering the
         // window's notifications runs at window expiry.
-        schedule_deferred_verify(this, pubkey, account, companion_fetch_log_context, elapsed);
+        schedule_deferred_verify(this, pubkey, account, log_context, elapsed);
         return true;
     }
     let Some(loaded_header) = state.programdata_header else {
@@ -177,11 +176,11 @@ where
     }
 }
 
-pub(crate) async fn handle_executable_sub_update_with_context<T, U>(
+pub(super) async fn handle_update<T, U>(
     this: &FetchCloner<T, U>,
     pubkey: Pubkey,
     account: AccountBuilder,
-    companion_fetch_log_context: &CompanionFetchLogContext,
+    log_context: &CompanionFetchLogContext,
 ) where
     T: ChainRpcClient,
     U: ChainPubsubClient,
@@ -190,7 +189,8 @@ pub(crate) async fn handle_executable_sub_update_with_context<T, U>(
         return;
     }
 
-    if account.read().owner() == LOADER_V1 {
+    let owner = account.read().owner();
+    if owner == LOADER_V1 {
         // This is a program deployed on chain with BPFLoader1111111111111111111111111111111111.
         // By definition it cannot be upgraded, hence we should never get a subscription
         // update for it.
@@ -198,130 +198,99 @@ pub(crate) async fn handle_executable_sub_update_with_context<T, U>(
         return;
     }
 
-    // For LoaderV3 programs we need to fetch the program data account
     let program_data_pubkey = get_loaderv3_get_program_data_address(&pubkey);
-    let account_owner = account.read().owner();
-
-    if resolve_update_for_loaded_program(
-        this,
-        pubkey,
-        &account,
-        program_data_pubkey,
-        companion_fetch_log_context,
-    )
-    .await
+    if resolve_update_for_loaded_program(this, pubkey, &account, program_data_pubkey, log_context)
+        .await
     {
         return;
     }
 
-    let acquired_program_data_reason = if account.read().owner() == LOADER_V3 {
-        this.acquire_subscription_reason(&program_data_pubkey, SubscriptionReason::ProgramData)
-            .await
-            .map(|_| true)
-            .unwrap_or_else(|err| {
-                warn!(
-                    pubkey = %program_data_pubkey,
-                    error = ?err,
-                    "Failed to acquire program data subscription reason"
-                );
-                false
-            })
-    } else {
-        false
-    };
-    let program_load_context =
-        AccountFetchContext::subscription_update(AccountFetchReason::ProgramLoad);
-    let program_data_context =
-        program_load_context.clone().with_reason(AccountFetchReason::ProgramData);
+    let context = AccountFetchContext::subscription_update(AccountFetchReason::ProgramLoad);
+    if owner != LOADER_V3 {
+        load_program(this, pubkey, account, None, context).await;
+        return;
+    }
 
-    let (program_account, program_data_account) = if account.read().owner() == LOADER_V3 {
-        match FetchCloner::task_to_fetch_with_program_data(
-            this,
-            pubkey,
+    let reason = SubscriptionReason::ProgramData;
+    let acquired = this
+        .acquire_subscription_reason(&program_data_pubkey, reason)
+        .await
+        .inspect_err(|error| {
+            warn!(
+                pubkey = %program_data_pubkey,
+                ?error,
+                "Failed to acquire program data subscription reason"
+            );
+        })
+        .is_ok();
+    let keys = [pubkey, program_data_pubkey];
+    let kind = ChainlinkCompanionFetchKind::ProgramData;
+    let snapshot = this
+        .fetch_account_pair(
+            keys,
             account.read().slot(),
-            program_data_context,
+            context.clone().with_reason(AccountFetchReason::ProgramData),
+            kind,
         )
         .await
-        {
-            Ok(Ok(account_with_companion)) => (
-                account_with_companion.account,
-                account_with_companion.companion_account,
-            ),
-            Ok(Err(err)) => {
-                log_companion_fetch_failure(
-                    companion_fetch_log_context,
-                    program_data_pubkey,
-                    ChainlinkCompanionFetchKind::ProgramData,
-                    &err,
-                );
-                if acquired_program_data_reason {
-                    // Both refs exist for LoaderV3 program-data cleanup.
-                    release_program_data_subs(&this.remote_account_provider, program_data_pubkey)
-                        .await;
-                }
-                return;
-            }
-            Err(err) => {
-                log_companion_fetch_failure(
-                    companion_fetch_log_context,
-                    program_data_pubkey,
-                    ChainlinkCompanionFetchKind::ProgramData,
-                    &err,
-                );
-                if acquired_program_data_reason {
-                    // Both refs exist for LoaderV3 program-data cleanup.
-                    release_program_data_subs(&this.remote_account_provider, program_data_pubkey)
-                        .await;
-                }
-                return;
-            }
+        .and_then(|accounts| ResolvedPair::from_snapshot(keys, accounts));
+    match snapshot {
+        Ok(pair) => {
+            load_program(
+                this,
+                pubkey,
+                pair.account.into(),
+                pair.companion.map(AccountBuilder::from),
+                context,
+            )
+            .await;
         }
-    } else {
-        (account, None::<AccountBuilder>)
-    };
+        Err(error) => log_companion_fetch_failure(log_context, program_data_pubkey, kind, &error),
+    }
+    if acquired {
+        release_subs(
+            &this.remote_account_provider,
+            [program_data_pubkey],
+            SubscriptionReason::DirectAccount,
+        )
+        .await;
+        release_subs(&this.remote_account_provider, [program_data_pubkey], reason).await;
+    }
+}
 
-    let fetched_programdata_header = program_data_account
+async fn load_program<T: ChainRpcClient, U: ChainPubsubClient>(
+    this: &FetchCloner<T, U>,
+    pubkey: Pubkey,
+    account: AccountBuilder,
+    program_data: Option<AccountBuilder>,
+    context: AccountFetchContext,
+) {
+    let programdata_header = program_data
         .as_ref()
         .and_then(|pd| pd.read().data().get(..programdata_header_len()).map(<[u8]>::to_vec));
-
-    let loaded_program = match ProgramAccountResolver::try_new(
+    let program = match ProgramAccountResolver::try_new(
         pubkey,
-        program_account.read().owner(),
-        Some(program_account),
-        program_data_account,
+        account.read().owner(),
+        Some(account),
+        program_data,
     ) {
-        Ok(x) => x.into_loaded_program(),
-        Err(err) => {
-            warn!(pubkey = %pubkey, error = %err, "Failed to resolve program account into bank");
-            if acquired_program_data_reason {
-                // Both refs exist for LoaderV3 program-data cleanup.
-                release_program_data_subs(&this.remote_account_provider, program_data_pubkey).await;
-            }
+        Ok(program) => program.into_loaded_program(),
+        Err(error) => {
+            warn!(%pubkey, %error, "Failed to resolve program account into bank");
             return;
         }
     };
-    match this.clone_program(loaded_program, program_load_context).await {
-        // Only successful loads are remembered: a failure leaves the next
-        // notification free to retry immediately, as before.
-        Ok(_) => {
-            this.program_verify_cache.lock().put(
-                pubkey,
-                ProgramVerifyState {
-                    programdata_header: (account_owner == LOADER_V3)
-                        .then_some(fetched_programdata_header)
-                        .flatten(),
-                    verified_at: Instant::now(),
-                    deferred_verify: false,
-                },
-            );
-        }
-        Err(err) => {
-            warn!(pubkey = %pubkey, error = %err, "Failed to clone program into bank");
-        }
+    if let Err(error) = this.clone_program(program, context).await {
+        warn!(%pubkey, %error, "Failed to clone program into bank");
+        return;
     }
-
-    if acquired_program_data_reason {
-        // Both refs exist for LoaderV3 program-data cleanup.
-        release_program_data_subs(&this.remote_account_provider, program_data_pubkey).await;
-    }
+    // A failed load must be retryable on the next notification.
+    this.program_verify_cache.lock().put(
+        pubkey,
+        ProgramVerifyState {
+            programdata_header,
+            verified_at: Instant::now(),
+            deferred_verify: false,
+        },
+    );
 }

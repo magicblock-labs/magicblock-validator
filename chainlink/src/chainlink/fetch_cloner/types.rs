@@ -1,15 +1,71 @@
 use std::{collections::HashSet, fmt};
 
-use solana_account::AccountBuilder;
+use delegation_program_api::state::DelegationRecord;
+use mbv_core::token_programs::{
+    ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
+};
+use solana_account::{AccountBuilder, AccountMode, AccountSharedData};
 use solana_pubkey::Pubkey;
 
-use crate::{cloner::AccountCloneRequest, remote_account_provider::program_account::LoadedProgram};
+use crate::{
+    chainlink::errors::{ChainlinkError, ChainlinkResult},
+    cloner::{AccountCloneRequest, CloneSourceSlots, DelegationActions},
+    remote_account_provider::{RemoteAccount, program_account::LoadedProgram},
+};
 
-pub(crate) struct AccountWithCompanion {
-    pub(crate) pubkey: Pubkey,
-    pub(crate) account: AccountBuilder,
-    pub(crate) companion_pubkey: Pubkey,
-    pub(crate) companion_account: Option<AccountBuilder>,
+/// A batch or program load requires the primary even when the companion is absent.
+pub(super) struct ResolvedPair {
+    pub(super) pubkey: Pubkey,
+    pub(super) account: AccountSharedData,
+    pub(super) companion_pubkey: Pubkey,
+    pub(super) companion: Option<AccountSharedData>,
+}
+
+impl ResolvedPair {
+    pub(super) fn from_snapshot(
+        [pubkey, companion_pubkey]: [Pubkey; 2],
+        [primary, companion]: [RemoteAccount; 2],
+    ) -> ChainlinkResult<Self> {
+        let account = primary
+            .into_fresh_account()
+            .ok_or(ChainlinkError::ResolvedAccountCouldNoLongerBeFound(pubkey))?;
+        Ok(Self {
+            pubkey,
+            account,
+            companion_pubkey,
+            companion: companion.into_fresh_account(),
+        })
+    }
+}
+
+/// The source slot can differ from the delegation slot stored in the account.
+pub(super) struct ResolvedAccount {
+    pub(super) account: AccountBuilder,
+    pub(super) delegation: Option<(DelegationRecord, Option<DelegationActions>)>,
+    pub(super) source_slots: Option<CloneSourceSlots>,
+}
+
+impl ResolvedAccount {
+    pub(super) fn plain(account: AccountBuilder) -> Self {
+        Self {
+            source_slots: Some(CloneSourceSlots::single(account.read().slot())),
+            account,
+            delegation: None,
+        }
+    }
+
+    /// Owner updates track undelegation after the direct watch is released.
+    /// Token program subscriptions are too broad for this purpose.
+    pub(super) fn owner_to_watch(&self) -> Option<Pubkey> {
+        let (record, _) = self.delegation.as_ref()?;
+        let owner = record.owner;
+        (self.account.read().is(AccountMode::Delegated)
+            && !matches!(
+                owner,
+                TOKEN_PROGRAM_ID | TOKEN_2022_PROGRAM_ID | ASSOCIATED_TOKEN_PROGRAM_ID
+            ))
+        .then_some(owner)
+    }
 }
 
 pub(crate) enum RefreshDecision {
@@ -19,23 +75,24 @@ pub(crate) enum RefreshDecision {
 }
 
 #[derive(Default)]
-pub(crate) struct ClassifiedAccounts {
-    pub(crate) not_found: Vec<(Pubkey, u64)>,
-    pub(crate) plain: Vec<AccountCloneRequest>,
-    pub(crate) owned_by_deleg: Vec<(Pubkey, AccountBuilder, u64)>,
-    pub(crate) programs: Vec<(Pubkey, AccountBuilder, u64)>,
-    pub(crate) atas: Vec<(Pubkey, mbv_core::token_programs::AtaInfo, u64)>,
+pub(super) struct ClassifiedAccounts {
+    pub(super) not_found: Vec<(Pubkey, u64)>,
+    pub(super) plain: Vec<AccountCloneRequest>,
+    pub(super) delegation_targets: Vec<(Pubkey, u64)>,
+    pub(super) loader_v3_programs: Vec<(Pubkey, u64)>,
+    pub(super) single_account_programs: Vec<(Pubkey, AccountBuilder)>,
+    pub(super) atas: Vec<(Pubkey, mbv_core::token_programs::AtaInfo, u64)>,
 }
 
-pub(crate) struct ResolvedDelegatedAccounts {
-    pub(crate) accounts_to_clone: Vec<AccountCloneRequest>,
-    pub(crate) record_subs: Vec<Pubkey>,
-    pub(crate) missing_delegation_record: Vec<(Pubkey, u64)>,
+pub(super) struct ResolvedAccounts {
+    pub(super) requests: Vec<AccountCloneRequest>,
+    pub(super) record_subs: Vec<Pubkey>,
+    pub(super) missing_delegation_record: Vec<(Pubkey, u64)>,
 }
 
-pub(crate) struct ResolvedPrograms {
-    pub(crate) loaded_programs: Vec<LoadedProgram>,
-    pub(crate) program_data_subs: HashSet<Pubkey>,
+pub(super) struct ResolvedPrograms {
+    pub(super) loaded_programs: Vec<LoadedProgram>,
+    pub(super) program_data_subs: HashSet<Pubkey>,
 }
 
 #[derive(Debug, Default, Clone)]
