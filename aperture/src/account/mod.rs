@@ -72,8 +72,12 @@ impl Accounts {
             claims,
         )
         .await
-        .inspect_err(|error| warn!(?error, "failed to ensure transaction accounts"))
-        .map_err(RpcError::transaction_verification)?;
+        .map_err(|error| {
+            // Provider errors can contain credentials from the remote URL.
+            const MESSAGE: &str = "failed to synchronize transaction accounts";
+            warn!(?error, "{MESSAGE}");
+            RpcError::transaction_verification(MESSAGE)
+        })?;
         Ok(transaction)
     }
 

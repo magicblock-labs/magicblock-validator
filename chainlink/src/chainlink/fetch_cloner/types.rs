@@ -1,10 +1,7 @@
 use std::{collections::HashSet, fmt};
 
 use delegation_program_api::state::DelegationRecord;
-use mbv_core::token_programs::{
-    ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
-};
-use solana_account::{AccountBuilder, AccountMode, AccountSharedData};
+use solana_account::{AccountBuilder, AccountSharedData};
 use solana_pubkey::Pubkey;
 
 use crate::{
@@ -52,19 +49,6 @@ impl ResolvedAccount {
             account,
             delegation: None,
         }
-    }
-
-    /// Owner updates track undelegation after the direct watch is released.
-    /// Token program subscriptions are too broad for this purpose.
-    pub(super) fn owner_to_watch(&self) -> Option<Pubkey> {
-        let (record, _) = self.delegation.as_ref()?;
-        let owner = record.owner;
-        (self.account.read().is(AccountMode::Delegated)
-            && !matches!(
-                owner,
-                TOKEN_PROGRAM_ID | TOKEN_2022_PROGRAM_ID | ASSOCIATED_TOKEN_PROGRAM_ID
-            ))
-        .then_some(owner)
     }
 }
 
