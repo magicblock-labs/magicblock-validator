@@ -1,7 +1,4 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::atomic::Ordering,
-};
+use std::{collections::HashSet, sync::atomic::Ordering};
 
 use ::metrics::metrics::{
     self, AccountFetchContext, AccountFetchReason, ChainlinkCloneIntent, ChainlinkCloneOutcome,
@@ -10,44 +7,40 @@ use ::metrics::metrics::{
 use delegation_program_api::pda::delegation_record_pda_from_delegated_account;
 use futures_util::future::join_all;
 use mbv_core::token_programs::is_ata;
-use solana_account::{AccountBuilder, AccountMode, StateFlags};
+use solana_account::{AccountBuilder, AccountMode, ReadableAccount, StateFlags};
 use solana_pubkey::Pubkey;
+use solana_sdk_ids::native_loader;
 use tokio::task::JoinSet;
 use tracing::*;
 
 use super::{
     FetchCloner, delegation,
-    subscription::{SubscriptionRelease, acquire_subs, release_subs},
-    types::{
-        AccountWithCompanion, ClassifiedAccounts, ResolvedDelegatedAccounts, ResolvedPrograms,
-    },
+    subscription::{acquire_subs, release_subs},
+    types::{ClassifiedAccounts, ResolvedAccounts, ResolvedPair, ResolvedPrograms},
 };
 use crate::{
     chainlink::errors::{ChainlinkError, ChainlinkResult},
-    cloner::{AccountCloneRequest, ClonePostDelegationMode, CloneSourceSlots},
+    cloner::{AccountCloneRequest, ClonePostDelegationMode},
     remote_account_provider::{
         ChainPubsubClient, ChainRpcClient, MAX_MULTIPLE_ACCOUNTS_PER_REQUEST, MatchSlotsConfig,
-        RemoteAccount, SubscriptionReason,
+        RemoteAccount, RemoteAccountProviderResult, SubscriptionReason,
         program_account::{
-            LOADER_V3, ProgramAccountResolver, get_loaderv3_get_program_data_address,
+            LOADER_V3, LoadedProgram, ProgramAccountResolver, get_loaderv3_get_program_data_address,
         },
         pubsub_common::is_internal_dlp_account_data,
     },
 };
 
-/// Classifies fetched remote accounts into categories
-pub(crate) fn classify_remote_accounts(
-    accs: Vec<RemoteAccount>,
+pub(super) fn classify_remote_accounts(
+    accounts: Vec<RemoteAccount>,
     pubkeys: &[Pubkey],
 ) -> ClassifiedAccounts {
     let mut classified = ClassifiedAccounts::default();
-
-    for (acc, &pubkey) in accs.into_iter().zip(pubkeys) {
-        if let Some(request) = classified.classify(acc, pubkey) {
+    for (account, &pubkey) in accounts.into_iter().zip(pubkeys) {
+        if let Some(request) = classified.classify(pubkey, account) {
             classified.plain.push(request);
         }
     }
-
     classified
 }
 
@@ -55,38 +48,41 @@ impl ClassifiedAccounts {
     /// Returns a dependency-free request and retains companion targets for
     /// resolution by the batch pipeline.
     #[inline]
-    pub(crate) fn classify(
+    pub(super) fn classify(
         &mut self,
-        acc: RemoteAccount,
         pubkey: Pubkey,
+        remote: RemoteAccount,
     ) -> Option<AccountCloneRequest> {
-        let remote = match acc {
-            RemoteAccount::Found(remote) => remote,
+        let account = match remote {
+            RemoteAccount::Found(state) => state.account,
             RemoteAccount::NotFound(slot) => {
                 self.not_found.push((pubkey, slot));
                 return None;
             }
         };
-        let account = remote.account;
         let slot = account.slot();
-        let account = AccountBuilder::from(account);
-        let state = account.read();
+        let owner = *account.owner();
 
-        if state.owner() == delegation_program_api::id() {
-            self.owned_by_deleg.push((pubkey, account, slot));
+        // Only the slot survives a fresh read with a companion.
+        if owner == delegation_program_api::id() {
+            self.delegation_targets.push((pubkey, slot));
             return None;
         }
-        if state.flags().contains(StateFlags::EXECUTABLE) {
-            classify_program(pubkey, account, slot, &mut self.programs);
+        if account.flags().contains(StateFlags::EXECUTABLE) {
+            match owner {
+                native_loader::ID => warn!("Not cloning native loader program account: {pubkey}"),
+                LOADER_V3 => self.loader_v3_programs.push((pubkey, slot)),
+                _ => self.single_account_programs.push((pubkey, account.into())),
+            }
             return None;
         }
-        if let Some(ata) = is_ata(&pubkey, state.owner(), state.data()) {
+        if let Some(ata) = is_ata(&pubkey, owner, account.data()) {
             self.atas.push((pubkey, ata, slot));
             return None;
         }
         Some(AccountCloneRequest {
             pubkey,
-            account,
+            account: account.into(),
             post_delegation_mode: ClonePostDelegationMode::None,
             delegated_to_other: None,
             source_slots: None,
@@ -94,406 +90,244 @@ impl ClassifiedAccounts {
     }
 }
 
-/// Classifies an executable program account, filtering out native loader programs
-#[inline]
-fn classify_program(
-    pubkey: Pubkey,
-    account: AccountBuilder,
-    slot: u64,
-    programs: &mut Vec<(Pubkey, AccountBuilder, u64)>,
-) {
-    // Native loader programs are supplied by the runtime, not cloned from chain.
-    if account.read().owner() == solana_sdk_ids::native_loader::id() {
-        warn!("Not cloning native loader program account: {pubkey}");
-    } else {
-        programs.push((pubkey, account, slot));
+type PairBatch<'a> = (
+    &'a [[Pubkey; 2]],
+    RemoteAccountProviderResult<Vec<RemoteAccount>>,
+);
+
+fn resolve_pairs<'a>(
+    batches: impl IntoIterator<Item = PairBatch<'a>>,
+) -> (Vec<ResolvedPair>, Vec<String>) {
+    let mut resolved = Vec::new();
+    let mut errors = Vec::new();
+    for (keys, result) in batches {
+        let accounts = match result {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                errors.push(ChainlinkError::from(error).to_string());
+                continue;
+            }
+        };
+        let expected = keys.len() * 2;
+        if accounts.len() != expected {
+            errors.push(format!(
+                "Expected {expected} accounts, got {}",
+                accounts.len()
+            ));
+            continue;
+        }
+        let mut accounts = accounts.into_iter();
+        let snapshots = std::iter::from_fn(|| Some([accounts.next()?, accounts.next()?]));
+        for (&keys, snapshot) in keys.iter().zip(snapshots) {
+            match ResolvedPair::from_snapshot(keys, snapshot) {
+                Ok(pair) => resolved.push(pair),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
     }
+    (resolved, errors)
 }
 
-/// Resolves delegated accounts by fetching their delegation records
-#[instrument(skip(this, owned_by_deleg, plain), fields(pubkey_count = owned_by_deleg.len()))]
-pub(crate) async fn resolve_delegated_accounts<T, U>(
+/// Read each account and its record together. The initial fetch and the record
+/// watches already cover both keys, so these snapshots need no direct subscriptions.
+#[instrument(skip(this, targets, requests), fields(pubkey_count = targets.len()))]
+pub(super) async fn resolve_accounts<T: ChainRpcClient, U: ChainPubsubClient>(
     this: &FetchCloner<T, U>,
-    owned_by_deleg: Vec<(Pubkey, AccountBuilder, u64)>,
-    plain: Vec<AccountCloneRequest>,
+    targets: Vec<(Pubkey, u64)>,
+    mut requests: Vec<AccountCloneRequest>,
     min_context_slot: Option<u64>,
     fetch_context: AccountFetchContext,
-) -> ChainlinkResult<ResolvedDelegatedAccounts>
-where
-    T: ChainRpcClient,
-    U: ChainPubsubClient,
-{
-    let record_subs = owned_by_deleg
+) -> ChainlinkResult<ResolvedAccounts> {
+    let provider = &this.remote_account_provider;
+    let keys = targets
         .iter()
-        .map(|(pubkey, _, _)| delegation_record_pda_from_delegated_account(pubkey))
+        .map(|(pubkey, _)| [*pubkey, delegation_record_pda_from_delegated_account(pubkey)])
         .collect::<Vec<_>>();
-    acquire_subs(
-        &this.remote_account_provider,
-        record_subs.clone(),
-        SubscriptionReason::DelegationRecord,
-    )
-    .await?;
+    let record_subs = keys.iter().map(|[_, record]| *record).collect::<Vec<_>>();
+    let reason = SubscriptionReason::DelegationRecord;
+    acquire_subs(provider, record_subs.iter().copied(), reason).await?;
+    let release_records = || release_subs(provider, record_subs.iter().copied(), reason);
 
-    let release_records = || {
-        let releases = record_subs
-            .iter()
-            .copied()
-            .map(|pubkey| SubscriptionRelease::Pubkey {
-                pubkey,
-                reason: SubscriptionReason::DelegationRecord,
-            })
-            .collect::<Vec<_>>();
-        release_subs(&this.remote_account_provider, releases)
-    };
-
-    // Primaries are already watched by the initial fetch and records by the
-    // acquisition above. Read each pair in one RPC snapshot without taking
-    // additional direct subscription references.
+    let floor = min_context_slot.unwrap_or_default().max(provider.chain_slot());
     let pairs_per_batch = MAX_MULTIPLE_ACCOUNTS_PER_REQUEST / 2;
-    let min_context_slot = min_context_slot
-        .unwrap_or_default()
-        .max(this.remote_account_provider.chain_slot());
-    let batches = owned_by_deleg
-        .chunks(pairs_per_batch)
-        .zip(record_subs.chunks(pairs_per_batch))
-        .map(|(primaries, records)| {
-            let mut pubkeys = Vec::with_capacity(primaries.len() * 2);
-            let mut slot = min_context_slot;
-            for ((pubkey, _, account_slot), record) in primaries.iter().zip(records) {
-                pubkeys.extend([*pubkey, *record]);
-                slot = slot.max(*account_slot);
-            }
-            (pubkeys, slot)
-        })
-        .collect::<Vec<_>>();
     let fetch_context = fetch_context.with_reason(AccountFetchReason::DelegationRecord);
-    let fetched = join_all(batches.into_iter().map(|(pubkeys, slot)| {
-        let fetch_context = fetch_context.clone();
+    let batches = keys.chunks(pairs_per_batch).zip(targets.chunks(pairs_per_batch));
+    let snapshots = join_all(batches.map(|(keys, targets)| {
+        let slot = targets.iter().fold(floor, |slot, (_, observed)| slot.max(*observed));
+        let context = fetch_context.clone();
         async move {
+            let pubkeys = keys.as_flattened();
             this.fetch_count.fetch_add(pubkeys.len() as u64, Ordering::Relaxed);
-            let accounts = this
-                .remote_account_provider
+            let result = provider
                 .fetch_snapshot_until_slot(
-                    &pubkeys,
+                    pubkeys,
                     slot,
-                    fetch_context,
+                    context,
                     Some(ChainlinkCompanionFetchKind::DelegationRecord),
                 )
-                .await?;
-            Ok::<_, ChainlinkError>((pubkeys, accounts))
+                .await;
+            (keys, result)
         }
     }))
     .await;
 
-    let mut missing_delegation_record = vec![];
+    let (pairs, errors) = resolve_pairs(snapshots);
+    if !errors.is_empty() {
+        release_records().await;
+        return Err(ChainlinkError::DelegatedAccountResolutionsFailed(
+            errors.join(", "),
+        ));
+    }
 
-    let accounts_to_clone = {
-        let mut errors = Vec::new();
-        let mut accounts_fully_resolved = Vec::with_capacity(owned_by_deleg.len());
-        for batch in fetched {
-            let (pubkeys, accounts) = match batch {
-                Ok(batch) => batch,
-                Err(err) => {
-                    errors.push(err);
-                    continue;
-                }
-            };
-            for ([pubkey, record], [account, companion]) in
-                pubkeys.as_chunks::<2>().0.iter().zip(accounts.as_chunks::<2>().0)
-            {
-                match FetchCloner::<T, U>::resolve_account_with_companion(
-                    *pubkey, *record, account, companion,
-                ) {
-                    Ok(resolved) => accounts_fully_resolved.push(resolved),
-                    Err(err) => errors.push(err),
-                }
+    let first_target = requests.len();
+    let mut missing_delegation_record = Vec::new();
+    let mut owners = HashSet::new();
+    for pair in pairs {
+        let pubkey = pair.pubkey;
+        let record = pair.companion.as_ref().map(|record| (pair.companion_pubkey, record));
+        let resolved = match delegation::resolve_account(this, pubkey, pair.account, record) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                release_records().await;
+                return Err(error);
             }
+        };
+        if let Some(owner) = resolved.owner_to_watch() {
+            owners.insert(owner);
         }
-
-        // If we encounter any error while fetching delegated accounts then
-        // we have to abort as we cannot resume without the ability to sync
-        // with the remote
-        if !errors.is_empty() {
-            release_records().await;
-            return Err(ChainlinkError::DelegatedAccountResolutionsFailed(
-                errors.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", "),
-            ));
-        }
-
-        let mut accounts_to_clone = plain;
-        let first_resolved = accounts_to_clone.len();
-
-        // Collect unique owner programs to subscribe to concurrently
-        let mut owner_programs_to_subscribe: HashSet<Pubkey> = HashSet::new();
-
-        // Now process the accounts (this can fail without affecting unsubscription)
-        for AccountWithCompanion {
+        let (delegated_to_other, actions) = if let Some((record, actions)) = resolved.delegation {
+            let other = delegation::delegated_to_other(&this.validator_pubkey, &record);
+            let actions =
+                if resolved.account.read().is(AccountMode::Delegated) { actions } else { None };
+            (other, actions)
+        } else {
+            let account = resolved.account.read();
+            if !is_internal_dlp_account_data(account.data()) {
+                missing_delegation_record.push((pubkey, account.slot()));
+            }
+            (None, None)
+        };
+        requests.push(AccountCloneRequest {
             pubkey,
-            mut account,
-            companion_pubkey: delegation_record_pubkey,
-            companion_account: delegation_record,
-        } in accounts_fully_resolved.into_iter()
-        {
-            let source_slots = CloneSourceSlots::single(account.read().slot());
-            // If the account is delegated we set the owner and delegation state
-            let (delegated_to_other, delegation_actions) = if let Some(record_data) =
-                delegation_record
-            {
-                // NOTE: failing here is fine when resolving all accounts for a transaction
-                // since if something is off we better not run it anyways
-                // However we may consider a different behavior when user is getting
-                // multiple accounts.
-                let (delegation_record, delegation_actions) = match this
-                    .parse_delegation_record(record_data.read().data(), delegation_record_pubkey)
-                {
-                    Ok(x) => x,
-                    Err(err) => {
-                        release_records().await;
-                        return Err(err);
-                    }
-                };
+            account: resolved.account,
+            post_delegation_mode: ClonePostDelegationMode::from(actions),
+            delegated_to_other,
+            source_slots: resolved.source_slots,
+        });
+    }
 
-                let delegated_to_other =
-                    delegation::delegated_to_other(&this.validator_pubkey, &delegation_record);
-
-                account = delegation::apply_record(
-                    &this.validator_pubkey,
-                    pubkey,
-                    account,
-                    &delegation_record,
-                );
-
-                // Skip high-cardinality owner programs such as SPL Token.
-                if account.read().is(AccountMode::Delegated)
-                    && !this.program_subscription_is_too_broad(&delegation_record.owner)
-                {
-                    owner_programs_to_subscribe.insert(delegation_record.owner);
-                }
-
-                let delegation_actions = if account.read().is(AccountMode::Delegated) {
-                    delegation_actions
-                } else {
-                    None
-                };
-
-                (delegated_to_other, delegation_actions)
-            } else {
-                if !is_internal_dlp_account_data(account.read().data()) {
-                    missing_delegation_record.push((pubkey, account.read().slot()));
-                }
-                (None, None)
-            };
-            accounts_to_clone.push(AccountCloneRequest {
-                pubkey,
-                account,
-                post_delegation_mode: ClonePostDelegationMode::from(delegation_actions),
-                delegated_to_other,
-                source_slots: Some(source_slots),
-            });
+    // A malformed record must not drop the watches for an earlier pair.
+    for request in &requests[first_target..] {
+        if !request.account.read().is(AccountMode::Delegated) {
+            continue;
         }
-
-        // A malformed record must not drop the watches for an earlier pair.
-        for request in &accounts_to_clone[first_resolved..] {
-            if !request.account.read().is(AccountMode::Delegated) {
-                continue;
-            }
-            let pubkey = request.pubkey;
-            if this.account_mode(&pubkey).is_some_and(|mode| mode != AccountMode::Delegated) {
-                this.cleanup_undelegation_tracking_for_completed_account(pubkey).await;
-            }
-            this.cleanup_direct_subscription_for_delegated_account(pubkey, None).await;
+        let pubkey = request.pubkey;
+        if this.account_mode(&pubkey).is_some_and(|mode| mode != AccountMode::Delegated) {
+            this.cleanup_undelegation_tracking_for_completed_account(pubkey).await;
         }
+        this.cleanup_direct_subscription_for_delegated_account(pubkey, None).await;
+    }
 
-        // Subscribe to owner programs concurrently in background (best-effort)
-        if !owner_programs_to_subscribe.is_empty() {
-            let remote_account_provider = this.remote_account_provider.clone();
-            tokio::spawn(async move {
-                let subscribe_futures = owner_programs_to_subscribe.into_iter().map(|owner| {
-                    let provider = remote_account_provider.clone();
-                    async move {
-                        let result = provider.subscribe_program(owner).await;
-                        (owner, result)
-                    }
-                });
-                let results = join_all(subscribe_futures).await;
-                for (owner, result) in results {
-                    if let Err(err) = result {
-                        warn!(program_id = %owner, error = %err, "Failed to subscribe to owner program");
+    if !owners.is_empty() {
+        let provider = provider.clone();
+        tokio::spawn(async move {
+            join_all(owners.into_iter().map(|owner| {
+                let provider = &provider;
+                async move {
+                    if let Err(error) = provider.subscribe_program(owner).await {
+                        warn!(program_id = %owner, %error, "Failed to subscribe to owner program");
                     }
                 }
-            });
-        }
+            }))
+            .await;
+        });
+    }
 
-        accounts_to_clone
-    };
-
-    Ok(ResolvedDelegatedAccounts {
-        accounts_to_clone,
+    Ok(ResolvedAccounts {
+        requests,
         record_subs,
         missing_delegation_record,
     })
 }
 
-/// Resolves program accounts, fetching program data accounts for LoaderV3 programs
-#[instrument(skip(this, programs), fields(pubkey_count = programs.len()))]
-pub(crate) async fn resolve_programs_with_program_data<T, U>(
+#[instrument(skip(this, loader_v3, single_account), fields(pubkey_count = loader_v3.len() + single_account.len()))]
+pub(super) async fn resolve_programs<T: ChainRpcClient, U: ChainPubsubClient>(
     this: &FetchCloner<T, U>,
-    programs: Vec<(Pubkey, AccountBuilder, u64)>,
+    loader_v3: Vec<(Pubkey, u64)>,
+    single_account: Vec<(Pubkey, AccountBuilder)>,
     min_context_slot: Option<u64>,
     fetch_context: AccountFetchContext,
-) -> ChainlinkResult<ResolvedPrograms>
-where
-    T: ChainRpcClient,
-    U: ChainPubsubClient,
-{
-    // For LoaderV3 accounts we fetch the program data account
-    let (loaderv3_programs, single_account_programs): (Vec<_>, Vec<_>) =
-        programs.into_iter().partition(|(_, acc, _)| acc.read().owner() == LOADER_V3);
-
-    let mut pubkeys_to_fetch = Vec::with_capacity(loaderv3_programs.len() * 2);
-    let mut batch_min_context_slot = min_context_slot;
-
-    for (pubkey, _, account_slot) in &loaderv3_programs {
-        let effective_slot = if let Some(min_slot) = min_context_slot {
-            min_slot.max(*account_slot)
-        } else {
-            *account_slot
-        };
-        batch_min_context_slot = Some(batch_min_context_slot.unwrap_or(0).max(effective_slot));
-
-        // We intentionally take the global max effective slot for the batch (not per-program)
-        // to enforce a consistent minimum slot across all LoaderV3 programs.
-        let program_data_pubkey = get_loaderv3_get_program_data_address(pubkey);
-        pubkeys_to_fetch.push(*pubkey);
-        pubkeys_to_fetch.push(program_data_pubkey);
+) -> ChainlinkResult<ResolvedPrograms> {
+    let provider = &this.remote_account_provider;
+    let mut keys = Vec::with_capacity(loader_v3.len());
+    let mut program_data_subs = HashSet::with_capacity(loader_v3.len());
+    // The entire LoaderV3 batch must meet the newest observed program slot.
+    let mut floor = min_context_slot.unwrap_or_default();
+    for (program_id, slot) in loader_v3 {
+        let data = get_loaderv3_get_program_data_address(&program_id);
+        keys.push([program_id, data]);
+        program_data_subs.insert(data);
+        floor = floor.max(slot);
     }
 
-    let program_data_subs = loaderv3_programs
-        .iter()
-        .map(|(pubkey, _, _)| get_loaderv3_get_program_data_address(pubkey))
-        .collect::<HashSet<_>>();
-    acquire_subs(
-        &this.remote_account_provider,
-        program_data_subs.iter().copied().collect::<Vec<_>>(),
-        SubscriptionReason::ProgramData,
-    )
-    .await?;
-
-    let fetch_result = if !pubkeys_to_fetch.is_empty() {
-        this.fetch_count.fetch_add(pubkeys_to_fetch.len() as u64, Ordering::Relaxed);
-        this.remote_account_provider
+    let reason = SubscriptionReason::ProgramData;
+    acquire_subs(provider, program_data_subs.iter().copied(), reason).await?;
+    let pubkeys = keys.as_flattened();
+    let fetched = if pubkeys.is_empty() {
+        Ok(Vec::new())
+    } else {
+        this.fetch_count.fetch_add(pubkeys.len() as u64, Ordering::Relaxed);
+        provider
             .try_get_multi_until_slots_match(
-                &pubkeys_to_fetch,
+                pubkeys,
                 Some(MatchSlotsConfig {
-                    min_context_slot: batch_min_context_slot,
+                    min_context_slot: Some(floor),
                     ..MatchSlotsConfig::new(ChainlinkCompanionFetchKind::ProgramData)
                 }),
                 fetch_context.with_reason(AccountFetchReason::ProgramData),
             )
             .await
-    } else {
-        Ok(vec![])
     };
-
-    let (mut errors, accounts_with_program_data) = match fetch_result {
-        Ok(remote_accounts) => {
-            if remote_accounts.len() != pubkeys_to_fetch.len() {
-                (
-                    vec![ChainlinkError::ProgramAccountResolutionsFailed(format!(
-                        "LoaderV3 fetch: expected {} accounts, got {}",
-                        pubkeys_to_fetch.len(),
-                        remote_accounts.len()
-                    ))],
-                    vec![],
+    let (pairs, mut errors) = resolve_pairs([(keys.as_slice(), fetched)]);
+    let mut loaded_programs = Vec::with_capacity(pairs.len() + single_account.len());
+    for pair in pairs {
+        let Some(data) = pair.companion else {
+            errors.push(
+                ChainlinkError::FailedToResolveProgramDataAccount(
+                    pair.companion_pubkey,
+                    pair.pubkey,
                 )
-            } else {
-                let mut successes = Vec::new();
-                let mut errors = Vec::new();
-
-                for (program_info, (pubkey_pair, account_pair)) in loaderv3_programs
-                    .into_iter()
-                    .zip(pubkeys_to_fetch.chunks(2).zip(remote_accounts.chunks(2)))
-                {
-                    if account_pair.len() != 2 {
-                        errors.push(ChainlinkError::ProgramAccountResolutionsFailed(format!(
-                            "LoaderV3 fetch: expected 2 accounts (program + data) per pair, got {}",
-                            account_pair.len()
-                        )));
-                        continue;
-                    }
-                    let (pubkey, _, _) = program_info;
-                    let program_data_pubkey = pubkey_pair[1];
-
-                    let result = FetchCloner::<T, U>::resolve_account_with_companion(
-                        pubkey,
-                        program_data_pubkey,
-                        &account_pair[0],
-                        &account_pair[1],
-                    );
-                    match result {
-                        Ok(res) => successes.push(res),
-                        Err(err) => errors.push(err),
-                    }
-                }
-                (errors, successes)
-            }
-        }
-        Err(err) => (vec![ChainlinkError::from(err)], vec![]),
-    };
-
-    let mut loaded_programs = vec![];
-
-    for AccountWithCompanion {
-        pubkey: program_id,
-        account: program_account,
-        companion_pubkey: program_data_pubkey,
-        companion_account: program_data,
-    } in accounts_with_program_data.into_iter()
-    {
-        if let Some(program_data) = program_data {
-            let owner = program_account.read().owner();
-            let program_data_account = program_data;
-            let loaded_program = ProgramAccountResolver::try_new(
-                program_id,
-                owner,
-                None,
-                Some(program_data_account),
-            )?
-            .into_loaded_program();
-            loaded_programs.push(loaded_program);
-        } else {
-            errors.push(ChainlinkError::FailedToResolveProgramDataAccount(
-                program_data_pubkey,
-                program_id,
-            ));
-        }
+                .to_string(),
+            );
+            continue;
+        };
+        let program = ProgramAccountResolver::try_new(
+            pair.pubkey,
+            *pair.account.owner(),
+            None,
+            Some(data.into()),
+        )?;
+        loaded_programs.push(program.into_loaded_program());
     }
-    for (program_id, program_account, _) in single_account_programs {
-        let owner = program_account.read().owner();
-        let loaded_program =
-            ProgramAccountResolver::try_new(program_id, owner, Some(program_account), None)?
-                .into_loaded_program();
-        loaded_programs.push(loaded_program);
+    for (program_id, account) in single_account {
+        let program = ProgramAccountResolver::try_new(
+            program_id,
+            account.read().owner(),
+            Some(account),
+            None,
+        )?;
+        loaded_programs.push(program.into_loaded_program());
     }
-
     if !errors.is_empty() {
-        let releases = pubkeys_to_fetch
-            .iter()
-            .copied()
-            .map(|pubkey| SubscriptionRelease::Pubkey {
-                pubkey,
-                reason: SubscriptionReason::DirectAccount,
-            })
-            .chain(
-                program_data_subs.iter().copied().map(|pubkey| SubscriptionRelease::Pubkey {
-                    pubkey,
-                    reason: SubscriptionReason::ProgramData,
-                }),
-            )
-            .collect::<Vec<_>>();
-        release_subs(&this.remote_account_provider, releases).await;
+        release_subs(
+            provider,
+            pubkeys.iter().copied(),
+            SubscriptionReason::DirectAccount,
+        )
+        .await;
+        release_subs(provider, program_data_subs, reason).await;
         return Err(ChainlinkError::ProgramAccountResolutionsFailed(
-            errors.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", "),
+            errors.join(", "),
         ));
     }
 
@@ -503,59 +337,24 @@ where
     })
 }
 
-pub(crate) fn compute_subscription_releases<'a>(
-    all_requested_pubkeys: &[Pubkey],
-    accounts_to_clone: impl IntoIterator<Item = &'a AccountCloneRequest>,
-    loaded_programs: &[crate::remote_account_provider::program_account::LoadedProgram],
-    record_subs: impl IntoIterator<Item = Pubkey>,
+pub(super) fn direct_subscriptions_to_release(
+    requested: &[Pubkey],
+    accounts: &[AccountCloneRequest],
+    programs: &[LoadedProgram],
     program_data_subs: &HashSet<Pubkey>,
-) -> Vec<SubscriptionRelease> {
-    let record_subs = record_subs.into_iter().collect::<Vec<_>>();
-    let cloned_accounts = accounts_to_clone
-        .into_iter()
-        .map(|request| {
-            (
-                request.pubkey,
-                request.account.read().is(AccountMode::Delegated),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    let loaded_program_ids =
-        loaded_programs.iter().map(|program| program.program_id).collect::<HashSet<_>>();
-
-    let mut direct_releases = all_requested_pubkeys
-        .iter()
-        .copied()
-        .filter(|pubkey| {
-            !cloned_accounts.contains_key(pubkey) && !loaded_program_ids.contains(pubkey)
-        })
-        .collect::<HashSet<_>>();
-    direct_releases.extend(
-        cloned_accounts
-            .into_iter()
-            .filter_map(|(pubkey, delegated)| delegated.then_some(pubkey)),
-    );
-    direct_releases.extend(program_data_subs.iter().copied());
-
-    let mut releases = direct_releases
-        .into_iter()
-        .map(|pubkey| SubscriptionRelease::Pubkey {
-            pubkey,
-            reason: SubscriptionReason::DirectAccount,
-        })
-        .collect::<Vec<_>>();
-    releases.extend(
-        record_subs.into_iter().map(|pubkey| SubscriptionRelease::Pubkey {
-            pubkey,
-            reason: SubscriptionReason::DelegationRecord,
-        }),
-    );
-    releases.extend(
-        program_data_subs.iter().copied().map(|pubkey| SubscriptionRelease::Pubkey {
-            pubkey,
-            reason: SubscriptionReason::ProgramData,
-        }),
-    );
+) -> HashSet<Pubkey> {
+    let mut releases = requested.iter().copied().collect::<HashSet<_>>();
+    for program in programs {
+        releases.remove(&program.program_id);
+    }
+    for request in accounts {
+        if request.account.read().is(AccountMode::Delegated) {
+            releases.insert(request.pubkey);
+        } else {
+            releases.remove(&request.pubkey);
+        }
+    }
+    releases.extend(program_data_subs);
     releases
 }
 
@@ -586,7 +385,7 @@ where
 pub(crate) async fn clone_accounts_and_programs<T, U>(
     this: &FetchCloner<T, U>,
     accounts_to_clone: Vec<AccountCloneRequest>,
-    loaded_programs: Vec<crate::remote_account_provider::program_account::LoadedProgram>,
+    loaded_programs: Vec<LoadedProgram>,
     fetch_context: AccountFetchContext,
     dependency_depth: u8,
 ) -> ChainlinkResult<()>

@@ -32,7 +32,7 @@ use engine::{AccountAccessor, Engine};
 use keeper::error::KeeperError;
 use lru::LruCache;
 use mbv_core::token_programs::{
-    ASSOCIATED_TOKEN_PROGRAM_ID, EATA_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
+    EATA_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
     normalize_native_token_account_for_local_clone,
 };
 use parking_lot::Mutex as PlMutex;
@@ -46,8 +46,7 @@ use solana_rpc_client_api::{
 use solana_signer::Signer;
 use tokio::{
     sync::{broadcast, mpsc},
-    task,
-    task::JoinSet,
+    task::{self, JoinSet},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::*;
@@ -81,10 +80,9 @@ mod types;
 
 pub use self::types::FetchAndCloneResult;
 use self::{
-    subscription::{SubscriptionRelease, release_subs},
+    subscription::release_subs,
     types::{
-        AccountWithCompanion, ClassifiedAccounts, RefreshDecision, ResolvedDelegatedAccounts,
-        ResolvedPrograms,
+        ClassifiedAccounts, RefreshDecision, ResolvedAccount, ResolvedAccounts, ResolvedPrograms,
     },
 };
 use super::errors::{ChainlinkError, ChainlinkResult};
@@ -344,23 +342,6 @@ struct CompanionFetchLogContext {
     origin: AccountFetchContext,
     primary_pubkey: Pubkey,
     context_slot: u64,
-}
-
-/// A resolved snapshot with delegation identity separate from fetch freshness.
-struct ResolvedSubscriptionAccount {
-    account: AccountBuilder,
-    delegation: Option<(DelegationRecord, Option<DelegationActions>)>,
-    source_slots: Option<CloneSourceSlots>,
-}
-
-impl ResolvedSubscriptionAccount {
-    fn plain(account: AccountBuilder) -> Self {
-        Self {
-            source_slots: Some(CloneSourceSlots::single(account.read().slot())),
-            account,
-            delegation: None,
-        }
-    }
 }
 
 fn log_companion_fetch_failure<E: std::fmt::Display + ?Sized>(
@@ -722,12 +703,6 @@ where
         }
     }
 
-    fn program_subscription_is_too_broad(&self, program_id: &Pubkey) -> bool {
-        program_id == &TOKEN_PROGRAM_ID
-            || program_id == &spl_token_2022::id()
-            || program_id == &ASSOCIATED_TOKEN_PROGRAM_ID
-    }
-
     fn is_empty_placeholder_account(account: &AccountBuilder) -> bool {
         account.read().is(AccountMode::Missing)
     }
@@ -971,7 +946,7 @@ where
                 bank_slot,
                 "Programdata sweep detected missed program upgrade"
             );
-            let companion_fetch_log_context = CompanionFetchLogContext {
+            let log_context = CompanionFetchLogContext {
                 origin: AccountFetchContext::subscription_update(
                     AccountFetchReason::SubscriptionUpdateClone,
                 ),
@@ -980,12 +955,7 @@ where
             };
             let program_account =
                 AccountBuilder::from(AccountSharedData::new(1, 0, &LOADER_V3)).slot(deploy_slot);
-            self.handle_executable_sub_update(
-                program_id,
-                program_account,
-                &companion_fetch_log_context,
-            )
-            .await;
+            program_loader::handle_update(self, program_id, program_account, &log_context).await;
         }
     }
 
@@ -1467,7 +1437,7 @@ where
             return;
         }
 
-        let companion_fetch_log_context = CompanionFetchLogContext {
+        let log_context = CompanionFetchLogContext {
             origin: AccountFetchContext::subscription_update(
                 AccountFetchReason::SubscriptionUpdateClone,
             ),
@@ -1482,20 +1452,16 @@ where
             }
             let program_account =
                 AccountBuilder::from(AccountSharedData::new(1, 0, &LOADER_V3)).slot(update_slot);
-            self.handle_executable_sub_update(
-                program_id,
-                program_account,
-                &companion_fetch_log_context,
-            )
-            .await;
+            program_loader::handle_update(self, program_id, program_account, &log_context).await;
             return;
         }
 
         let resolved = if is_undelegation_request {
             self.refresh_undelegation_request(pubkey, update_slot).await
+        } else if is_dlp_owned_update {
+            self.resolve_delegation_update(pubkey, update_slot, &log_context).await
         } else {
-            self.resolve_subscription_account(pubkey, account, &companion_fetch_log_context)
-                .await
+            self.resolve_subscription_image(pubkey, account, None, &log_context).await
         };
         let Some(resolved) = resolved else {
             return;
@@ -1510,13 +1476,14 @@ where
         let subscription_clone_context =
             AccountFetchContext::subscription_update(AccountFetchReason::SubscriptionUpdateClone);
         let projected_ata_clone_request = if watch.is_none() {
-            self.maybe_build_projected_ata_clone_request_from_subscription_update_with_source(
+            ata_projection::project_eata_update(
+                self,
                 pubkey,
                 &account,
                 update_source,
                 deleg_record.as_ref(),
                 delegation_actions.as_ref(),
-                &companion_fetch_log_context,
+                &log_context,
             )
             .await
         } else {
@@ -1605,8 +1572,7 @@ where
                 undelegation_completed_on_chain,
             )
             .await;
-            self.handle_executable_sub_update(pubkey, account, &companion_fetch_log_context)
-                .await;
+            program_loader::handle_update(self, pubkey, account, &log_context).await;
             return;
         }
 
@@ -1838,18 +1804,18 @@ where
         // floor; a lower floor could settle on an older in-flight record
         // result and conservatively re-park the candidate.
         let record_min_context_slot = candidate.slot.max(self.remote_account_provider.chain_slot());
-        let Some((deleg_record, _)) = self
-            .fetch_and_parse_delegation_record(
-                candidate.pubkey,
-                record_min_context_slot,
-                record_context.clone(),
-                CompanionFetchLogContext {
-                    origin: record_context,
-                    primary_pubkey: candidate.pubkey,
-                    context_slot: candidate.slot,
-                },
-            )
-            .await
+        let Some((deleg_record, _)) = delegation::fetch_record(
+            self,
+            candidate.pubkey,
+            record_min_context_slot,
+            record_context.clone(),
+            &CompanionFetchLogContext {
+                origin: record_context,
+                primary_pubkey: candidate.pubkey,
+                context_slot: candidate.slot,
+            },
+        )
+        .await
         else {
             return;
         };
@@ -1966,18 +1932,18 @@ where
         let record_context =
             discovery_context.clone().with_reason(AccountFetchReason::DelegationRecord);
 
-        let Some((deleg_record, delegation_actions)) = self
-            .fetch_and_parse_delegation_record(
-                pubkey,
-                account.slot(),
-                record_context.clone(),
-                CompanionFetchLogContext {
-                    origin: record_context,
-                    primary_pubkey: pubkey,
-                    context_slot: account.slot(),
-                },
-            )
-            .await
+        let Some((deleg_record, delegation_actions)) = delegation::fetch_record(
+            self,
+            pubkey,
+            account.slot(),
+            record_context.clone(),
+            &CompanionFetchLogContext {
+                origin: record_context,
+                primary_pubkey: pubkey,
+                context_slot: account.slot(),
+            },
+        )
+        .await
         else {
             return false;
         };
@@ -2050,20 +2016,20 @@ where
         if bank_slot.is_none_or(|slot| slot < account.slot()) {
             return false;
         }
-        let projection = self
-            .maybe_build_projected_ata_clone_request_from_subscription_update_with_source(
-                pubkey,
-                &AccountBuilder::from(AccountSharedData::from(account.owned())),
-                source,
-                Some(&deleg_record),
-                delegation_actions.as_ref(),
-                &CompanionFetchLogContext {
-                    origin: discovery_context.clone(),
-                    primary_pubkey: pubkey,
-                    context_slot: account.slot(),
-                },
-            )
-            .await;
+        let projection = ata_projection::project_eata_update(
+            self,
+            pubkey,
+            &AccountBuilder::from(AccountSharedData::from(account.owned())),
+            source,
+            Some(&deleg_record),
+            delegation_actions.as_ref(),
+            &CompanionFetchLogContext {
+                origin: discovery_context.clone(),
+                primary_pubkey: pubkey,
+                context_slot: account.slot(),
+            },
+        )
+        .await;
         let Some(projection) = projection else {
             return true;
         };
@@ -2078,22 +2044,6 @@ where
                 false
             }
         }
-    }
-
-    async fn handle_executable_sub_update(
-        &self,
-        pubkey: Pubkey,
-        account: AccountBuilder,
-        companion_fetch_log_context: &CompanionFetchLogContext,
-    ) {
-        // moved to program_loader module
-        program_loader::handle_executable_sub_update_with_context(
-            self,
-            pubkey,
-            account,
-            companion_fetch_log_context,
-        )
-        .await;
     }
 
     async fn cleanup_direct_subscription_for_delegated_account(
@@ -2247,7 +2197,7 @@ where
         &self,
         pubkey: Pubkey,
         min_context_slot: u64,
-    ) -> Option<ResolvedSubscriptionAccount> {
+    ) -> Option<ResolvedAccount> {
         let reason = SubscriptionReason::DirectAccount;
         self.acquire_subscription_reason(&pubkey, reason)
             .await
@@ -2280,15 +2230,9 @@ where
                 delegation::parse_undelegation_request(pubkey, account.data(), account.slot())
         {
             self.publish_undelegation_request(request);
-            return Some(ResolvedSubscriptionAccount::plain(AccountBuilder::from(
-                account,
-            )));
+            return Some(ResolvedAccount::plain(account.into()));
         }
-        release_subs(
-            &self.remote_account_provider,
-            [SubscriptionRelease::Pubkey { pubkey, reason }],
-        )
-        .await;
+        release_subs(&self.remote_account_provider, [pubkey], reason).await;
         None
     }
 
@@ -2307,69 +2251,50 @@ where
         }
     }
 
-    async fn resolve_subscription_account(
+    async fn resolve_delegation_update(
         &self,
         pubkey: Pubkey,
-        account: AccountSharedData,
-        companion_fetch_log_context: &CompanionFetchLogContext,
-    ) -> Option<ResolvedSubscriptionAccount> {
-        if account.owner() != &delegation_program_api::id() {
-            return Some(
-                ata_projection::maybe_project_ata_from_subscription_update(
-                    self,
-                    pubkey,
-                    AccountBuilder::from(account),
-                    companion_fetch_log_context,
-                )
-                .await,
-            );
-        }
-
-        let min_context_slot = account.slot();
+        update_slot: u64,
+        log_context: &CompanionFetchLogContext,
+    ) -> Option<ResolvedAccount> {
         let record_pubkey = delegation_record_pda_from_delegated_account(&pubkey);
-        let acquired_record = self
-            .acquire_subscription_reason(&record_pubkey, SubscriptionReason::DelegationRecord)
-            .await
-            .map(|_| true)
-            .unwrap_or_else(|error| {
-                warn!(
-                    pubkey = %record_pubkey,
-                    error = ?error,
-                    "Failed to acquire delegation record subscription reason"
-                );
-                false
-            });
-        let fetched = self
-            .task_to_fetch_with_companion(
-                pubkey,
-                record_pubkey,
-                min_context_slot,
+        let acquired = delegation::try_watch_record(self, record_pubkey).await;
+        let snapshot = self
+            .fetch_account_pair(
+                [pubkey, record_pubkey],
+                update_slot,
                 AccountFetchContext::subscription_update(AccountFetchReason::DelegationRecord),
                 ChainlinkCompanionFetchKind::DelegationRecord,
             )
-            .await
-            .unwrap_or_else(|error| Err(error.into()));
-        let mut releases = Vec::new();
-        let resolved = match fetched {
-            Ok(snapshot) => {
-                releases.push(SubscriptionRelease::Pubkey {
-                    pubkey: snapshot.companion_pubkey,
-                    reason: SubscriptionReason::DirectAccount,
-                });
-                self.resolve_subscription_snapshot(snapshot, companion_fetch_log_context).await
+            .await;
+        let resolved = match snapshot {
+            Ok([RemoteAccount::Found(primary), record]) => {
+                let record = record.fresh_account().map(|record| (record_pubkey, record));
+                let resolved = self
+                    .resolve_subscription_image(pubkey, primary.account, record, log_context)
+                    .await;
+                release_subs(
+                    &self.remote_account_provider,
+                    [record_pubkey],
+                    SubscriptionReason::DirectAccount,
+                )
+                .await;
+                resolved
             }
-            Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound(_)) => {
+            // Both accounts can close between the notification and the snapshot.
+            Ok([RemoteAccount::NotFound(_), RemoteAccount::NotFound(_)]) => None,
+            Ok([RemoteAccount::NotFound(_), RemoteAccount::Found(_)]) => {
                 error!(
                     primary_pubkey = %pubkey,
                     companion_pubkey = %record_pubkey,
-                    context_slot = min_context_slot,
+                    context_slot = update_slot,
                     "Primary account missing from delegation snapshot after subscription update"
                 );
                 None
             }
             Err(error) => {
                 log_companion_fetch_failure(
-                    companion_fetch_log_context,
+                    log_context,
                     record_pubkey,
                     ChainlinkCompanionFetchKind::DelegationRecord,
                     &error,
@@ -2377,71 +2302,47 @@ where
                 None
             }
         };
-        if acquired_record {
-            releases.push(SubscriptionRelease::Pubkey {
-                pubkey: record_pubkey,
-                reason: SubscriptionReason::DelegationRecord,
-            });
-        }
-        if !releases.is_empty() {
-            release_subs(&self.remote_account_provider, releases).await;
+        if acquired {
+            release_subs(
+                &self.remote_account_provider,
+                [record_pubkey],
+                SubscriptionReason::DelegationRecord,
+            )
+            .await;
         }
         resolved
     }
 
-    async fn resolve_subscription_snapshot(
+    async fn resolve_subscription_image(
         &self,
-        snapshot: AccountWithCompanion,
-        companion_fetch_log_context: &CompanionFetchLogContext,
-    ) -> Option<ResolvedSubscriptionAccount> {
-        let AccountWithCompanion {
-            pubkey,
-            account,
-            companion_pubkey,
-            companion_account,
-        } = snapshot;
-        if account.read().owner() != delegation_program_api::id() {
+        pubkey: Pubkey,
+        account: AccountSharedData,
+        record: Option<(Pubkey, &AccountSharedData)>,
+        log_context: &CompanionFetchLogContext,
+    ) -> Option<ResolvedAccount> {
+        // The owner may have changed since the notification.
+        if account.owner() != &delegation_program_api::id() {
             return Some(
-                ata_projection::maybe_project_ata_from_subscription_update(
-                    self,
-                    pubkey,
-                    account,
-                    companion_fetch_log_context,
-                )
-                .await,
+                ata_projection::project_ata_update(self, pubkey, account.into(), log_context).await,
             );
         }
-        let Some(record) = companion_account else {
-            let image = account.read();
+        let resolved = delegation::resolve_account(self, pubkey, account, record)
+            .inspect_err(|error| {
+                error!(%pubkey, %error, "Failed to parse delegation record");
+            })
+            .ok()?;
+        if resolved.delegation.is_none() {
+            let image = resolved.account.read();
             if let Some(request) =
                 delegation::parse_undelegation_request(pubkey, image.data(), image.slot())
             {
                 self.publish_undelegation_request(request);
-                return Some(ResolvedSubscriptionAccount::plain(account));
+            } else if !is_internal_dlp_account_data(image.data()) {
+                return None;
             }
-            if is_internal_dlp_account_data(image.data()) {
-                return Some(ResolvedSubscriptionAccount::plain(account));
-            }
-            return None;
-        };
-        let (record, actions) =
-            match self.parse_delegation_record(record.read().data(), companion_pubkey) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    error!(pubkey = %pubkey, error = %error, "Failed to parse delegation record");
-                    return None;
-                }
-            };
-        let source_slots = CloneSourceSlots::single(account.read().slot());
-        let account = delegation::apply_record(&self.validator_pubkey, pubkey, account, &record);
-
-        // Owner-program updates keep undelegation observable after direct
-        // tracking is released. Broad token-program subscriptions stay excluded.
-        if account.read().is(AccountMode::Delegated)
-            && !self.program_subscription_is_too_broad(&record.owner)
-        {
+        }
+        if let Some(owner) = resolved.owner_to_watch() {
             let provider = self.remote_account_provider.clone();
-            let owner = record.owner;
             tokio::spawn(async move {
                 if let Err(error) = provider.subscribe_program(owner).await {
                     warn!(
@@ -2451,32 +2352,7 @@ where
                 }
             });
         }
-        Some(ResolvedSubscriptionAccount {
-            account,
-            delegation: Some((record, actions)),
-            source_slots: Some(source_slots),
-        })
-    }
-
-    async fn maybe_build_projected_ata_clone_request_from_subscription_update_with_source(
-        &self,
-        eata_pubkey: Pubkey,
-        eata_account: &AccountBuilder,
-        update_source: SubscriptionSource,
-        deleg_record: Option<&DelegationRecord>,
-        delegation_actions: Option<&DelegationActions>,
-        companion_fetch_log_context: &CompanionFetchLogContext,
-    ) -> Option<AccountCloneRequest> {
-        ata_projection::maybe_build_projected_ata_clone_request_from_subscription_update(
-            self,
-            eata_pubkey,
-            eata_account,
-            update_source,
-            deleg_record,
-            delegation_actions,
-            companion_fetch_log_context,
-        )
-        .await
+        Some(resolved)
     }
 
     /// Parses a delegation record from account data bytes.
@@ -2488,25 +2364,6 @@ where
         delegation_record_pubkey: Pubkey,
     ) -> ChainlinkResult<(DelegationRecord, Option<DelegationActions>)> {
         delegation::parse_delegation_record(data, delegation_record_pubkey, self.engine.signer())
-    }
-
-    /// Fetches and parses the delegation record for an account, returning the
-    /// parsed DelegationRecord if found and valid, None otherwise.
-    async fn fetch_and_parse_delegation_record(
-        &self,
-        account_pubkey: Pubkey,
-        min_context_slot: u64,
-        fetch_context: AccountFetchContext,
-        companion_fetch_log_context: CompanionFetchLogContext,
-    ) -> Option<(DelegationRecord, Option<DelegationActions>)> {
-        delegation::fetch_and_parse_delegation_record(
-            self,
-            account_pubkey,
-            min_context_slot,
-            fetch_context,
-            &companion_fetch_log_context,
-        )
-        .await
     }
 
     async fn fetch_and_clone_accounts(
@@ -2597,14 +2454,14 @@ where
         });
 
         let ClassifiedAccounts {
-            not_found,
+            mut not_found,
             plain,
-            owned_by_deleg,
-            programs,
+            delegation_targets,
+            loader_v3_programs,
+            single_account_programs,
             atas,
         } = classified;
 
-        let mut not_found = not_found;
         if let Some(mark_empty) = mark_empty_if_not_found {
             not_found.retain(|(pubkey, _)| !mark_empty.contains(pubkey));
         }
@@ -2613,8 +2470,16 @@ where
             not_found_on_chain: not_found,
             ..Default::default()
         };
-        let ResolvedDelegatedAccounts {
-            accounts_to_clone,
+        let provider = &self.remote_account_provider;
+        let release_requested = || {
+            release_subs(
+                provider,
+                pubkeys.iter().copied(),
+                SubscriptionReason::DirectAccount,
+            )
+        };
+        let ResolvedAccounts {
+            requests,
             record_subs,
             missing_delegation_record,
         } = match async {
@@ -2629,9 +2494,9 @@ where
                 )
                 .await?,
             );
-            pipeline::resolve_delegated_accounts(
+            pipeline::resolve_accounts(
                 self,
-                owned_by_deleg,
+                delegation_targets,
                 requests,
                 min_context_slot,
                 fetch_context.clone(),
@@ -2642,14 +2507,7 @@ where
         {
             Ok(resolved) => resolved,
             Err(err) => {
-                release_subs(
-                    &self.remote_account_provider,
-                    pubkeys.iter().copied().map(|pubkey| SubscriptionRelease::Pubkey {
-                        pubkey,
-                        reason: SubscriptionReason::DirectAccount,
-                    }),
-                )
-                .await;
+                release_requested().await;
                 return Err(err);
             }
         };
@@ -2657,9 +2515,10 @@ where
         let ResolvedPrograms {
             loaded_programs,
             program_data_subs,
-        } = match pipeline::resolve_programs_with_program_data(
+        } = match pipeline::resolve_programs(
             self,
-            programs,
+            loader_v3_programs,
+            single_account_programs,
             min_context_slot,
             fetch_context.clone(),
         )
@@ -2667,45 +2526,30 @@ where
         {
             Ok(resolved) => resolved,
             Err(err) => {
-                let releases = pubkeys
-                    .iter()
-                    .copied()
-                    .map(|pubkey| SubscriptionRelease::Pubkey {
-                        pubkey,
-                        reason: SubscriptionReason::DirectAccount,
-                    })
-                    .chain(
-                        record_subs.iter().copied().map(|pubkey| SubscriptionRelease::Pubkey {
-                            pubkey,
-                            reason: SubscriptionReason::DelegationRecord,
-                        }),
-                    )
-                    .collect::<Vec<_>>();
-                release_subs(&self.remote_account_provider, releases).await;
+                release_requested().await;
+                release_subs(provider, record_subs, SubscriptionReason::DelegationRecord).await;
                 return Err(err);
             }
         };
 
-        let mut all_requested_pubkeys = pubkeys.to_vec();
-        all_requested_pubkeys.extend(program_data_subs.iter().copied());
-
-        let releases = pipeline::compute_subscription_releases(
-            &all_requested_pubkeys,
-            accounts_to_clone.iter(),
+        let direct_releases = pipeline::direct_subscriptions_to_release(
+            pubkeys,
+            &requests,
             &loaded_programs,
-            record_subs,
             &program_data_subs,
         );
 
         let cloned = pipeline::clone_accounts_and_programs(
             self,
-            accounts_to_clone,
+            requests,
             loaded_programs,
             fetch_context,
             dependency_depth,
         )
         .await;
-        release_subs(&self.remote_account_provider, releases).await;
+        release_subs(provider, direct_releases, SubscriptionReason::DirectAccount).await;
+        release_subs(provider, record_subs, SubscriptionReason::DelegationRecord).await;
+        release_subs(provider, program_data_subs, SubscriptionReason::ProgramData).await;
         cloned?;
 
         // Requests that represent absence with placeholders must not mistake
@@ -2741,14 +2585,14 @@ where
                 primary_pubkey: eata_pubkey,
                 context_slot: self.remote_account_provider.chain_slot(),
             };
-            let projected_record = self
-                .fetch_and_parse_delegation_record(
-                    eata_pubkey,
-                    self.remote_account_provider.chain_slot(),
-                    fetch_context.clone(),
-                    log_context,
-                )
-                .await;
+            let projected_record = delegation::fetch_record(
+                self,
+                eata_pubkey,
+                self.remote_account_provider.chain_slot(),
+                fetch_context.clone(),
+                &log_context,
+            )
+            .await;
             let still_delegated = projected_record.as_ref().is_some_and(|(record, _)| {
                 record.owner == EATA_PROGRAM_ID && record.authority == self.validator_pubkey
             });
@@ -2762,14 +2606,14 @@ where
             primary_pubkey: *pubkey,
             context_slot: self.remote_account_provider.chain_slot(),
         };
-        let record = self
-            .fetch_and_parse_delegation_record(
-                *pubkey,
-                self.remote_account_provider.chain_slot(),
-                fetch_context,
-                log_context,
-            )
-            .await;
+        let record = delegation::fetch_record(
+            self,
+            *pubkey,
+            self.remote_account_provider.chain_slot(),
+            fetch_context,
+            &log_context,
+        )
+        .await;
         let Some((record, _)) = record else {
             // The account may have disappeared along with its delegation record.
             return RefreshDecision::YesAndMarkEmptyIfNotFound;
@@ -2805,7 +2649,7 @@ where
         let mut images = accs.into_iter();
         for accessor in accessors {
             let pubkey = accessor.pubkey();
-            match images.next().and_then(|acc| classified.classify(acc, pubkey)) {
+            match images.next().and_then(|account| classified.classify(pubkey, account)) {
                 Some(request) => plain.push((accessor, request)),
                 None => complex.push(pubkey),
             }
@@ -3003,103 +2847,37 @@ where
         .await
     }
 
-    fn task_to_fetch_with_program_data(
+    async fn fetch_account_pair(
         &self,
-        pubkey: Pubkey,
-        slot: u64,
+        pubkeys: [Pubkey; 2],
+        min_context_slot: u64,
         fetch_context: AccountFetchContext,
-    ) -> task::JoinHandle<ChainlinkResult<AccountWithCompanion>> {
-        let program_data_pubkey = get_loaderv3_get_program_data_address(&pubkey);
-        self.task_to_fetch_with_companion(
-            pubkey,
-            program_data_pubkey,
-            slot,
-            fetch_context.with_reason(AccountFetchReason::ProgramData),
-            ChainlinkCompanionFetchKind::ProgramData,
-        )
-    }
-
-    fn task_to_fetch_with_companion(
-        &self,
-        pubkey: Pubkey,
-        companion_pubkey: Pubkey,
-        slot: u64,
-        fetch_context: AccountFetchContext,
-        companion_fetch_kind: ChainlinkCompanionFetchKind,
-    ) -> task::JoinHandle<ChainlinkResult<AccountWithCompanion>> {
+        kind: ChainlinkCompanionFetchKind,
+    ) -> ChainlinkResult<[RemoteAccount; 2]> {
         let provider = self.remote_account_provider.clone();
         let fetch_count = self.fetch_count.clone();
         task::spawn(async move {
-            // Increment fetch counter for testing deduplication (2 accounts: pubkey + delegation_record_pubkey)
             fetch_count.fetch_add(2, Ordering::Relaxed);
-
-            provider
+            let accounts = provider
                 .try_get_multi_until_slots_match(
-                    &[pubkey, companion_pubkey],
+                    &pubkeys,
                     Some(MatchSlotsConfig {
-                        min_context_slot: Some(slot),
-                        ..MatchSlotsConfig::new(companion_fetch_kind)
+                        min_context_slot: Some(min_context_slot),
+                        ..MatchSlotsConfig::new(kind)
                     }),
                     fetch_context,
                 )
-                .await
-                .map_err(ChainlinkError::from)
-                .and_then(|accs| match accs.as_slice() {
-                    [account, companion] => Self::resolve_account_with_companion(
-                        pubkey,
-                        companion_pubkey,
-                        account,
-                        companion,
-                    ),
-                    _ => Err(ChainlinkError::UnexpectedAccountCount(format!(
-                        "Expected exactly 2 accounts for pubkey {} and companion {}, got {}",
-                        pubkey,
-                        companion_pubkey,
-                        accs.len()
-                    ))),
-                })
+                .await?;
+            accounts.try_into().map_err(|accounts: Vec<_>| {
+                ChainlinkError::UnexpectedAccountCount(format!(
+                    "Expected exactly 2 accounts for pubkey {} and companion {}, got {}",
+                    pubkeys[0],
+                    pubkeys[1],
+                    accounts.len()
+                ))
+            })
         })
-    }
-
-    fn resolve_account_with_companion(
-        pubkey: Pubkey,
-        companion_pubkey: Pubkey,
-        acc: &RemoteAccount,
-        companion: &RemoteAccount,
-    ) -> ChainlinkResult<AccountWithCompanion> {
-        use RemoteAccount::*;
-        let resolve = |account: &AccountSharedData| {
-            AccountBuilder::from(AccountSharedData::from(account.owned()))
-        };
-        match (acc, companion) {
-            // Account not found even though we found it previously - this is invalid,
-            // either way we cannot use it now
-            (NotFound(_), NotFound(_)) | (NotFound(_), Found(_)) => {
-                Err(ChainlinkError::ResolvedAccountCouldNoLongerBeFound(pubkey))
-            }
-            (Found(acc), NotFound(_)) => {
-                // Only account found without a companion
-                // In case of delegation record fetch the account is either invalid
-                // or a delegation record itself.
-                // Clone it as is (without changing the owner or flagging as delegated)
-                Ok(AccountWithCompanion {
-                    pubkey,
-                    account: resolve(&acc.account),
-                    companion_pubkey,
-                    companion_account: None,
-                })
-            }
-            (Found(acc), Found(comp)) => {
-                // Found the delegation record, we include it so that the caller can
-                // use it to add metadata to the account and use it for decision making
-                Ok(AccountWithCompanion {
-                    pubkey,
-                    account: resolve(&acc.account),
-                    companion_pubkey,
-                    companion_account: Some(resolve(&comp.account)),
-                })
-            }
-        }
+        .await?
     }
 
     /// Check if an account is currently being watched (subscribed to) by the

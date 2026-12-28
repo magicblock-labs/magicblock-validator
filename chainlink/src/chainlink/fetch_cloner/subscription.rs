@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use solana_pubkey::Pubkey;
 use tracing::*;
 
@@ -10,12 +8,8 @@ use crate::{
     },
 };
 
-pub(crate) enum SubscriptionRelease {
-    Pubkey { pubkey: Pubkey, reason: SubscriptionReason },
-}
-
-pub(crate) async fn acquire_subs<T: ChainRpcClient, U: ChainPubsubClient>(
-    provider: &Arc<RemoteAccountProvider<T, U>>,
+pub(super) async fn acquire_subs<T: ChainRpcClient, U: ChainPubsubClient>(
+    provider: &RemoteAccountProvider<T, U>,
     pubkeys: impl IntoIterator<Item = Pubkey>,
     reason: SubscriptionReason,
 ) -> ChainlinkResult<()> {
@@ -23,13 +17,7 @@ pub(crate) async fn acquire_subs<T: ChainRpcClient, U: ChainPubsubClient>(
 
     for pubkey in pubkeys {
         if let Err(err) = provider.acquire_subscription(&pubkey, reason).await {
-            release_subs(
-                provider,
-                acquired
-                    .into_iter()
-                    .map(|pubkey| SubscriptionRelease::Pubkey { pubkey, reason }),
-            )
-            .await;
+            release_subs(provider, acquired, reason).await;
             return Err(ChainlinkError::FailedToSubscribeToAccount(
                 pubkey,
                 Box::new(err),
@@ -41,35 +29,15 @@ pub(crate) async fn acquire_subs<T: ChainRpcClient, U: ChainPubsubClient>(
     Ok(())
 }
 
-#[instrument(skip(provider, releases))]
-pub(crate) async fn release_subs<T: ChainRpcClient, U: ChainPubsubClient>(
-    provider: &Arc<RemoteAccountProvider<T, U>>,
-    releases: impl IntoIterator<Item = SubscriptionRelease>,
+#[instrument(skip(provider, pubkeys))]
+pub(super) async fn release_subs<T: ChainRpcClient, U: ChainPubsubClient>(
+    provider: &RemoteAccountProvider<T, U>,
+    pubkeys: impl IntoIterator<Item = Pubkey>,
+    reason: SubscriptionReason,
 ) {
-    for release in releases {
-        let SubscriptionRelease::Pubkey { pubkey, reason } = release;
+    for pubkey in pubkeys {
         if let Err(err) = provider.release_single_subscription(&pubkey, reason).await {
             warn!(pubkey = %pubkey, ?reason, error = ?err, "Failed to release subscription reason");
         }
     }
-}
-
-pub(crate) async fn release_program_data_subs<T: ChainRpcClient, U: ChainPubsubClient>(
-    provider: &Arc<RemoteAccountProvider<T, U>>,
-    program_data_pubkey: Pubkey,
-) {
-    release_subs(
-        provider,
-        [
-            SubscriptionRelease::Pubkey {
-                pubkey: program_data_pubkey,
-                reason: SubscriptionReason::DirectAccount,
-            },
-            SubscriptionRelease::Pubkey {
-                pubkey: program_data_pubkey,
-                reason: SubscriptionReason::ProgramData,
-            },
-        ],
-    )
-    .await;
 }

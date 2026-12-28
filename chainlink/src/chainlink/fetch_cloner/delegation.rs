@@ -9,7 +9,7 @@ use delegation_program_api::{
     state::{DelegationRecord, UndelegationRequest},
 };
 use mbv_core::token_programs::{EATA_PROGRAM_ID, EphemeralAta, try_derive_eata_address_and_bump};
-use solana_account::{AccountBuilder, AccountMode, ReadableAccount};
+use solana_account::{AccountBuilder, AccountMode, AccountSharedData, ReadableAccount};
 use solana_keypair::Keypair;
 use solana_program::program_error::ProgramError;
 use solana_pubkey::Pubkey;
@@ -17,17 +17,17 @@ use solana_signer::Signer;
 use tracing::*;
 
 use super::{
-    CompanionFetchLogContext, FetchCloner, log_companion_fetch_failure,
-    subscription::{SubscriptionRelease, release_subs},
+    CompanionFetchLogContext, FetchCloner, ResolvedAccount, log_companion_fetch_failure,
+    subscription::release_subs,
 };
 use crate::{
     chainlink::{
         ObservedUndelegationRequest,
         errors::{ChainlinkError, ChainlinkResult},
     },
-    cloner::DelegationActions,
+    cloner::{CloneSourceSlots, DelegationActions},
     remote_account_provider::{
-        ChainPubsubClient, ChainRpcClient, MatchSlotsConfig, SubscriptionReason,
+        ChainPubsubClient, ChainRpcClient, MatchSlotsConfig, RemoteAccount, SubscriptionReason,
     },
 };
 
@@ -109,9 +109,27 @@ fn parse_post_delegation_actions(
         })
 }
 
+pub(super) fn resolve_account<T: ChainRpcClient, U: ChainPubsubClient>(
+    this: &FetchCloner<T, U>,
+    pubkey: Pubkey,
+    account: AccountSharedData,
+    record: Option<(Pubkey, &AccountSharedData)>,
+) -> ChainlinkResult<ResolvedAccount> {
+    let Some((record_pubkey, record)) = record else {
+        return Ok(ResolvedAccount::plain(account.into()));
+    };
+    let (record, actions) = this.parse_delegation_record(record.data(), record_pubkey)?;
+    let source_slots = CloneSourceSlots::single(account.slot());
+    Ok(ResolvedAccount {
+        account: apply_record(&this.validator_pubkey, pubkey, account.into(), &record),
+        delegation: Some((record, actions)),
+        source_slots: Some(source_slots),
+    })
+}
+
 /// Restores the owner and resolves the account mode from its delegation record.
 /// Confined accounts have zero lamports; raw eATAs never become committable.
-pub(super) fn apply_record(
+fn apply_record(
     validator: &Pubkey,
     account_pubkey: Pubkey,
     account: AccountBuilder,
@@ -178,40 +196,40 @@ pub(super) fn delegated_to_other(
     (!is_delegated_to_us).then_some(delegation_record.authority)
 }
 
+pub(super) async fn try_watch_record<T: ChainRpcClient, U: ChainPubsubClient>(
+    this: &FetchCloner<T, U>,
+    record_pubkey: Pubkey,
+) -> bool {
+    this.acquire_subscription_reason(&record_pubkey, SubscriptionReason::DelegationRecord)
+        .await
+        .inspect_err(|error| {
+            warn!(
+                pubkey = %record_pubkey,
+                error = ?error,
+                "Failed to acquire delegation record subscription reason"
+            );
+        })
+        .is_ok()
+}
+
 #[instrument(skip(this))]
-pub(crate) async fn fetch_and_parse_delegation_record<T, U>(
+pub(super) async fn fetch_record<T, U>(
     this: &FetchCloner<T, U>,
     account_pubkey: Pubkey,
     min_context_slot: u64,
     fetch_context: metrics::AccountFetchContext,
-    companion_fetch_log_context: &CompanionFetchLogContext,
+    log_context: &CompanionFetchLogContext,
 ) -> Option<(DelegationRecord, Option<DelegationActions>)>
 where
     T: ChainRpcClient,
     U: ChainPubsubClient,
 {
-    let delegation_record_pubkey = delegation_record_pda_from_delegated_account(&account_pubkey);
-
-    let acquired_delegation_record_reason = this
-        .acquire_subscription_reason(
-            &delegation_record_pubkey,
-            SubscriptionReason::DelegationRecord,
-        )
-        .await
-        .map(|_| true)
-        .unwrap_or_else(|err| {
-            warn!(
-                pubkey = %delegation_record_pubkey,
-                error = ?err,
-                "Failed to acquire delegation record subscription reason"
-            );
-            false
-        });
-
-    let res = match this
+    let record_pubkey = delegation_record_pda_from_delegated_account(&account_pubkey);
+    let acquired = try_watch_record(this, record_pubkey).await;
+    let record = this
         .remote_account_provider
         .try_get_multi_until_slots_match(
-            &[delegation_record_pubkey],
+            &[record_pubkey],
             Some(MatchSlotsConfig {
                 min_context_slot: Some(min_context_slot),
                 ..MatchSlotsConfig::new(ChainlinkCompanionFetchKind::DelegationRecord)
@@ -219,54 +237,38 @@ where
             fetch_context.with_reason(metrics::AccountFetchReason::DelegationRecord),
         )
         .await
-    {
-        Ok(mut delegation_records) => {
-            if let Some(delegation_record_remote) = delegation_records.pop() {
-                match delegation_record_remote.fresh_account() {
-                    Some(delegation_record_account) => this
-                        .parse_delegation_record(
-                            delegation_record_account.data(),
-                            delegation_record_pubkey,
-                        )
-                        .ok(),
-                    None => None,
-                }
-            } else {
-                None
-            }
-        }
-        Err(err) => {
+        .inspect_err(|error| {
             log_companion_fetch_failure(
-                companion_fetch_log_context,
-                delegation_record_pubkey,
+                log_context,
+                record_pubkey,
                 ChainlinkCompanionFetchKind::DelegationRecord,
-                &err,
+                error,
             );
-            None
-        }
-    };
+        })
+        .ok()
+        .and_then(|mut accounts| accounts.pop())
+        .and_then(RemoteAccount::into_fresh_account)
+        .and_then(|record| this.parse_delegation_record(record.data(), record_pubkey).ok());
 
-    let mut releases = Vec::new();
-    // Handle edge case where it was cloned in the meantime.
-    // The small possibility of a fetch + clone of this delegation record being in process
-    // still exists, but it's negligible.
-    if !this.contains_account(&delegation_record_pubkey) {
-        releases.push(SubscriptionRelease::Pubkey {
-            pubkey: delegation_record_pubkey,
-            reason: SubscriptionReason::DirectAccount,
-        });
+    // A record cloned during the fetch needs its direct subscription.
+    if !this.contains_account(&record_pubkey) {
+        release_subs(
+            &this.remote_account_provider,
+            [record_pubkey],
+            SubscriptionReason::DirectAccount,
+        )
+        .await;
     }
-    if acquired_delegation_record_reason {
-        releases.push(SubscriptionRelease::Pubkey {
-            pubkey: delegation_record_pubkey,
-            reason: SubscriptionReason::DelegationRecord,
-        });
-    }
-    if !releases.is_empty() {
-        release_subs(&this.remote_account_provider, releases).await;
+    if acquired {
+        release_subs(
+            &this.remote_account_provider,
+            [record_pubkey],
+            SubscriptionReason::DelegationRecord,
+        )
+        .await;
     }
 
-    res
+    record
 }
 
 /// Seed only a newly materialized session. Existing protected images are skipped

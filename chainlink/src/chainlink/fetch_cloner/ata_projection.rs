@@ -18,9 +18,9 @@ use spl_token::state::Account as SplAccount;
 use tracing::*;
 
 use super::{
-    CompanionFetchLogContext, FetchCloner, ResolvedSubscriptionAccount, delegation,
+    CompanionFetchLogContext, FetchCloner, ResolvedAccount, delegation,
     log_companion_fetch_failure,
-    subscription::{SubscriptionRelease, acquire_subs, release_subs},
+    subscription::{acquire_subs, release_subs},
     types::FetchAndCloneResult,
 };
 use crate::{
@@ -102,27 +102,27 @@ where
     this.known_empty_eatas.lock().put(eata_pubkey, ());
 }
 
-pub(crate) async fn maybe_build_projected_ata_clone_request_from_subscription_update<T, U>(
+pub(super) async fn project_eata_update<T, U>(
     this: &FetchCloner<T, U>,
     eata_pubkey: Pubkey,
     eata_account: &AccountBuilder,
     update_source: SubscriptionSource,
     deleg_record: Option<&DelegationRecord>,
     delegation_actions: Option<&DelegationActions>,
-    companion_fetch_log_context: &CompanionFetchLogContext,
+    log_context: &CompanionFetchLogContext,
 ) -> Option<AccountCloneRequest>
 where
     T: ChainRpcClient,
     U: ChainPubsubClient,
 {
     if let Some(deleg_record) = deleg_record {
-        return maybe_build_projected_ata_clone_request_from_eata(
+        return project_from_eata(
             this,
             eata_pubkey,
             eata_account,
             deleg_record,
             delegation_actions,
-            companion_fetch_log_context,
+            log_context,
         )
         .await;
     }
@@ -140,32 +140,32 @@ where
         return None;
     }
 
-    let (deleg_record, delegation_actions) = delegation::fetch_and_parse_delegation_record(
+    let (deleg_record, delegation_actions) = delegation::fetch_record(
         this,
         eata_pubkey,
         eata_account.read().slot(),
         metrics::AccountFetchContext::project_ata(),
-        companion_fetch_log_context,
+        log_context,
     )
     .await?;
-    maybe_build_projected_ata_clone_request_from_eata(
+    project_from_eata(
         this,
         eata_pubkey,
         eata_account,
         &deleg_record,
         delegation_actions.as_ref(),
-        companion_fetch_log_context,
+        log_context,
     )
     .await
 }
 
-async fn maybe_build_projected_ata_clone_request_from_eata<T, U>(
+async fn project_from_eata<T, U>(
     this: &FetchCloner<T, U>,
     eata_pubkey: Pubkey,
     eata_account: &AccountBuilder,
     deleg_record: &DelegationRecord,
     delegation_actions: Option<&DelegationActions>,
-    companion_fetch_log_context: &CompanionFetchLogContext,
+    log_context: &CompanionFetchLogContext,
 ) -> Option<AccountCloneRequest>
 where
     T: ChainRpcClient,
@@ -181,13 +181,8 @@ where
     )?;
     let ata_pubkeys = derive_supported_ata_pubkeys(&wallet_owner, &mint);
 
-    let (ata_pubkey, base_ata) = resolve_ata_layout(
-        this,
-        &ata_pubkeys,
-        eata_account.read().slot(),
-        companion_fetch_log_context,
-    )
-    .await?;
+    let (ata_pubkey, base_ata) =
+        resolve_ata_layout(this, &ata_pubkeys, eata_account.read().slot(), log_context).await?;
 
     if base_ata.read().mode().requires_persistence() && !base_ata.read().is(AccountMode::Magic) {
         return None;
@@ -216,7 +211,7 @@ async fn resolve_ata_layout<T, U>(
     this: &FetchCloner<T, U>,
     ata_pubkeys: &[Pubkey],
     min_context_slot: u64,
-    companion_fetch_log_context: &CompanionFetchLogContext,
+    log_context: &CompanionFetchLogContext,
 ) -> Option<(Pubkey, AccountBuilder)>
 where
     T: ChainRpcClient,
@@ -269,7 +264,7 @@ where
         Err(err) => {
             for ata_pubkey in ata_pubkeys.iter().copied() {
                 log_companion_fetch_failure(
-                    companion_fetch_log_context,
+                    log_context,
                     ata_pubkey,
                     ChainlinkCompanionFetchKind::AtaProjection,
                     &err,
@@ -294,12 +289,12 @@ where
     if all_absent { magic_layout } else { None }
 }
 
-pub(super) async fn maybe_project_ata_from_subscription_update<T, U>(
+pub(super) async fn project_ata_update<T, U>(
     this: &FetchCloner<T, U>,
     ata_pubkey: Pubkey,
     ata_account: AccountBuilder,
-    companion_fetch_log_context: &CompanionFetchLogContext,
-) -> ResolvedSubscriptionAccount
+    log_context: &CompanionFetchLogContext,
+) -> ResolvedAccount
 where
     T: ChainRpcClient,
     U: ChainPubsubClient,
@@ -309,12 +304,12 @@ where
         ata_account.read().owner(),
         ata_account.read().data(),
     ) else {
-        return ResolvedSubscriptionAccount::plain(ata_account);
+        return ResolvedAccount::plain(ata_account);
     };
 
     let Some((eata_pubkey, _)) = try_derive_eata_address_and_bump(&ata_info.owner, &ata_info.mint)
     else {
-        return ResolvedSubscriptionAccount::plain(ata_account);
+        return ResolvedAccount::plain(ata_account);
     };
 
     let was_watching = this.remote_account_provider.is_watching(&eata_pubkey);
@@ -336,7 +331,7 @@ where
 
     // Known-empty eATAs skip the fetch only if the subscription was already live.
     if was_watching && subscribed && is_known_empty_eata(this, &eata_pubkey) {
-        return ResolvedSubscriptionAccount::plain(ata_account);
+        return ResolvedAccount::plain(ata_account);
     }
 
     let (eata_account, definitively_not_found) = match this
@@ -360,7 +355,7 @@ where
         }
         Err(err) => {
             log_companion_fetch_failure(
-                companion_fetch_log_context,
+                log_context,
                 eata_pubkey,
                 ChainlinkCompanionFetchKind::AtaProjection,
                 &err,
@@ -374,20 +369,20 @@ where
         if definitively_not_found && subscribed {
             mark_eata_empty(this, eata_pubkey);
         }
-        return ResolvedSubscriptionAccount::plain(ata_account);
+        return ResolvedAccount::plain(ata_account);
     };
 
-    let deleg_record = delegation::fetch_and_parse_delegation_record(
+    let deleg_record = delegation::fetch_record(
         this,
         eata_pubkey,
         ata_account.read().slot().max(eata_account.slot()),
         metrics::AccountFetchContext::project_ata(),
-        companion_fetch_log_context,
+        log_context,
     )
     .await;
 
     let Some(deleg_record) = deleg_record else {
-        return ResolvedSubscriptionAccount::plain(ata_account);
+        return ResolvedAccount::plain(ata_account);
     };
     let (deleg_record, delegation_actions) = deleg_record;
 
@@ -398,7 +393,7 @@ where
         eata_account.slot(),
         &deleg_record,
     ) {
-        return ResolvedSubscriptionAccount {
+        return ResolvedAccount {
             source_slots: Some(CloneSourceSlots::projected(
                 ata_account.read().slot(),
                 eata_account.slot(),
@@ -407,7 +402,7 @@ where
             delegation: Some((deleg_record, delegation_actions)),
         };
     }
-    ResolvedSubscriptionAccount {
+    ResolvedAccount {
         account: ata_account,
         delegation: Some((deleg_record, delegation_actions)),
         source_slots: None,
@@ -525,13 +520,7 @@ where
                 }));
                 let snapshots = stop.run_until_cancelled(snapshots).await;
                 if acquired {
-                    release_subs(
-                        &provider,
-                        watches
-                            .into_iter()
-                            .map(|pubkey| SubscriptionRelease::Pubkey { pubkey, reason }),
-                    )
-                    .await;
+                    release_subs(&provider, watches, reason).await;
                 }
                 snapshots.ok_or(ChainlinkError::AtaProjectionCancelled)
             }
