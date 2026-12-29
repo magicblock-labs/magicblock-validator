@@ -1,12 +1,13 @@
 use std::{collections::HashSet, fmt};
 
 use delegation_program_api::state::DelegationRecord;
-use solana_account::{AccountBuilder, AccountSharedData};
+use solana_account::{AccountBuilder, AccountMode, AccountSharedData};
 use solana_pubkey::Pubkey;
 
+use super::delegation;
 use crate::{
     chainlink::errors::{ChainlinkError, ChainlinkResult},
-    cloner::{AccountCloneRequest, CloneSourceSlots, DelegationActions},
+    cloner::{AccountCloneRequest, ClonePostDelegationMode, CloneSourceSlots, DelegationActions},
     remote_account_provider::{RemoteAccount, program_account::LoadedProgram},
 };
 
@@ -39,15 +40,31 @@ impl ResolvedPair {
 pub(super) struct ResolvedAccount {
     pub(super) account: AccountBuilder,
     pub(super) delegation: Option<(DelegationRecord, Option<DelegationActions>)>,
-    pub(super) source_slots: Option<CloneSourceSlots>,
+    pub(super) source_slots: CloneSourceSlots,
 }
 
 impl ResolvedAccount {
     pub(super) fn plain(account: AccountBuilder) -> Self {
         Self {
-            source_slots: Some(CloneSourceSlots::single(account.read().slot())),
+            source_slots: CloneSourceSlots::single(account.read().slot()),
             account,
             delegation: None,
+        }
+    }
+
+    pub(super) fn into_request(self, pubkey: Pubkey, validator: &Pubkey) -> AccountCloneRequest {
+        let (delegated_to_other, actions) = self
+            .delegation
+            .map(|(record, actions)| (delegation::delegated_to_other(validator, &record), actions))
+            .unwrap_or_default();
+        // The record can describe a mirrored eATA, not the activation target.
+        let actions = actions.filter(|_| self.account.read().is(AccountMode::Delegated));
+        AccountCloneRequest {
+            pubkey,
+            account: self.account,
+            post_delegation_mode: ClonePostDelegationMode::from(actions),
+            delegated_to_other,
+            source_slots: Some(self.source_slots),
         }
     }
 }

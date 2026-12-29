@@ -123,7 +123,7 @@ pub(super) fn resolve_account<T: ChainRpcClient, U: ChainPubsubClient>(
     Ok(ResolvedAccount {
         account: apply_record(&this.validator_pubkey, pubkey, account.into(), &record),
         delegation: Some((record, actions)),
-        source_slots: Some(source_slots),
+        source_slots,
     })
 }
 
@@ -171,18 +171,18 @@ fn apply_record(
     }
 }
 
-pub(crate) fn parse_raw_eata_pda(
+pub(super) fn parse_raw_eata_pda(
     account_pubkey: &Pubkey,
     data: &[u8],
     owner_program: Pubkey,
-) -> Option<(Pubkey, Pubkey)> {
+) -> Option<EphemeralAta> {
     if owner_program != EATA_PROGRAM_ID {
         return None;
     }
 
     let eata = EphemeralAta::try_from_account_data(data)?;
     let (derived_eata, bump) = try_derive_eata_address_and_bump(&eata.owner, &eata.mint)?;
-    (derived_eata == *account_pubkey && bump == eata.bump).then_some((eata.owner, eata.mint))
+    (derived_eata == *account_pubkey && bump == eata.bump).then_some(eata)
 }
 
 /// Returns the other validator, or `None` for local or confined delegations.

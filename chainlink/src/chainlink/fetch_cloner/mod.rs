@@ -93,7 +93,7 @@ use crate::{
         account_still_undelegating_on_chain::account_still_undelegating_on_chain,
     },
     cloner::{
-        self, AccountCloneRequest, ClonePostDelegationMode, CloneSourceSlots, DelegationActions,
+        self, AccountCloneRequest, ClonePostDelegationMode, DelegationActions,
         errors::{ClonerError, ClonerResult},
     },
     remote_account_provider::{
@@ -491,9 +491,9 @@ where
             return DlpProgramUpdateInterest::ProcessDirectlyWatched;
         }
 
-        if let Some(ata_pubkeys) =
-            ata_projection::derive_supported_ata_pubkeys_from_raw_eata(&pubkey, account.data())
+        if let Some(eata) = delegation::parse_raw_eata_pda(&pubkey, account.data(), EATA_PROGRAM_ID)
         {
+            let ata_pubkeys = ata_projection::derive_supported_ata_pubkeys(&eata);
             let has_projection_interest =
                 self.raw_eata_has_local_projection_interest(&pubkey, &ata_pubkeys).await;
             return if has_projection_interest {
@@ -1401,9 +1401,7 @@ where
 
         if watch.is_none()
             && !is_undelegation_request
-            && self
-                .maybe_greedily_clone_discovered_delegated_account(pubkey, &account, update_source)
-                .await
+            && self.maybe_greedily_clone_discovered_delegated_account(pubkey, &account).await
         {
             return;
         }
@@ -1464,26 +1462,19 @@ where
         } else {
             self.resolve_subscription_image(pubkey, account, None, &log_context).await
         };
-        let Some(resolved) = resolved else {
+        let Some(mut resolved) = resolved else {
             return;
         };
-        let source_slots = resolved.source_slots.unwrap_or(CloneSourceSlots::single(update_slot));
-        let update_slot = update_slot.max(source_slots.data);
-        let (deleg_record, delegation_actions) = resolved
-            .delegation
-            .map(|(record, actions)| (Some(record), actions))
-            .unwrap_or_default();
-        let account = resolved.account;
+        let update_slot = update_slot.max(resolved.source_slots.data);
         let subscription_clone_context =
             AccountFetchContext::subscription_update(AccountFetchReason::SubscriptionUpdateClone);
-        let projected_ata_clone_request = if watch.is_none() {
+        let delegated = resolved.account.read().is(AccountMode::Delegated);
+        let projected_ata_clone_request = if watch.is_none() && !delegated {
             ata_projection::project_eata_update(
                 self,
                 pubkey,
-                &account,
+                &mut resolved,
                 update_source,
-                deleg_record.as_ref(),
-                delegation_actions.as_ref(),
                 &log_context,
             )
             .await
@@ -1491,7 +1482,7 @@ where
             None
         };
 
-        let delegated = account.read().is(AccountMode::Delegated);
+        let account = &resolved.account;
         let local_state = self.read_account(&pubkey, |local| (local.mode(), local.slot()));
         let undelegation_completed_on_chain = match local_state {
             Some((AccountMode::Delegated, _)) => {
@@ -1503,8 +1494,9 @@ where
                 if !delegated && !advances_delegation {
                     return;
                 }
+                let deleg_record = resolved.delegation.as_ref().map(|(record, _)| *record);
                 let projected_ata = delegated
-                    && ata_projection::derive_eata_pubkey_from_ata_account(&pubkey, &account)
+                    && ata_projection::derive_eata_pubkey_from_ata_account(&pubkey, account)
                         .is_some();
                 let eata_still_delegated = deleg_record.as_ref().is_some_and(|record| {
                     record.owner == EATA_PROGRAM_ID && record.authority == self.validator_pubkey
@@ -1519,7 +1511,7 @@ where
                     &pubkey,
                     delegated,
                     delegation_slot,
-                    deleg_record.as_ref().copied(),
+                    deleg_record,
                     &self.validator_pubkey,
                 ) {
                     return;
@@ -1557,11 +1549,6 @@ where
             return;
         }
 
-        // Determine if delegated to another validator
-        let delegated_to_other = deleg_record
-            .as_ref()
-            .and_then(|dr| delegation::delegated_to_other(&self.validator_pubkey, dr));
-
         let slot = account.read().slot();
         if account.read().flags().contains(StateFlags::EXECUTABLE) {
             if watch.is_some() {
@@ -1573,19 +1560,13 @@ where
                 undelegation_completed_on_chain,
             )
             .await;
-            program_loader::handle_update(self, pubkey, account, &log_context).await;
+            program_loader::handle_update(self, pubkey, resolved.account, &log_context).await;
             return;
         }
 
         let guard = match self
             .clone_account_for_watch(
-                AccountCloneRequest {
-                    pubkey,
-                    account,
-                    post_delegation_mode: ClonePostDelegationMode::from(delegation_actions),
-                    delegated_to_other,
-                    source_slots: Some(source_slots),
-                },
+                resolved.into_request(pubkey, &self.validator_pubkey),
                 subscription_clone_context.clone(),
                 watch,
                 0,
@@ -1917,7 +1898,6 @@ where
         &self,
         pubkey: Pubkey,
         account: &AccountSharedData,
-        source: SubscriptionSource,
     ) -> bool {
         if self.contains_account(&pubkey) {
             return false;
@@ -1949,36 +1929,21 @@ where
             return false;
         };
 
-        let is_delegated_to_us = deleg_record.authority == self.validator_pubkey
-            || deleg_record.authority == Pubkey::default();
-        if !is_delegated_to_us {
+        let eata = delegation::parse_raw_eata_pda(&pubkey, account.data(), deleg_record.owner);
+        if eata.is_some() {
+            self.known_empty_eatas.lock().pop(&pubkey);
+        }
+        if delegation::delegated_to_other(&self.validator_pubkey, &deleg_record).is_some() {
             metrics::inc_discovered_dlp_update_delegated_elsewhere();
             return true;
         }
-        let greedy_ata_pubkeys =
-            delegation::parse_raw_eata_pda(&pubkey, account.data(), deleg_record.owner)
-                .map(|(wallet_owner, mint)| {
-                    ata_projection::derive_supported_ata_pubkeys(&wallet_owner, &mint)
-                })
-                .unwrap_or_default();
-        let mut pubkeys_to_clone = Vec::with_capacity(1 + greedy_ata_pubkeys.len());
-        pubkeys_to_clone.push(pubkey);
-        {
-            let accessor = self.engine.accounts();
-            let loader = accessor.loader();
-            pubkeys_to_clone.extend(
-                greedy_ata_pubkeys
-                    .iter()
-                    .copied()
-                    .filter(|ata_pubkey| !loader.contains(ata_pubkey).unwrap_or(false)),
-            );
-        }
-
-        // Keep eATA discovery with its candidate base ATAs in one clone batch
-        // so the normal ATA projection path runs for the same update.
-        let clone_result = if greedy_ata_pubkeys.is_empty() {
+        let atas = eata
+            .as_ref()
+            .map(ata_projection::derive_supported_ata_pubkeys)
+            .unwrap_or_default();
+        let clone_result = if atas.is_empty() {
             self.fetch_and_clone_accounts_with_dedup_forced_refresh(
-                &pubkeys_to_clone,
+                &[pubkey],
                 None,
                 Some(account.slot()),
                 discovery_context.clone(),
@@ -1987,8 +1952,12 @@ where
             )
             .await
         } else {
+            // Resolve missing base ATAs in the same batch as their backing eATA.
+            let mut keys = Vec::with_capacity(1 + atas.len());
+            keys.push(pubkey);
+            keys.extend(atas.iter().copied().filter(|ata| !self.contains_account(ata)));
             self.fetch_and_clone_accounts(
-                &pubkeys_to_clone,
+                &keys,
                 None,
                 Some(account.slot()),
                 discovery_context.clone(),
@@ -2017,13 +1986,15 @@ where
         if bank_slot.is_none_or(|slot| slot < account.slot()) {
             return false;
         }
-        let projection = ata_projection::project_eata_update(
+        let Some(eata) = eata else {
+            return true;
+        };
+        let projection = ata_projection::project_from_eata(
             self,
-            pubkey,
-            &AccountBuilder::from(AccountSharedData::from(account.owned())),
-            source,
-            Some(&deleg_record),
-            delegation_actions.as_ref(),
+            &eata,
+            &atas,
+            account.slot(),
+            (deleg_record, delegation_actions),
             &CompanionFetchLogContext {
                 origin: discovery_context.clone(),
                 primary_pubkey: pubkey,
@@ -2323,9 +2294,8 @@ where
     ) -> Option<ResolvedAccount> {
         // The owner may have changed since the notification.
         if account.owner() != &delegation_program_api::id() {
-            return Some(
-                ata_projection::project_ata_update(self, pubkey, account.into(), log_context).await,
-            );
+            return ata_projection::project_ata_update(self, pubkey, account.into(), log_context)
+                .await;
         }
         let resolved = delegation::resolve_account(self, pubkey, account, record)
             .inspect_err(|error| {
