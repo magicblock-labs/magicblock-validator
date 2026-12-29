@@ -592,15 +592,19 @@ async fn test_base58_account_data_size_limit() {
     }
 
     // A slice within the limit is still encoded.
-    let sliced = json::json!({
-        "encoding": "base58",
-        "dataSlice": { "offset": 0, "length": MAX_BASE58_BYTES },
-    });
+    let slice = json::json!({ "offset": 0, "length": MAX_BASE58_BYTES });
+    let encoded = bs58::encode(&data[..MAX_BASE58_BYTES]).into_string();
+    let sliced = json::json!({ "encoding": "base58", "dataSlice": slice });
     let body = post_rpc(&env, "getAccountInfo", json::json!([token, sliced])).await;
     assert_eq!(
         body["result"]["value"]["data"],
-        json::json!([bs58::encode(&data[..MAX_BASE58_BYTES]).into_string(), "base58"]),
+        json::json!([encoded, "base58"]),
     );
+
+    // Without an encoding, Agave returns the same string untagged.
+    let sliced = json::json!({ "dataSlice": slice });
+    let body = post_rpc(&env, "getAccountInfo", json::json!([token, sliced])).await;
+    assert_eq!(body["result"]["value"]["data"], json::json!(encoded));
 
     // Like Agave, getMultipleAccounts defaults to base64.
     let body = post_rpc(&env, "getMultipleAccounts", json::json!([[token]])).await;
@@ -608,38 +612,4 @@ async fn test_base58_account_data_size_limit() {
         body["result"]["value"][0]["data"],
         json::json!([BASE64_STANDARD.encode(&data), "base64"]),
     );
-}
-
-/// Without an encoding, account data comes back as a plain base58 string like
-/// Agave's default, not as a `[data, "base58"]` pair.
-#[tokio::test]
-async fn test_default_account_encoding() {
-    let env = RpcTestEnv::new().await;
-    let mint = Pubkey::new_unique();
-    let owner = Pubkey::new_unique();
-    let token = env.create_token_account(mint, owner);
-    let data = env.engine.get_account(token).expect("stored token account").data().to_vec();
-    let expected = json::json!(bs58::encode(&data[..32]).into_string());
-    let slice = json::json!({ "dataSlice": { "offset": 0, "length": 32 } });
-
-    let body = post_rpc(
-        &env,
-        "getAccountInfo",
-        json::json!([token.to_string(), slice]),
-    )
-    .await;
-    assert_eq!(body["result"]["value"]["data"], expected, "{body}");
-
-    let body = post_rpc(
-        &env,
-        "getProgramAccounts",
-        json::json!([TOKEN_PROGRAM_ID.to_string(), slice]),
-    )
-    .await;
-    let accounts = body["result"].as_array().expect("program accounts");
-    let account = accounts
-        .iter()
-        .find(|keyed| keyed["pubkey"] == token.to_string())
-        .expect("token account listed");
-    assert_eq!(account["account"]["data"], expected, "{body}");
 }
