@@ -14,6 +14,9 @@ use nucleus::shutdown::ShutdownReason;
 use tokio::runtime::Builder;
 use tracing::{error, info, instrument};
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     logger::init();
     let reason = try_main().unwrap_or_else(|error| ShutdownReason::Error(error.into()));
