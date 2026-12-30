@@ -40,13 +40,17 @@ impl RpcHandlers {
                             && StateWithExtensions::<Mint>::unpack(account.data()).is_ok(),
                     )
                 };
-                let (program, valid) = self
-                    .engine
-                    .accounts()
-                    .loader()
-                    .read(&mint, reader)
-                    .map_err(RpcError::internal)?
-                    .ok_or_else(|| RpcError::invalid_params("mint account not found"))?;
+                // The native mint is fixed by the protocol and may not be stored locally.
+                let (program, valid) = if mint == spl_token::native_mint::id() {
+                    (spl_token::id(), true)
+                } else {
+                    self.engine
+                        .accounts()
+                        .loader()
+                        .read(&mint, reader)
+                        .map_err(RpcError::internal)?
+                        .ok_or_else(|| RpcError::invalid_params("mint account not found"))?
+                };
                 if !valid {
                     return Err(RpcError::invalid_params("invalid mint account"));
                 }

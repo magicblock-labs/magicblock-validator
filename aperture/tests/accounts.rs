@@ -491,6 +491,20 @@ async fn test_get_token_accounts_by_owner() {
         assert_eq!(amount["uiAmount"], 10.0);
     }
 
+    // Wrapped SOL can be filtered by mint even when the native mint is not stored.
+    let native_account = env.create_native_token_account(owner);
+    assert!(env.engine.get_account(spl_token::native_mint::id()).is_none());
+    let native = env
+        .rpc
+        .get_token_accounts_by_owner(
+            &owner,
+            TokenAccountsFilter::Mint(spl_token::native_mint::id()),
+        )
+        .await
+        .expect("failed to fetch wrapped SOL accounts by owner");
+    assert_eq!(native.len(), 1, "only wrapped SOL should match");
+    assert_eq!(native[0].pubkey, native_account.to_string());
+
     // Test with a non-existent mint
     let nonexistent = env
         .rpc
