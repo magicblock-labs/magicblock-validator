@@ -26,7 +26,12 @@ impl RpcHandlers {
 
         let pubkey = request.required::<Serde32Bytes>(0)?.into();
         let config = request.optional::<Config>(1)?.unwrap_or_default();
-        let limit = config.limit.unwrap_or(DEFAULT_SIGNATURES_LIMIT).min(DEFAULT_SIGNATURES_LIMIT);
+        let limit = config.limit.unwrap_or(DEFAULT_SIGNATURES_LIMIT);
+        if limit == 0 || limit > DEFAULT_SIGNATURES_LIMIT {
+            return Err(RpcError::invalid_params(format!(
+                "Invalid limit; max {DEFAULT_SIGNATURES_LIMIT}"
+            )));
+        }
 
         let signatures = self
             .engine

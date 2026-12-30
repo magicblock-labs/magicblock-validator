@@ -191,25 +191,12 @@ pub(super) async fn resolve_accounts<T: ChainRpcClient, U: ChainPubsubClient>(
                 return Err(error);
             }
         };
-        let (delegated_to_other, actions) = if let Some((record, actions)) = resolved.delegation {
-            let other = delegation::delegated_to_other(&this.validator_pubkey, &record);
-            let actions =
-                if resolved.account.read().is(AccountMode::Delegated) { actions } else { None };
-            (other, actions)
-        } else {
-            let account = resolved.account.read();
-            if !is_internal_dlp_account_data(account.data()) {
-                missing_delegation_record.push((pubkey, account.slot()));
-            }
-            (None, None)
-        };
-        requests.push(AccountCloneRequest {
-            pubkey,
-            account: resolved.account,
-            post_delegation_mode: ClonePostDelegationMode::from(actions),
-            delegated_to_other,
-            source_slots: resolved.source_slots,
-        });
+        if resolved.delegation.is_none()
+            && !is_internal_dlp_account_data(resolved.account.read().data())
+        {
+            missing_delegation_record.push((pubkey, resolved.source_slots.data));
+        }
+        requests.push(resolved.into_request(pubkey, &this.validator_pubkey));
     }
 
     // A malformed record must not drop the watches for an earlier pair.

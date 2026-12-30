@@ -7,8 +7,13 @@ use solana_hash::Hash as BlockHash;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::GetConfirmedSignaturesForAddress2Config;
-use solana_rpc_client_api::config::{
-    RpcSendTransactionConfig, RpcSimulateTransactionAccountsConfig, RpcSimulateTransactionConfig,
+use solana_rpc_client_api::{
+    client_error::ErrorKind,
+    config::{
+        RpcSendTransactionConfig, RpcSimulateTransactionAccountsConfig,
+        RpcSimulateTransactionConfig,
+    },
+    request::RpcError,
 };
 use solana_signature::Signature;
 use solana_transaction_error::TransactionError;
@@ -522,6 +527,26 @@ async fn test_get_signatures_for_address() {
     let sig_strings: Vec<_> = signatures.iter().map(|s| s.signature.clone()).collect();
     assert!(sig_strings.contains(&signature1.to_string()));
     assert!(sig_strings.contains(&signature2.to_string()));
+
+    // Like Agave, only limits in `1..=1000` are accepted, and 1000 is the default.
+    let with_limit = |limit| {
+        let config = GetConfirmedSignaturesForAddress2Config {
+            limit: Some(limit),
+            ..Default::default()
+        };
+        env.rpc.get_signatures_for_address_with_config(&PROGRAM_ID, config)
+    };
+    assert_eq!(with_limit(1_000).await.unwrap(), signatures);
+    for limit in [0, 1_001] {
+        let error = with_limit(limit).await.unwrap_err();
+        match error.kind() {
+            ErrorKind::RpcError(RpcError::RpcResponseError { code, message, .. }) => {
+                assert_eq!(*code, -32602);
+                assert!(message.ends_with("Invalid limit; max 1000"), "{message}");
+            }
+            other => panic!("unexpected error for limit {limit}: {other:?}"),
+        }
+    }
 }
 
 /// Completion stays discoverable after closure, and rejected receipts keep the outbox.
