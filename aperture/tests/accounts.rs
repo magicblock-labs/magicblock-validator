@@ -592,15 +592,19 @@ async fn test_base58_account_data_size_limit() {
     }
 
     // A slice within the limit is still encoded.
-    let sliced = json::json!({
-        "encoding": "base58",
-        "dataSlice": { "offset": 0, "length": MAX_BASE58_BYTES },
-    });
+    let slice = json::json!({ "offset": 0, "length": MAX_BASE58_BYTES });
+    let encoded = bs58::encode(&data[..MAX_BASE58_BYTES]).into_string();
+    let sliced = json::json!({ "encoding": "base58", "dataSlice": slice });
     let body = post_rpc(&env, "getAccountInfo", json::json!([token, sliced])).await;
     assert_eq!(
         body["result"]["value"]["data"],
-        json::json!([bs58::encode(&data[..MAX_BASE58_BYTES]).into_string(), "base58"]),
+        json::json!([encoded, "base58"]),
     );
+
+    // Without an encoding, Agave returns the same string untagged.
+    let sliced = json::json!({ "dataSlice": slice });
+    let body = post_rpc(&env, "getAccountInfo", json::json!([token, sliced])).await;
+    assert_eq!(body["result"]["value"]["data"], json::json!(encoded));
 
     // Like Agave, getMultipleAccounts defaults to base64.
     let body = post_rpc(&env, "getMultipleAccounts", json::json!([[token]])).await;
