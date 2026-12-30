@@ -83,23 +83,15 @@ impl MagicIntentBundle {
     }
 
     pub fn has_committed_accounts(&self) -> bool {
-        let has_commit_intent_accounts =
-            self.get_commit_intent_accounts().map(|el| !el.is_empty()).unwrap_or(false);
-        let has_undelegate_intent_accounts =
-            self.get_undelegate_intent_accounts().map(|el| !el.is_empty()).unwrap_or(false);
-        let has_commit_finalize_intent_accounts = self
-            .get_commit_finalize_intent_accounts()
-            .map(|el| !el.is_empty())
-            .unwrap_or(false);
-        let has_commit_finalize_and_undelegate_intent_accounts = self
-            .get_commit_finalize_and_undelegate_intent_accounts()
-            .map(|el| !el.is_empty())
-            .unwrap_or(false);
-
-        has_commit_intent_accounts
-            || has_undelegate_intent_accounts
-            || has_commit_finalize_intent_accounts
-            || has_commit_finalize_and_undelegate_intent_accounts
+        [
+            self.get_commit_intent_accounts(),
+            self.get_undelegate_intent_accounts(),
+            self.get_commit_finalize_intent_accounts(),
+            self.get_commit_finalize_and_undelegate_intent_accounts(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|accounts| !accounts.is_empty())
     }
 
     /// Returns `[CommitAndUndelegate]` intent's accounts
@@ -178,45 +170,22 @@ impl MagicIntentBundle {
     }
 
     pub fn is_empty(&self) -> bool {
-        let no_committed = self.commit.as_ref().map(|el| el.is_empty()).unwrap_or(true);
-
-        let no_committed_and_undelegated =
-            self.commit_and_undelegate.as_ref().map(|el| el.is_empty()).unwrap_or(true);
-
-        let no_commit_finalize =
-            self.commit_finalize.as_ref().map(|el| el.is_empty()).unwrap_or(true);
-
-        let no_commit_finalize_and_undelegate = self
-            .commit_finalize_and_undelegate
-            .as_ref()
-            .map(|el| el.is_empty())
-            .unwrap_or(true);
-
-        let no_actions = self.standalone_actions.is_empty();
-
-        no_committed
-            && no_committed_and_undelegated
-            && no_commit_finalize
-            && no_commit_finalize_and_undelegate
-            && no_actions
+        self.commit.as_ref().is_none_or(|el| el.is_empty())
+            && self.commit_and_undelegate.as_ref().is_none_or(|el| el.is_empty())
+            && self.commit_finalize.as_ref().is_none_or(|el| el.is_empty())
+            && self.commit_finalize_and_undelegate.as_ref().is_none_or(|el| el.is_empty())
+            && self.standalone_actions.is_empty()
     }
 
     pub fn has_callbacks(&self) -> bool {
-        let x = self.commit.as_ref().map(|el| el.has_callbacks()).unwrap_or(false);
-        let y = self
-            .commit_and_undelegate
-            .as_ref()
-            .map(|el| el.has_callbacks())
-            .unwrap_or(false);
-        let cf = self.commit_finalize.as_ref().map(|el| el.has_callbacks()).unwrap_or(false);
-        let cfau = self
-            .commit_finalize_and_undelegate
-            .as_ref()
-            .map(|el| el.has_callbacks())
-            .unwrap_or(false);
-        let z = self.standalone_actions.iter().any(|el| el.callback.is_some());
-
-        x || y || cf || cfau || z
+        self.commit.as_ref().is_some_and(|el| el.has_callbacks())
+            || self.commit_and_undelegate.as_ref().is_some_and(|el| el.has_callbacks())
+            || self.commit_finalize.as_ref().is_some_and(|el| el.has_callbacks())
+            || self
+                .commit_finalize_and_undelegate
+                .as_ref()
+                .is_some_and(|el| el.has_callbacks())
+            || self.standalone_actions.iter().any(|el| el.callback.is_some())
     }
 
     pub fn get_action_mut(&mut self, id: u64) -> Option<&mut BaseAction> {

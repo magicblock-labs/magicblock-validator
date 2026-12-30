@@ -732,7 +732,7 @@ fn observe_companion_fetch_if_configured(
     if let Some(kind) = kind {
         observe_chainlink_companion_fetch_attempts(context.clone(), kind, outcome, attempts as f64);
         observe_chainlink_companion_fetch_duration_seconds(
-            context.clone(),
+            context,
             kind,
             outcome,
             started_at.elapsed().as_secs_f64(),

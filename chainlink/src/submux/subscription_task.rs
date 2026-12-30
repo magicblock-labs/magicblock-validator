@@ -94,66 +94,41 @@ impl AccountSubscriptionTask {
                 let client = client.clone();
                 let task = self.clone();
                 futures.push(async move {
+                    let timed_out = |op: &str, timeout: Duration| {
+                        Err(RemoteAccountProviderError::AccountSubscriptionsTaskFailed(
+                            format!(
+                                "{op} timed out after {timeout:?} for client {}",
+                                client.id()
+                            ),
+                        ))
+                    };
                     let (result, count_as_success) = match task {
                         Subscribe(pubkey, retries, _) => {
-                            let result = match tokio::time::timeout(
+                            let result = tokio::time::timeout(
                                 SUBSCRIBE_TIMEOUT
                                     * (retries.unwrap_or(DEFAULT_SUBSCRIPTION_RETRIES) as u32 + 1),
                                 client.subscribe(pubkey, retries),
                             )
                             .await
-                            {
-                                Ok(res) => res,
-                                Err(_) => {
-                                    Err(RemoteAccountProviderError::AccountSubscriptionsTaskFailed(
-                                        format!(
-                                            "Subscribe timed out after {:?} for client {}",
-                                            SUBSCRIBE_TIMEOUT,
-                                            client.id()
-                                        ),
-                                    ))
-                                }
-                            };
+                            .unwrap_or_else(|_| timed_out("Subscribe", SUBSCRIBE_TIMEOUT));
                             (result, client.subs_immediately())
                         }
                         SubscribeProgram(program_id, _) => {
-                            let result = match tokio::time::timeout(
+                            let result = tokio::time::timeout(
                                 SUBSCRIBE_TIMEOUT,
                                 client.subscribe_program(program_id),
                             )
                             .await
-                            {
-                                Ok(res) => res,
-                                Err(_) => {
-                                    Err(RemoteAccountProviderError::AccountSubscriptionsTaskFailed(
-                                        format!(
-                                            "SubscribeProgram timed out after {:?} for client {}",
-                                            SUBSCRIBE_TIMEOUT,
-                                            client.id()
-                                        ),
-                                    ))
-                                }
-                            };
+                            .unwrap_or_else(|_| timed_out("SubscribeProgram", SUBSCRIBE_TIMEOUT));
                             (result, client.subs_immediately())
                         }
                         Unsubscribe(pubkey) => {
-                            let result = match tokio::time::timeout(
+                            let result = tokio::time::timeout(
                                 UNSUBSCRIBE_TIMEOUT,
                                 client.unsubscribe(pubkey),
                             )
                             .await
-                            {
-                                Ok(res) => res,
-                                Err(_) => {
-                                    Err(RemoteAccountProviderError::AccountSubscriptionsTaskFailed(
-                                        format!(
-                                            "Unsubscribe timed out after {:?} for client {}",
-                                            UNSUBSCRIBE_TIMEOUT,
-                                            client.id()
-                                        ),
-                                    ))
-                                }
-                            };
+                            .unwrap_or_else(|_| timed_out("Unsubscribe", UNSUBSCRIBE_TIMEOUT));
                             (result, true)
                         }
                         Shutdown => (client.shutdown().await, true),
