@@ -116,7 +116,7 @@ isocountry = "0.3.2"
 json = { package = "serde_json", version = "1.0.151" }
 lazy_static = "1.5.0"
 lru = "0.18.4"
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 num-derive = "0.5.1"
 num-traits = "0.2.19"
 num_cpus = "1.17.0"

@@ -17,6 +17,7 @@ committor = { workspace = true }
 config = { workspace = true }
 mbv-core = { workspace = true }
 metrics = { workspace = true }
+mimalloc = { workspace = true }
 runtime = { workspace = true }
 services = { workspace = true }
 task-scheduler = { workspace = true }
