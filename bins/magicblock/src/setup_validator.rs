@@ -22,7 +22,7 @@ use solana_transaction::Transaction;
 use tokio::time::timeout;
 use tracing::info;
 
-const MIN_BALANCE_SOL: u64 = 5;
+const MIN_BALANCE_SOL: u64 = 1;
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(super) async fn run(config: LeaderParams) -> Result<()> {
