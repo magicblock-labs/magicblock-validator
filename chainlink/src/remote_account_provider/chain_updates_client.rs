@@ -68,7 +68,7 @@ impl ChainUpdatesClient {
                 Ok(ChainUpdatesClient::Laser(
                     ChainLaserClientImpl::new_from_url(
                         url,
-                        client_id.to_string(),
+                        client_id,
                         api_key,
                         commitment.commitment,
                         abort_sender,

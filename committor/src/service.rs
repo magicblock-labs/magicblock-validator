@@ -75,7 +75,7 @@ impl CommittorService {
                 tables.clone(),
                 config.compute_budget_config,
             )),
-            task_info_provider: task_info_provider.clone(),
+            task_info_provider,
             outbox_client: outbox.clone(),
             actions_callback_executor: callbacks,
             actions_timeout: config.actions_timeout,

@@ -687,7 +687,7 @@ impl TableMania {
         Span::current().record("timeout_ms", wait_for_remote_table_match.as_millis() as u64);
 
         // 2. Ensure that all matching keys are also present remotely and have been finalized
-        let remote_tables = {
+        let mut remote_tables = {
             let matching_table_keys = matching_tables.keys().cloned().collect::<Vec<_>>();
 
             let start = Instant::now();
@@ -774,11 +774,8 @@ impl TableMania {
             .into_keys()
             .map(|address| {
                 remote_tables
-                    .get(&address)
-                    .map(|addresses| AddressLookupTableAccount {
-                        key: address,
-                        addresses: addresses.to_vec(),
-                    })
+                    .remove(&address)
+                    .map(|addresses| AddressLookupTableAccount { key: address, addresses })
                     .ok_or_else(|| {
                         TableManiaError::TimedOutWaitingForRemoteTablesToUpdate(address.to_string())
                     })

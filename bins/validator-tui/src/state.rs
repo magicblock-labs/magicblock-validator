@@ -481,11 +481,11 @@ impl TuiState {
             view_mode: ViewMode::List,
             tx_detail: None,
             should_quit: false,
-            rpc_url: rpc_for_explorer.clone(),
+            rpc_url: rpc_for_explorer,
             remote_rpc_url: remote_rpc_url.clone(),
             explorer_url,
-            help_url: config.help_url.clone(),
             config: ValidatorConfig::from(&config),
+            help_url: config.help_url,
             local_transactions: TransactionPaneState::new(max_transactions),
             remote_transactions: remote_rpc_url
                 .map(|_| TransactionPaneState::new(max_transactions)),
