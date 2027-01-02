@@ -215,6 +215,16 @@ pub(crate) async fn clone_account<'a>(
     retry_conflicts: bool,
 ) -> ClonerResult<()> {
     let ata_projection = request.is_ata_projection();
+    let image = request.account.read();
+    // A cloned ATA carries its rent reserve only; the rest stays on the base account.
+    // Native mirrors (tag at 109) keep their lamports.
+    if is_ata(&request.pubkey, image.owner(), image.data()).is_some()
+        && image.data().get(109) != Some(&1)
+    {
+        let rent = engine.rent().minimum_balance(image.data().len());
+        let lamports = image.lamports().min(rent);
+        request.account = mem::take(&mut request.account).lamports(lamports);
+    }
     let mut actions = match mem::take(&mut request.post_delegation_mode) {
         ClonePostDelegationMode::None => None,
         ClonePostDelegationMode::ExecuteActions(actions) => Some(actions.into_post_finalize()),
