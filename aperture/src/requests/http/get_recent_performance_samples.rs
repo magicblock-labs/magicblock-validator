@@ -5,7 +5,10 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::{HandlerResult, RpcHandlers};
-use crate::requests::{JsonHttpRequest as JsonRequest, payload::ResponsePayload};
+use crate::{
+    error::RpcError,
+    requests::{JsonHttpRequest as JsonRequest, payload::ResponsePayload},
+};
 
 const PERIOD_SECS: u64 = 60;
 /// Twelve hours of minute samples, independent of block production rate.
@@ -13,7 +16,12 @@ const MAX_PERF_SAMPLES: usize = 720;
 
 impl RpcHandlers {
     pub(crate) fn get_recent_performance_samples(&self, request: &JsonRequest) -> HandlerResult {
-        let count = request.optional::<usize>(0)?.unwrap_or(MAX_PERF_SAMPLES).min(MAX_PERF_SAMPLES);
+        let count = request.optional::<usize>(0)?.unwrap_or(MAX_PERF_SAMPLES);
+        if count > MAX_PERF_SAMPLES {
+            return Err(RpcError::invalid_params(format!(
+                "Invalid limit; max {MAX_PERF_SAMPLES}"
+            )));
+        }
         // Release the sampling lock before encoding the response.
         let samples = self.samples.lock().iter().take(count).cloned().collect::<Vec<_>>();
         ResponsePayload::encode_no_context(&request.id, samples)
