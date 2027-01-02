@@ -32,7 +32,7 @@ The command loads the exact config file and applies `MBV_` environment overrides
 If you pass a base-chain override to the validator binary, make sure the setup
 config selects that same chain.
 
-The identity needs at least 5 SOL and must already be allowlisted by the
+The identity needs at least 1 SOL and must already be allowlisted by the
 Delegation Program. Setup does not fund or allowlist it. The command uses the
 identity to pay for and confirm one transaction that creates and delegates its
 Magic fee vault, or only delegates it if it already exists. If the vault is
@@ -41,7 +41,7 @@ nonzero. Routine restarts do not need setup.
 
 If confirmation times out, check the printed transaction signature on the
 configured base chain before retrying. A confirmed successful transaction means
-setup completed, even if the fees put the identity below 5 SOL. If the
+setup completed, even if the fees put the identity below 1 SOL. If the
 transaction failed or expired without landing, correct the cause and rerun
 setup. A missing transaction status alone does not mean it expired.
 
